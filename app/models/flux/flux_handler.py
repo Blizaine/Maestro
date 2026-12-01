@@ -86,6 +86,13 @@ class family_handler():
             "flux2": flux2,
             "device_explicit": base_model_type in ("flux", "flux_schnell", "flux2_klein_4b", "flux2_klein_9b", "flux2_dev", "flux_chroma_radiance", "flux_dev_uso", "pi_flux2"),
         }
+        # NVFP4 checkpoints (e.g. Flux 2 Dev NVFP4, pi-FLUX.2 NVFP4) cannot be
+        # traced by torch.compile: the NVFP4 weight tensor subclass runs its
+        # dequantize path under FakeTensorMode and inductor rejects it. They
+        # already run on the native NVFP4 kernel, so opt out like Flux 3 does.
+        model_def_text = f"{model_def.get('name', '')} {model_def.get('URLs', '')}".lower()
+        if "nvfp4" in model_def_text:
+            extra_model_def["compile"] = False
         if flux_chroma or flux_chroma_radiance:
             extra_model_def["guidance_max_phases"] = 1
         else:

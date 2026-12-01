@@ -1012,9 +1012,19 @@ def preprocess_flux_state_dict(state_dict: dict) -> dict:
     # Widen any fp8 tensors to bf16 before the model is built/split — bf16 covers
     # the fp8 value range so this is lossless, the QKV split then works, and the
     # model can still be re-quantized to int8 at load time (auto_quantize).
+    # Packed 4-bit layers (NVFP4: uint8 weight + fp8 block scales) are left
+    # alone: their fp8 scales are how the NVFP4 handler recognises them, and
+    # widening them makes those layers load as plain bf16 (size mismatch).
     if _FP8_DTYPES:
+        packed_fp4_prefixes = tuple(
+            k[: -len("weight")]
+            for k, v in sd.items()
+            if k.endswith(".weight") and torch.is_tensor(v) and v.dtype == torch.uint8
+        )
         for k, v in sd.items():
             if torch.is_tensor(v) and v.dtype in _FP8_DTYPES:
+                if packed_fp4_prefixes and k.startswith(packed_fp4_prefixes):
+                    continue
                 sd[k] = v.to(torch.bfloat16)
     return sd
 
