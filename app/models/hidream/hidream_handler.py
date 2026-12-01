@@ -164,30 +164,21 @@ class family_handler:
         # registered — but the cached compiled graph still tries to call them,
         # crashing with "Triton backend not initialized".
         #
-        # Two layers of cleanup:
-        #   1. torch._dynamo.reset() — clear in-memory compile state so a
-        #      fresh compile happens this session.
-        #   2. Delete the on-disk torchinductor cache directory — remove
-        #      persisted cached graphs with the broken kernel references.
+        # torch._dynamo.reset() clears the in-memory compile state so HiDream
+        # is traced afresh with the injection disabled.
         #
-        # Other models lose their compile cache too. Cost is one extra compile
-        # the next time those models run — acceptable trade for HiDream
-        # working correctly out of the box on installs that previously
-        # generated noise.
+        # The on-disk cache is NOT deleted any more. Inductor keeps in-memory
+        # references to the Triton binaries it compiled earlier in this process
+        # (for HiDream on a previous attempt, or for other models), so deleting
+        # the folder under a live process made every later compile fail with
+        # "Cubin file saved by TritonBundler not found". Cached graphs are keyed
+        # by their traced ops, so graphs traced without the Triton kernel ops
+        # never hit entries that call them; the in-memory reset is enough.
         try:
             import torch._dynamo
             torch._dynamo.reset()
-            import shutil
-            import tempfile
-            cache_dir = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
-            if not cache_dir:
-                user = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
-                cache_dir = os.path.join(tempfile.gettempdir(), f"torchinductor_{user.lower()}")
-            if os.path.isdir(cache_dir):
-                print(f"[HiDream] Clearing torch.compile inductor cache at {cache_dir} (avoid stale Triton-kernel graphs)")
-                shutil.rmtree(cache_dir, ignore_errors=True)
         except Exception as e:
-            print(f"[HiDream] Could not clear torch.compile inductor cache: {e}")
+            print(f"[HiDream] Could not reset torch.compile state: {e}")
 
         from .hidream_main import model_factory
 
