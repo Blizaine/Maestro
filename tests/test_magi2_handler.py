@@ -156,21 +156,24 @@ def test_worker_consumes_cancel_received_before_load_start(monkeypatch):
     assert magi2_worker_module._state["load_cancel_event"] is cancel_event
 
 
-def test_worker_bootstrap_summary_includes_only_dll_search_environment():
+def test_worker_bootstrap_summary_includes_only_dll_search_environment(tmp_path):
+    conda_prefix = tmp_path / "conda"
+    cuda_path = tmp_path / "cuda"
+    path_entries = [str(conda_prefix / "bin"), str(tmp_path / "magi" / "bin")]
     summary = _bootstrap_environment_summary(
         {
-            "PATH": os.pathsep.join(("C:\\Miniconda\\Library\\bin", "D:\\magi\\runtime\\Scripts")),
-            "CONDA_PREFIX": "C:\\Miniconda",
+            "PATH": os.pathsep.join(path_entries),
+            "CONDA_PREFIX": str(conda_prefix),
             "CONDA_DEFAULT_ENV": "base",
-            "CONDA_EXE": "C:\\Miniconda\\Scripts\\conda.exe",
-            "CUDA_PATH": "C:\\CUDA\\v12.6",
+            "CONDA_EXE": str(conda_prefix / "bin" / "conda"),
+            "CUDA_PATH": str(cuda_path),
             "HF_TOKEN": "must-not-be-captured",
         }
     )
 
-    assert summary["path_entries"] == ["C:\\Miniconda\\Library\\bin", "D:\\magi\\runtime\\Scripts"]
-    assert summary["conda"]["CONDA_PREFIX"] == "C:\\Miniconda"
-    assert summary["cuda_path"] == "C:\\CUDA\\v12.6"
+    assert summary["path_entries"] == path_entries
+    assert summary["conda"]["CONDA_PREFIX"] == str(conda_prefix)
+    assert summary["cuda_path"] == str(cuda_path)
     assert "HF_TOKEN" not in summary
     assert set(summary) == {"executable", "prefix", "path_entries", "conda", "cuda_path"}
 
