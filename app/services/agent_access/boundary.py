@@ -1187,12 +1187,19 @@ class AccessBoundary:
         media_type = request_content_type.split(";", 1)[0].strip().casefold()
         is_json = "json" in media_type
         is_multipart = media_type == "multipart/form-data"
+        untyped_mutation = (
+            method in MUTATIONS
+            and not media_type
+            and not principal.owner
+            and self.journal is not None
+            and not path.startswith("/api/v1/agent-access/assets/")
+        )
         multipart_spool = None
         multipart_slot = False
         multipart_receiver = None
         context_tokens = None
         try:
-            if is_json and method in MUTATIONS:
+            if (is_json and method in MUTATIONS) or untyped_mutation:
                 body = bytearray()
                 while True:
                     message = await receive()
@@ -1201,20 +1208,22 @@ class AccessBoundary:
                     chunk = message.get("body", b"")
                     if not isinstance(chunk, (bytes, bytearray, memoryview)):
                         raise AuthError(400, "Invalid JSON request body")
+                    if untyped_mutation and chunk:
+                        raise AuthError(400, "Use the multipart API or asset upload API for binary transfers")
                     body.extend(chunk)
                     if len(body) > MAX_JSON:
                         raise AuthError(413, "The JSON request is too large; transfer media through the asset API")
                     if not message.get("more_body", False):
                         break
                 try:
-                    payload = json.loads(body or b"{}")
+                    payload = json.loads(body or b"{}") if is_json else None
                 except (ValueError, RecursionError) as error:
                     raise AuthError(400, "Request body must contain valid JSON") from error
                 request_body = bytes(body)
                 resolved_payload = payload
                 if not principal.owner:
                     _reject_redacted_credentials(payload)
-                if self.asset_resolver is not None:
+                if is_json and self.asset_resolver is not None:
                     try:
                         resolved_payload = self.asset_resolver(principal.id, deepcopy(payload))
                     except Exception as error:
@@ -1319,7 +1328,7 @@ class AccessBoundary:
                 if not key and not principal.owner:
                     raise AuthError(400, "Mutating agent requests require a stable Idempotency-Key")
                 if key:
-                    if not is_json and method not in {"DELETE"}:
+                    if not is_json and not untyped_mutation and method != "DELETE":
                         if not principal.owner and not path.startswith("/api/v1/agent-access/assets/"):
                             raise AuthError(400, "Use the multipart API or asset upload API for binary transfers")
                     else:

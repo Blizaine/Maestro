@@ -19,7 +19,7 @@ from services.generation_details import is_terminal_studio_failure, public_gener
 _request_context: ContextVar[dict | None] = ContextVar("studio_enhancement", default=None)
 _disk_lock = threading.RLock()
 SETTING_KEYS = (
-    "llm_provider", "llm_model_id", "llm_device", "llm_remote_url",
+    "llm_provider", "llm_model_id", "llm_device", "llm_remote_url", "llm_openai_base_url",
     "llm_mtp_acceleration",
     "enhance_llm_model_id", "enhance_llm_device", "nsfw_mode",
     "enhance_fidelity_retries", "enhance_fidelity_auto_continue",
@@ -33,6 +33,10 @@ def captured_settings(services: dict) -> dict:
                 "enhance_llm_model_id": "", "enhance_llm_device": "cuda", "nsfw_mode": False,
                 "enhance_fidelity_retries": 1, "enhance_fidelity_auto_continue": False}
     result = {key: deepcopy(services.get(key, defaults.get(key))) for key in SETTING_KEYS}
+    if result["llm_openai_base_url"] is None:
+        result["llm_openai_base_url"] = (
+            result["llm_remote_url"] if result["llm_provider"] == "openai" else ""
+        )
     result["nsfw_mode"] = bool(result["nsfw_mode"])
     result["llm_mtp_acceleration"] = result["llm_mtp_acceleration"] is True
     result["enhance_fidelity_retries"] = fidelity_retry_limit(result)

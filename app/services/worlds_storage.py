@@ -15,6 +15,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -29,6 +30,9 @@ MAX_VIDEO_BYTES = 3 << 30
 MAX_RECORDING_BYTES = 3 << 30
 MAX_POSTER_BYTES = 32 << 20
 MAX_TENSOR_HEADER_BYTES = 16 << 20
+MAX_IRIS_DIMENSION = 8192
+MAX_IRIS_BLOCKS = 10000
+MAX_IRIS_TEXT_TOKENS = 512
 MAX_CHAIN_LENGTH = 256
 _WORLD_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _UUID_RE = re.compile(
@@ -36,6 +40,8 @@ _UUID_RE = re.compile(
 )
 _VIDEO_SUFFIXES = frozenset({".mp4", ".mkv", ".mov", ".webm"})
 _STORAGE_NAMESPACE = uuid.UUID("5c939a0a-b5be-4fb0-a0f9-7bb8b61696c1")
+IRIS_MODEL_TYPE = "abot_world_iris_5b"
+_IRIS_VAE_MODES = {"auto", "vram", "q8", "q8_vram", "q8_ram", "ram"}
 
 
 class WorldsStorageError(ValueError):
@@ -175,6 +181,16 @@ def _read_world_archive(path: Path) -> tuple[dict[str, Any], bytes]:
     with the manifest without allocating the potentially multi-gigabyte data.
     Importing the Hy-Nomas reader is lazy to keep storage import CPU-light.
     """
+    try:
+        manifest = _parse_world_manifest(archive_manifest_bytes(path))
+    except WorldsStorageError:
+        raise
+    except (OSError, zipfile.BadZipFile, KeyError, RuntimeError, ValueError) as error:
+        raise WorldsStorageError("World archive manifest could not be read.") from error
+    if manifest.get("model_type") == IRIS_MODEL_TYPE:
+        return _read_iris_world_archive(path, manifest)
+
+    had_world_id = bool(manifest.get("world_id"))
     from models.hy_nomas import world_file
 
     manifest, _tensors, _thumbnail = world_file._read(path, load_tensors=False)
@@ -207,8 +223,7 @@ def _read_world_archive(path: Path) -> tuple[dict[str, Any], bytes]:
             _TensorHeaderOnly(prefix, header, tensor_info.file_size), manifest
         )
         poster = archive.read("poster.jpg")
-    raw_manifest = json.loads(archive_manifest_bytes(path).decode("utf-8"))
-    if not raw_manifest.get("world_id"):
+    if not had_world_id:
         # world_file historically fills this value with uuid4 while parsing.
         # Keep legacy identity deterministic across reads and restarts.
         archive_digest, _size = _digest_file(path)
@@ -225,7 +240,277 @@ def archive_manifest_bytes(path: Path) -> bytes:
         return archive.read(info)
 
 
-def _validate_manifest_for_clip(manifest: Any) -> tuple[int, int, int, int, str | None]:
+def _parse_world_manifest(data: bytes) -> dict[str, Any]:
+    def reject_constant(value):
+        raise WorldsStorageError(f"World manifest contains invalid numeric constant {value}.")
+
+    try:
+        value = json.loads(data.decode("utf-8"), parse_constant=reject_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as error:
+        if isinstance(error, WorldsStorageError):
+            raise
+        raise WorldsStorageError("World manifest is not valid UTF-8 JSON.") from error
+    if not isinstance(value, dict):
+        raise WorldsStorageError("World manifest must be an object.")
+    return value
+
+
+def _validate_iris_manifest(manifest: Any) -> tuple[int, int, int, int, str]:
+    if not isinstance(manifest, dict):
+        raise WorldsStorageError("Iris archive manifest must be an object.")
+    if (manifest.get("format"), manifest.get("version"), manifest.get("model_type")) != (
+        "wgpworld", 1, IRIS_MODEL_TYPE
+    ):
+        raise WorldsStorageError("World archive manifest is not a version 1 ABot-World Iris world.")
+    width, height = manifest.get("width"), manifest.get("height")
+    if (
+        not _is_int(width) or not _is_int(height)
+        or not 0 < width <= MAX_IRIS_DIMENSION
+        or not 0 < height <= MAX_IRIS_DIMENSION
+        or width % 32 or height % 32
+    ):
+        raise WorldsStorageError("Iris world geometry is invalid.")
+    fps = manifest.get("fps")
+    if isinstance(fps, bool) or not isinstance(fps, (int, float)) or not math.isfinite(float(fps)) or float(fps) != 16.0:
+        raise WorldsStorageError("Iris world frame rate must be 16 fps.")
+    if manifest.get("steps") != 4 or manifest.get("window") not in (21, 42):
+        raise WorldsStorageError("Iris world steps or visual memory window is unsupported.")
+    seed = manifest.get("seed")
+    if not _is_int(seed) or not -(1 << 63) <= seed < (1 << 63):
+        raise WorldsStorageError("Iris world seed is invalid.")
+    if manifest.get("iris_vae_mode", "auto") not in _IRIS_VAE_MODES:
+        raise WorldsStorageError("Iris world VAE decoding mode is unsupported.")
+    world_id = manifest.get("world_id")
+    if not isinstance(world_id, str) or not re.fullmatch(r"[0-9a-f]{32}", world_id):
+        raise WorldsStorageError("Iris world identity is invalid.")
+    world = manifest.get("world")
+    description = world.get("description") if isinstance(world, dict) else None
+    if not isinstance(description, str) or not description.strip() or len(description) > 5000:
+        raise WorldsStorageError("Iris world description is invalid.")
+    segments = manifest.get("segments")
+    blocks = manifest.get("blocks")
+    world_segments = world.get("segments")
+    if (
+        not isinstance(segments, list) or not segments or len(segments) > MAX_IRIS_BLOCKS
+        or not isinstance(blocks, list) or not blocks or len(blocks) > MAX_IRIS_BLOCKS
+        or not isinstance(world_segments, list) or len(world_segments) != len(segments)
+    ):
+        raise WorldsStorageError("Iris world segments or blocks are invalid.")
+    block_count = 0
+    full_frames = 0
+    for index, segment in enumerate(segments):
+        frames = segment.get("video_frames") if isinstance(segment, dict) else None
+        if not _is_int(frames) or frames <= 0:
+            raise WorldsStorageError("Iris world segment has an invalid video frame count.")
+        if index == 0:
+            if frames < 13 or (frames - 1) % 12:
+                raise WorldsStorageError("Iris first segment frame count is inconsistent with its latent blocks.")
+            block_count += (frames - 1) // 12
+        else:
+            if frames % 12:
+                raise WorldsStorageError("Iris continuation frame count is inconsistent with its latent blocks.")
+            block_count += frames // 12
+        full_frames += frames
+        world_segment = world_segments[index]
+        if (
+            not isinstance(world_segment, dict)
+            or not isinstance(world_segment.get("visual_description_long"), str)
+            or not isinstance(world_segment.get("description_change"), str)
+            or not isinstance(world_segment.get("instruction"), str)
+            or not isinstance(world_segment.get("camera"), dict)
+            or not isinstance(world_segment["camera"].get("keys"), str)
+        ):
+            raise WorldsStorageError("Iris world contains a malformed description segment.")
+    if block_count != len(blocks):
+        raise WorldsStorageError("Iris world block count does not match its segment timeline.")
+
+    contexts = manifest.get("contexts")
+    if not isinstance(contexts, list) or not 1 <= len(contexts) <= MAX_IRIS_BLOCKS:
+        raise WorldsStorageError("Iris world text contexts are invalid.")
+    context_set = set()
+    for pair in contexts:
+        if (
+            not isinstance(pair, list) or len(pair) != 2
+            or any(not isinstance(value, str) or len(value) > 5000 for value in pair)
+        ):
+            raise WorldsStorageError("Iris world contains a malformed text context.")
+        item = tuple(pair)
+        if item in context_set:
+            raise WorldsStorageError("Iris world contains duplicate text contexts.")
+        context_set.add(item)
+    allowed_keys = {
+        "w", "s", "a", "d", "up", "down", "left", "right",
+        "jump", "crouch", "sprint", "attack", "aim", "roll",
+    }
+    for block in blocks:
+        if (
+            not isinstance(block, dict)
+            or not isinstance(block.get("description"), str)
+            or not isinstance(block.get("local"), str)
+            or (block.get("description"), block.get("local")) not in context_set
+            or not isinstance(block.get("keys"), list)
+            or any(key not in allowed_keys for key in block["keys"])
+        ):
+            raise WorldsStorageError("Iris world contains a malformed latent block.")
+    action_state = manifest.get("action_state")
+    body_keys = {"Space", "Ctrl", "Shift", "MouseLeft", "MouseRight", "Alt"}
+    if (
+        not isinstance(action_state, list) or len(action_state) != 4
+        or not isinstance(action_state[0], list)
+        or any(key not in body_keys for key in action_state[0])
+        or action_state[1] is not None and action_state[1] not in body_keys
+        or not _is_int(action_state[2]) or not 0 <= action_state[2] <= 2
+        or not isinstance(action_state[3], list)
+        or any(key not in body_keys for key in action_state[3])
+    ):
+        raise WorldsStorageError("Iris world action state is invalid.")
+    return width, height, 16, full_frames, world_id
+
+
+def _validate_iris_tensor_header(header_bytes: bytes, data_size: int, manifest: dict[str, Any]) -> None:
+    header = _parse_world_manifest(header_bytes)
+    metadata = header.get("__metadata__", {})
+    if not isinstance(metadata, dict) or any(not isinstance(key, str) or not isinstance(value, str) for key, value in metadata.items()):
+        raise WorldsStorageError("Iris safetensors metadata is invalid.")
+    contexts = manifest["contexts"]
+    expected_names = {"latents", "refs", "mask", *(f"text_{index}" for index in range(len(contexts)))}
+    names = set(header) - {"__metadata__"}
+    if names != expected_names:
+        raise WorldsStorageError("Iris safetensors keys do not match the world manifest.")
+    expected_latent_frames = 1 + 3 * len(manifest["blocks"])
+    expected_shapes = {
+        "latents": [48, expected_latent_frames, manifest["height"] // 16, manifest["width"] // 16],
+        "refs": [5, 48, 1, 32, 32],
+        "mask": [5],
+    }
+    intervals = []
+    for name in names:
+        item = header[name]
+        if not isinstance(item, dict) or set(item) != {"dtype", "shape", "data_offsets"}:
+            raise WorldsStorageError(f"Iris tensor header for {name!r} is malformed.")
+        shape, offsets = item["shape"], item["data_offsets"]
+        if (
+            not isinstance(shape, list) or not shape
+            or any(not _is_int(value) or value <= 0 for value in shape)
+            or not isinstance(offsets, list) or len(offsets) != 2
+            or any(not _is_int(value) for value in offsets)
+        ):
+            raise WorldsStorageError(f"Iris tensor header for {name!r} has an invalid shape or byte range.")
+        start, end = offsets
+        if not 0 <= start <= end <= data_size:
+            raise WorldsStorageError(f"Iris tensor header for {name!r} points outside the tensor data.")
+        dtype = item.get("dtype")
+        itemsize = {"BF16": 2, "F32": 4}.get(dtype) if isinstance(dtype, str) else None
+        if itemsize is None or math.prod(shape) * itemsize != end - start:
+            raise WorldsStorageError(f"Iris tensor header for {name!r} has an invalid dtype or byte count.")
+        if name in expected_shapes:
+            if shape != expected_shapes[name] or item["dtype"] != "BF16":
+                raise WorldsStorageError(f"Iris tensor {name!r} has an incompatible shape or dtype.")
+        else:
+            if (
+                not name.startswith("text_")
+                or len(shape) != 3 or shape[0] != 1 or not 1 <= shape[1] <= MAX_IRIS_TEXT_TOKENS
+                or shape[2] != 4096 or item["dtype"] != "BF16"
+            ):
+                raise WorldsStorageError(f"Iris text tensor {name!r} has an incompatible shape or dtype.")
+            if int(name[5:]) >= len(contexts):
+                raise WorldsStorageError("Iris text tensor index is outside its manifest contexts.")
+        intervals.append((start, end))
+    cursor = 0
+    for start, end in sorted(intervals):
+        if start != cursor:
+            raise WorldsStorageError("Iris safetensors ranges must be contiguous and non-overlapping.")
+        cursor = end
+    if cursor != data_size:
+        raise WorldsStorageError("Iris safetensors payload contains unreferenced bytes.")
+
+
+def _read_iris_world_archive(path: Path, manifest: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+    width, height, _fps, _frames, _world_id = _validate_iris_manifest(manifest)
+    if path.stat().st_size <= 0 or path.stat().st_size > MAX_WORLD_BYTES:
+        raise WorldsStorageError("Iris world archive is empty or exceeds its size limit.")
+    expected = {"manifest.json", "tensors.safetensors", "thumbnail.jpg", "poster.jpg"}
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            members = archive.infolist()
+            if len(members) != len(expected) or {item.filename for item in members} != expected:
+                raise WorldsStorageError("Iris world archive must contain exactly four v1 entries.")
+            if any(
+                item.is_dir()
+                or stat.S_ISLNK(item.external_attr >> 16)
+                or item.compress_type != zipfile.ZIP_STORED
+                for item in members
+            ):
+                raise WorldsStorageError("Iris world archive entries must be regular, uncompressed files.")
+            by_name = {item.filename: item for item in members}
+            bounds = {
+                "manifest.json": 8 << 20,
+                "tensors.safetensors": MAX_WORLD_BYTES,
+                "thumbnail.jpg": 8 << 20,
+                "poster.jpg": MAX_POSTER_BYTES,
+            }
+            for name, maximum in bounds.items():
+                info = by_name[name]
+                if info.file_size <= 0 or info.file_size > maximum or info.compress_size != info.file_size:
+                    raise WorldsStorageError(f"Iris world entry {name!r} has an invalid size.")
+            if archive.read("manifest.json") != archive_manifest_bytes(path):
+                raise WorldsStorageError("Iris world manifest changed while it was being read.")
+            with archive.open("tensors.safetensors", "r") as stream:
+                prefix = stream.read(8)
+                if len(prefix) != 8:
+                    raise WorldsStorageError("Iris safetensors header is truncated.")
+                header_size = int.from_bytes(prefix, "little", signed=False)
+                if not 0 < header_size <= MAX_TENSOR_HEADER_BYTES:
+                    raise WorldsStorageError("Iris safetensors header exceeds its size limit.")
+                header = stream.read(header_size)
+                if len(header) != header_size:
+                    raise WorldsStorageError("Iris safetensors header is truncated.")
+                total_read = len(prefix) + len(header)
+                while True:
+                    chunk = stream.read(8 << 20)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                if total_read != by_name["tensors.safetensors"].file_size:
+                    raise WorldsStorageError("Iris safetensors payload is truncated.")
+            data_size = total_read - 8 - header_size
+            _validate_iris_tensor_header(header, data_size, manifest)
+            thumbnail = archive.read("thumbnail.jpg")
+            poster = archive.read("poster.jpg")
+    except WorldsStorageError:
+        raise
+    except (OSError, zipfile.BadZipFile, KeyError, RuntimeError, ValueError) as error:
+        raise WorldsStorageError("Iris world archive is not a valid bounded ZIP file.") from error
+    for image_data, label in ((thumbnail, "thumbnail"), (poster, "poster")):
+        try:
+            from PIL import Image
+            import io
+
+            with Image.open(io.BytesIO(image_data)) as image:
+                if image.format != "JPEG" or image.width <= 0 or image.height <= 0 or image.width * image.height > 64_000_000:
+                    raise WorldsStorageError(f"Iris world {label} image is invalid.")
+                image.verify()
+        except WorldsStorageError:
+            raise
+        except Exception as error:
+            raise WorldsStorageError(f"Iris world {label} image is invalid.") from error
+    return manifest, _validate_jpeg(poster)
+
+
+def _validate_manifest_for_clip(
+    manifest: Any, parent_manifest: dict[str, Any] | None = None
+) -> tuple[int, int, int, int, str | None]:
+    if isinstance(manifest, dict) and manifest.get("model_type") == IRIS_MODEL_TYPE:
+        width, height, fps, full_frames, world_id = _validate_iris_manifest(manifest)
+        parent_segments = 0 if parent_manifest is None else len(parent_manifest.get("segments", []))
+        if parent_segments < 0 or parent_segments >= len(manifest["segments"]):
+            if parent_manifest is not None:
+                raise WorldsStorageError("Iris continuation did not append a new segment.")
+            return width, height, fps, full_frames, world_id
+        frames = sum(segment["video_frames"] for segment in manifest["segments"][parent_segments:])
+        if frames <= 0:
+            raise WorldsStorageError("Iris world has no frames for its latest generation.")
+        return width, height, fps, frames, world_id
     if not isinstance(manifest, dict) or manifest.get("model_type") != "hy_nomas":
         raise WorldsStorageError("World archive manifest is not a Hy-Nomas world.")
     width, height = manifest.get("width"), manifest.get("height")
@@ -272,17 +557,25 @@ def _validate_manifest_for_clip(manifest: Any) -> tuple[int, int, int, int, str 
     return width, height, 24, expected_frames, archive_world_id
 
 
-def _normalise_probe_result(value: Any) -> dict[str, int | float]:
+def _normalise_probe_result(
+    value: Any, expected_fps: int = 24, *, require_silent: bool = False
+) -> dict[str, int | float]:
     """Accept a compact injected result or ffprobe's JSON result."""
     if not isinstance(value, Mapping):
         raise WorldsStorageError("ffprobe did not return video metadata.")
     if "streams" in value:
         streams = value.get("streams")
-        stream = next(
-            (item for item in streams if isinstance(item, Mapping)), None
-        ) if isinstance(streams, list) else None
+        stream = next((item for item in streams if isinstance(item, Mapping) and item.get("codec_type") == "video"), None) if isinstance(streams, list) else None
+        if stream is None and isinstance(streams, list):
+            stream = next((item for item in streams if isinstance(item, Mapping)), None)
         if stream is None:
             raise WorldsStorageError("Video has no readable video stream.")
+        has_audio = any(
+            isinstance(item, Mapping) and item.get("codec_type") == "audio"
+            for item in streams
+        ) if isinstance(streams, list) else False
+        if require_silent and has_audio:
+            raise WorldsStorageError("Iris world video must not contain an audio stream.")
         value = {
             "width": stream.get("width"),
             "height": stream.get("height"),
@@ -290,6 +583,10 @@ def _normalise_probe_result(value: Any) -> dict[str, int | float]:
             "r_frame_rate": stream.get("r_frame_rate"),
             "avg_frame_rate": stream.get("avg_frame_rate"),
         }
+        if require_silent:
+            value["audio_stream_count"] = int(has_audio)
+    elif require_silent and value.get("audio_stream_count", 0) != 0:
+        raise WorldsStorageError("Iris world video must not contain an audio stream.")
     def as_positive_int(item):
         if isinstance(item, str) and item.isdecimal():
             item = int(item)
@@ -333,9 +630,12 @@ def _normalise_probe_result(value: Any) -> dict[str, int | float]:
         and str(value.get(name)).strip() not in {"", "N/A", "0/0"}
     ]
     rates = [parse_rate(rate) for rate in raw_rates]
-    if not rates or any(rate is None or not math.isclose(rate, 24.0, rel_tol=0.0, abs_tol=0.001) for rate in rates):
-        raise WorldsStorageError("ffprobe must confirm a 24 fps world video.")
-    return {"width": width, "height": height, "frame_count": frames, "fps": 24}
+    if not rates or any(
+        rate is None or not math.isclose(rate, float(expected_fps), rel_tol=0.0, abs_tol=0.001)
+        for rate in rates
+    ):
+        raise WorldsStorageError(f"ffprobe must confirm a {expected_fps} fps world video.")
+    return {"width": width, "height": height, "frame_count": frames, "fps": expected_fps}
 
 
 class WorldsStorage:
@@ -439,11 +739,12 @@ class WorldsStorage:
     @staticmethod
     def _public_record(record: Mapping[str, Any]) -> dict[str, Any]:
         fields = (
-            "world_id", "title", "description", "created_at", "updated_at",
+            "world_id", "model_type", "title", "description", "created_at", "updated_at",
             "video_url", "poster_url", "thumbnail_url", "recording_available",
-            "segment_count", "last_action",
+            "segment_count", "last_action", "fps",
         )
         result = {key: record[key] for key in fields if record.get(key) is not None}
+        result.setdefault("model_type", "hy_nomas")
         result["recording_available"] = record.get("recording_available") is True
         return result
 
@@ -584,16 +885,19 @@ class WorldsStorage:
         manifest, poster = result
         return manifest, _validate_jpeg(poster)
 
-    def _probe(self, path: Path) -> dict[str, int]:
+    def _probe(
+        self, path: Path, expected_fps: int = 24, *, require_silent: bool = False
+    ) -> dict[str, int | float]:
         if self._probe_video_cb is not None:
-            return _normalise_probe_result(self._probe_video_cb(path))
+            return _normalise_probe_result(
+                self._probe_video_cb(path), expected_fps, require_silent=require_silent
+            )
         result = subprocess.run(
             [
                 self.ffprobe,
                 "-v", "error",
-                "-select_streams", "v:0",
                 "-count_frames",
-                "-show_entries", "stream=width,height,nb_read_frames,nb_frames,r_frame_rate,avg_frame_rate",
+                "-show_entries", "stream=codec_type,width,height,nb_read_frames,nb_frames,r_frame_rate,avg_frame_rate",
                 "-of", "json",
                 str(path),
             ],
@@ -605,7 +909,9 @@ class WorldsStorage:
         if result.returncode != 0:
             raise WorldsStorageError(f"ffprobe could not inspect world video: {result.stderr[-1000:]}")
         try:
-            return _normalise_probe_result(json.loads(result.stdout))
+            return _normalise_probe_result(
+                json.loads(result.stdout), expected_fps, require_silent=require_silent
+            )
         except json.JSONDecodeError as error:
             raise WorldsStorageError("ffprobe returned malformed video metadata.") from error
 
@@ -631,10 +937,10 @@ class WorldsStorage:
 
     @staticmethod
     def _validate_probe(
-        probe: Mapping[str, int | float], width: int, height: int, frames: int
+        probe: Mapping[str, int | float], width: int, height: int, frames: int, fps: int = 24
     ) -> None:
-        if probe.get("fps") != 24:
-            raise WorldsStorageError("World video frame rate must be 24 fps.")
+        if probe.get("fps") != fps:
+            raise WorldsStorageError(f"World video frame rate must be {fps} fps.")
         if (probe["width"], probe["height"]) != (width, height):
             raise WorldsStorageError(
                 "World video geometry does not match the validated .wgpworld manifest."
@@ -663,10 +969,22 @@ class WorldsStorage:
             raise WorldsStorageError("Saved parent world archive failed its integrity check.")
         parent_manifest, _parent_poster = self._reader(parent_path)
         parent_geometry = _validate_manifest_for_clip(parent_manifest)
+        model_type = parent.get("model_type", "hy_nomas")
+        if model_type not in {"hy_nomas", IRIS_MODEL_TYPE} or parent_manifest.get("model_type") != model_type:
+            raise WorldsStorageError("Saved parent world model metadata disagrees with its archive.")
+        if request.get("model_type", "hy_nomas") != model_type:
+            raise WorldsStorageError("A world can only be continued with the model that created it.")
+        if model_type == IRIS_MODEL_TYPE:
+            generation_count = len(parent.get("parent_chain", [])) + 1
+            segment_count = len(parent_manifest.get("segments", []))
+        else:
+            generation_count = len(parent_manifest.get("generations", []))
+            segment_count = None
         if (
             parent_geometry[0] != parent.get("width")
             or parent_geometry[1] != parent.get("height")
-            or len(parent_manifest.get("generations", [])) != parent.get("generation_count")
+            or generation_count != parent.get("generation_count")
+            or (segment_count is not None and segment_count != parent.get("segment_count"))
         ):
             raise WorldsStorageError("Saved parent world metadata disagrees with its archive.")
         chain = parent.get("parent_chain")
@@ -698,26 +1016,47 @@ class WorldsStorage:
                 video_hash, video_size = self._copy_into(source_video, stage / "clip.mp4", MAX_VIDEO_BYTES)
                 world_hash, world_size = self._copy_into(source_sidecar, stage / "state.wgpworld", MAX_WORLD_BYTES)
                 manifest, poster = self._reader(stage / "state.wgpworld")
-                width, height, fps, expected_frames, archive_world_id = _validate_manifest_for_clip(manifest)
+                model_type = request.get("model_type", manifest.get("model_type", "hy_nomas"))
+                if model_type not in {"hy_nomas", IRIS_MODEL_TYPE} or manifest.get("model_type") != model_type:
+                    raise WorldsStorageError("Completed world model does not match its owned request.")
+                width, height, fps, expected_frames, archive_world_id = _validate_manifest_for_clip(
+                    manifest, parent_manifest if model_type == IRIS_MODEL_TYPE else None
+                )
                 if parent is not None and (parent.get("width"), parent.get("height")) != (width, height):
                     raise WorldsStorageError("Continued world geometry must match its saved parent.")
                 if parent_manifest is not None:
-                    parent_generations = parent_manifest["generations"]
-                    parent_segments = parent_manifest["segments"]
-                    if (
-                        manifest["generations"][:-1] != parent_generations
-                        or manifest["segments"][:len(parent_segments)] != parent_segments
-                        or manifest["world"]["segments"][:len(parent_manifest["world"]["segments"])]
-                        != parent_manifest["world"]["segments"]
-                    ):
-                        raise WorldsStorageError("Continuation archive does not preserve its verified parent history.")
+                    if model_type == IRIS_MODEL_TYPE:
+                        prefix_fields = (
+                            ("blocks", parent_manifest["blocks"]),
+                            ("segments", parent_manifest["segments"]),
+                            ("contexts", parent_manifest["contexts"]),
+                        )
+                        if any(manifest[key][:len(prefix)] != prefix for key, prefix in prefix_fields):
+                            raise WorldsStorageError("Iris continuation archive does not preserve its verified parent history.")
+                        parent_world_segments = parent_manifest["world"]["segments"]
+                        if manifest["world"]["segments"][:len(parent_world_segments)] != parent_world_segments:
+                            raise WorldsStorageError("Iris continuation archive does not preserve its verified parent descriptions.")
+                    else:
+                        parent_generations = parent_manifest["generations"]
+                        parent_segments = parent_manifest["segments"]
+                        if (
+                            manifest["generations"][:-1] != parent_generations
+                            or manifest["segments"][:len(parent_segments)] != parent_segments
+                            or manifest["world"]["segments"][:len(parent_manifest["world"]["segments"])]
+                            != parent_manifest["world"]["segments"]
+                        ):
+                            raise WorldsStorageError("Continuation archive does not preserve its verified parent history.")
                 _atomic_bytes(stage / "poster.jpg", poster)
                 poster_hash = hashlib.sha256(poster).hexdigest()
-                probe = self._probe(stage / "clip.mp4")
-                self._validate_probe(probe, width, height, expected_frames)
+                probe = self._probe(stage / "clip.mp4", fps, require_silent=fps == 16)
+                self._validate_probe(probe, width, height, expected_frames, fps)
                 self._decode(stage / "clip.mp4")
                 parent_generation_count = int(parent.get("generation_count", 0)) if parent else 0
-                generation_count = len(manifest["generations"])
+                generation_count = (
+                    parent_generation_count + 1
+                    if model_type == IRIS_MODEL_TYPE
+                    else len(manifest["generations"])
+                )
                 if generation_count != parent_generation_count + 1:
                     raise WorldsStorageError("World archive generation history does not match its parent chain.")
                 now = float(self._clock())
@@ -745,6 +1084,7 @@ class WorldsStorage:
                     "job_id": job_id,
                     "client_submission_id": submission_id,
                     "operation": request["operation"],
+                    "model_type": model_type,
                     "parent_world_id": parent_id,
                     "parent_chain": parent_chain,
                     "created_at": created_at,
@@ -864,9 +1204,12 @@ class WorldsStorage:
                 raise FileNotFoundError("World clip chain is unavailable.")
             clips = []
             width, height = chain[0]["width"], chain[0]["height"]
+            fps = int(chain[0].get("fps", 24))
             for record in chain:
                 if (record.get("width"), record.get("height")) != (width, height):
                     raise WorldsStorageError("World clip chain changes geometry and cannot be recorded.")
+                if int(record.get("fps", 24)) != fps:
+                    raise WorldsStorageError("World clip chain changes frame rate and cannot be recorded.")
                 clip = self._world_asset(record["world_id"], record["clip_file"], max_bytes=MAX_VIDEO_BYTES)
                 digest, _size = _digest_file(clip)
                 if digest != record.get("clip_sha256"):
@@ -876,12 +1219,12 @@ class WorldsStorage:
             stage.mkdir(mode=0o700)
             temporary = stage / "recording.mp4"
             try:
-                self._run_concat(clips, temporary, width, height)
+                self._run_concat(clips, temporary, width, height, fps)
                 if not temporary.is_file() or temporary.stat().st_size <= 0 or temporary.stat().st_size > MAX_RECORDING_BYTES:
                     raise WorldsStorageError("ffmpeg did not produce a bounded world recording.")
-                probe = self._probe(temporary)
+                probe = self._probe(temporary, fps, require_silent=fps == 16)
                 expected_frames = sum(int(record["frame_count"]) for record in chain)
-                self._validate_probe(probe, width, height, expected_frames)
+                self._validate_probe(probe, width, height, expected_frames, fps)
                 self._decode(temporary)
                 video_hash, video_size = _digest_file(temporary)
                 _atomic_json(
@@ -892,6 +1235,7 @@ class WorldsStorage:
                         "chain": [record["world_id"] for record in chain],
                         "width": width,
                         "height": height,
+                        "fps": fps,
                         "frame_count": expected_frames,
                         "sha256": video_hash,
                         "size": video_size,
@@ -938,21 +1282,27 @@ class WorldsStorage:
         expected_width, expected_height = chain[0]["width"], chain[0]["height"]
         if (metadata.get("width"), metadata.get("height")) != (expected_width, expected_height):
             raise WorldsStorageError("Existing recording has mismatched source geometry.")
+        expected_fps = int(chain[0].get("fps", 24))
+        if any(int(record.get("fps", 24)) != expected_fps for record in chain):
+            raise WorldsStorageError("World clip chain changes frame rate and cannot be recorded.")
+        if metadata.get("fps", 24) != expected_fps:
+            raise WorldsStorageError("Existing recording has mismatched source frame rate.")
         if metadata.get("size") != video_path.stat().st_size:
             raise WorldsStorageError("Existing recording metadata has an incorrect size.")
         if _digest_file(video_path)[0] != metadata.get("sha256"):
             raise WorldsStorageError("Existing recording failed its integrity check.")
-        probe = self._probe(video_path)
+        probe = self._probe(video_path, expected_fps, require_silent=expected_fps == 16)
         self._validate_probe(
             probe,
             expected_width,
             expected_height,
             expected_frames,
+            expected_fps,
         )
         self._decode(video_path)
         return video_path.resolve(strict=True)
 
-    def _run_concat(self, clips: list[Path], output: Path, width: int, height: int) -> None:
+    def _run_concat(self, clips: list[Path], output: Path, width: int, height: int, fps: int = 24) -> None:
         args: list[str] = [self.ffmpeg, "-nostdin", "-y", "-v", "error"]
         for clip in clips:
             args.extend(["-i", str(clip)])
@@ -961,7 +1311,7 @@ class WorldsStorage:
         for index in range(len(clips)):
             label = f"v{index}"
             graph_parts.append(
-                f"[{index}:v:0]setpts=PTS-STARTPTS,fps=24,scale={width}:{height},setsar=1[{label}]"
+                f"[{index}:v:0]setpts=PTS-STARTPTS,fps={fps},scale={width}:{height},setsar=1[{label}]"
             )
             input_labels.append(f"[{label}]")
         graph = ";".join(graph_parts)
@@ -972,7 +1322,7 @@ class WorldsStorage:
                 "-map", "[outv]",
                 "-an", "-c:v", "libx264", "-threads", "1",
                 "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
-                "-r", "24", "-movflags", "+faststart", str(output),
+                "-r", str(fps), "-movflags", "+faststart", str(output),
             ]
         )
         if self._ffmpeg_runner is not None:

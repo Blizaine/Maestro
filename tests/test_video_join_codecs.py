@@ -21,29 +21,15 @@ FFPROBE = shutil.which("ffprobe")
 
 
 def _load_video_encoding_helper():
-    source_path = APP / "services" / "video_encoding.py"
-    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
-    names = {"get_imageio_codec_params", "get_video_encoding"}
-    nodes = [
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in names
-    ]
-    namespace = {}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source_path), "exec"), namespace)
-    return namespace["get_video_encoding"]
+    from services.video_encoding import get_video_encoding
+
+    return get_video_encoding
 
 
 def _load_imageio_codec_params():
-    source_path = APP / "services" / "video_encoding.py"
-    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
-    function = next(
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "get_imageio_codec_params"
-    )
-    namespace = {}
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(source_path), "exec"), namespace)
-    return namespace["get_imageio_codec_params"]
+    from services.video_encoding import get_imageio_codec_params
+
+    return get_imageio_codec_params
 
 
 def _load_native_codec_params():
@@ -84,6 +70,45 @@ class VideoEncodingCommandTests(unittest.TestCase):
         app_path = str(APP)
         if app_path not in sys.path:
             sys.path.insert(0, app_path)
+
+    def test_opt_in_nvenc_uses_probed_encoder_or_software(self):
+        from services import video_encoding
+
+        for requested, software in (("h264_nvenc", "libx264"), ("hevc_nvenc", "libx265")):
+            for supported, encoder in ((True, requested), (False, software)):
+                with mock.patch.object(video_encoding, "ffmpeg_encoder_available", return_value=supported) as probe:
+                    result = video_encoding.get_video_encoding(requested, "mkv", ffmpeg_bin="test-ffmpeg")
+                    self.assertEqual(result["ffmpeg_args"][:2], ["-c:v", encoder])
+                    self.assertEqual(result["extension"], ".mkv")
+                    probe.assert_called_once_with("test-ffmpeg", requested)
+
+    def test_native_nvenc_failure_retries_software_before_publish(self):
+        from shared.utils import audio_video
+
+        with tempfile.TemporaryDirectory() as work:
+            output = Path(work, "output.mp4")
+            encoders = []
+
+            def open_writer(path, *, codec, **_options):
+                self.assertFalse(output.exists())
+                encoders.append(codec)
+                writer = mock.Mock()
+                writer.close.side_effect = lambda: Path(path).write_bytes(
+                    b"" if codec == "h264_nvenc" else b"encoded",
+                )
+                return writer
+
+            with (
+                mock.patch.object(audio_video.imageio, "get_writer", side_effect=open_writer),
+                mock.patch.object(audio_video, "_get_codec_params", side_effect=[
+                    {"codec": "h264_nvenc"}, {"codec": "libx264"},
+                ]),
+            ):
+                result = audio_video.save_video([], str(output), codec_type="h264_nvenc")
+            self.assertEqual(result, str(output))
+            self.assertEqual(encoders, ["h264_nvenc", "libx264"])
+            self.assertEqual(output.read_bytes(), b"encoded")
+            self.assertEqual(list(Path(work).iterdir()), [output])
 
     def test_encoding_helper_matches_native_codec_and_container_choices(self):
         get_video_encoding = _load_video_encoding_helper()

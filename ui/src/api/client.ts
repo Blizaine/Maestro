@@ -27,6 +27,8 @@ export interface ApiModel {
   /** Per-workflow eligibility computed by the Director backend. */
   director?: DirectorModelCompatibility
   is_downloaded?: boolean
+  /** Server-computed hard hardware requirements that this workstation misses. */
+  hardware_requirements_unmet?: string[]
   // True when the model JSON declares `"nsfw_only": true` in its
   // model block. The UI hides it from selectors and the visibility
   // settings unless servicesConfig.nsfw_mode is enabled.
@@ -37,6 +39,16 @@ export interface ApiFamily {
   id: string
   label: string
   order: number
+}
+
+export class GenerationSubmissionError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+    this.name = 'GenerationSubmissionError'
+  }
 }
 
 export interface ApiResolution {
@@ -99,6 +111,12 @@ export interface ApiJobStatus {
   /** Small job-specific preview; absent on older backends. */
   preview?: GenerationPreview | null
   preview_notice?: string | null
+  /** Trusted LingBot scene outputs, exposed after its archive is validated. */
+  reconstruction_report?: {
+    preview_url: string
+    archive_url: string
+    archive_filename: string
+  } | null
   viggle_preparation?: import('../types').VigglePreparedFrame | null
   error: string | null
   /** Present only on failed jobs that look like CUDA OOMs.
@@ -245,7 +263,7 @@ export async function submitGeneration(
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Generation failed' }))
-    throw new Error(err.detail || 'Generation failed')
+    throw new GenerationSubmissionError(err.detail || 'Generation failed', res.status)
   }
   return res.json()
 }
@@ -467,6 +485,7 @@ export async function submitToolUpscale(params: {
   dlss_depth?: string
   dlss_motion?: string
   temporal_upsampling?: string
+  custom_settings?: Record<string, unknown>
   _editor_operation_id?: string
   _client_submission_id?: string
 }): Promise<{ job_id: string }> {
@@ -2053,6 +2072,14 @@ export async function uploadImage(file: File, options?: { reuseIdentical?: boole
 
 export async function fetchSystemConfig(): Promise<import('../types').SystemConfig> {
   return getJson(`${BASE}/api/v1/system-config`, 'Failed to fetch system config')
+}
+
+export async function clearTritonCache(): Promise<void> {
+  const response = await fetch(`${BASE}/api/v1/system-config/clear-triton-cache`, { method: 'POST' })
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not clear the Triton cache')
+  }
 }
 
 export async function scanModelFolders(): Promise<{ candidates: import('../types').ModelFolderCandidate[] }> {

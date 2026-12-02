@@ -4,6 +4,15 @@ Every dated update announcement from Maestro's first public release onward, newe
 
 [Back to the README](../README.md#updates) · [Detailed changelog](../CHANGELOG.md)
 
+### v4.3.0 (2026-12-01)
+
+Available on **Main and Dev**. This release adds Ideogram 4.0 FP8, Ming Image
+0.2 Design, SenseNova U1.6, Kandinsky image and video upscaling, ABot-World Iris,
+LingBot-Map 2 reconstruction, and MAGI-2 Preview. It also adds NVIDIA video
+encoding, ProRes 422 export, H3 Fused Self Refiner, Sol3 attention and new
+Director retake and prompt guidance improvements.
+[Release notes](RELEASE_NOTES_V4.3.0.md) · [Detailed changes](../CHANGELOG.md#430--2026-12-01)
+
 ### v4.2.0 (2026-11-23)
 
 Available on **Main and Dev**. This release adds 2- and 4-step pi-H3 video,

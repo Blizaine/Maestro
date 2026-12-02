@@ -35,10 +35,16 @@ class TestVedaAssets(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / self.spec["filename"]
             path.write_bytes(self.payload)
-            assets.verify_predictor(str(path), self.spec)
-            path.write_bytes(b"x" * len(self.payload))
-            with self.assertRaisesRegex(ValueError, "SHA-256"):
+            stat = path.stat()
+            last_write = stat.st_mtime_ns
+            with (
+                mock.patch.object(assets.os, "stat", return_value=stat),
+                mock.patch.object(assets, "time_ns", side_effect=(last_write + 1, last_write + 3_000_000_000)),
+            ):
                 assets.verify_predictor(str(path), self.spec)
+                path.write_bytes(b"x" * len(self.payload))
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    assets.verify_predictor(str(path), self.spec)
 
     def test_valid_linked_predictor_skips_download(self):
         from shared.utils import files_locator as fl

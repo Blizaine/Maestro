@@ -3,6 +3,62 @@
 All notable changes to Maestro are documented here. The upstream WanGP
 pipeline's own history lives in [app/docs/CHANGELOG.md](app/docs/CHANGELOG.md).
 
+## [4.3.0] — 2026-12-01
+
+### Studio and finishing
+
+- Add Kandinsky ImageSR 2.0 with 2× and 4× upscaling and a Creativity control.
+  Experimental Kandinsky Video SR 2.0 supports 2×, 2.25× and 4× with the source
+  soundtrack preserved. Both are available in Studio and Media Flow.
+- Add optional Self Refiner for H3 Fused Frames and References, Sol3 attention
+  for compatible H3 models and SparseGP for FlashVSR. Recheck newly written
+  FlashVSR+ checkpoints and H3 Veda predictors before reusing cached checksums.
+- Add NVIDIA H.264 and H.265 encoding with software fallback. Opt in to
+  background saving for eligible single-window H3 Frames clips under
+  Settings → System → Output Codecs.
+- Reuse unchanged LoRA weights between jobs when enabled and memory permits.
+  Clear Maestro's Triton cache from Settings while the workstation is idle.
+- Add ProRes 422 MOV export in Editor and fix Windows media-preview cache
+  races when multiple previews build at once.
+
+### Generation models and Worlds
+
+- Add experimental Ideogram 4.0 FP8 for local text-to-image posters and
+  typography up to 2048 pixels per side. Generate builds structured captions
+  automatically from plain prompts. Prompt enhancement preserves explicit
+  style directions and normalizes single-color palettes and narrow default
+  title boxes. The model uses Ideogram's non-commercial terms.
+- Add Ming Image 0.2 Design for structured layouts, single-image edits, and
+  optional RGBA PNG output. Add SenseNova U1.6 8B MoT for image generation and
+  editing, with 4-step and 8-step accelerator profiles and optional text review.
+  Download the critique from the image's Gallery action menu.
+- Expand model-specific image and video prompting guides for Studio enhancement,
+  Director writing and MCP authoring.
+- Add experimental ABot-World Iris in Worlds. Create from a starting image,
+  add optional character views, and queue movement or text events.
+  Capture a frame, save world state, or record the silent 16 fps clip chain.
+- Reconstruct a scene with experimental LingBot-Map 2. Submit ordered photos or
+  a video with at least eight overlapping views of a static scene. Download a
+  Gaussian splat, point cloud, and camera poses at relative scale. The model
+  requires 16 GiB RAM, 8 GiB VRAM and acknowledgement of its non-commercial terms.
+- Add experimental MAGI-2 Preview in Video Frames. It uses an isolated runtime
+  and offers fixed 10-second text-to-video and start-image clips with sound.
+  The preview requires 96 GiB of system RAM, 8 GiB VRAM and optional model assets.
+
+### Director, setup, and reliability
+
+- Retain individual clips from supported seamless Director renders. Retake a
+  single clip and rejoin the project at the requested duration.
+- Bind H3 dialogue to the declared character and validate every window. Apply
+  HyperFlow's sampling settings consistently in Director. Recover long-song
+  plans in sections and continue from accepted checkpoints.
+- Add Bonsai 2.5 27B Q2 and a smaller Inkling 2 Mini writer option. Preserve
+  hosted provider settings and discover OpenAI models with its standard URL.
+- Resume interrupted CivitAI checkpoint downloads after verifying the remote
+  file identity. Allow authorized MCP actions with an empty request body.
+- Show prompts and available thumbnails in the queue. Refresh active generation
+  previews when Studio returns to the foreground.
+
 ## [4.2.0] — 2026-11-23
 
 Public Main and Dev release. See the [v4.2.0 release notes](docs/RELEASE_NOTES_V4.2.0.md).

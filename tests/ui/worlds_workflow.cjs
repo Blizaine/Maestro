@@ -24,7 +24,11 @@ function assertPublicRequest(request, expectedFields) {
   assert.deepEqual(Object.keys(request).sort(), [...Object.keys(expectedFields), 'client_request_id', 'request_digest'].sort(),
     'The request contains only its typed public operation fields and durable identity');
   for (const serverOnly of ['model_type', 'custom_settings', 'world_output', 'video_length', 'num_inference_steps', 'resolution', 'workspace', 'custom_guide']) {
-    assert.equal(Object.hasOwn(request, serverOnly), false, `${serverOnly} remains server-owned`);
+    if (serverOnly === 'model_type' && expectedFields.model_type === 'abot_world_iris_5b') {
+      assert.equal(request.model_type, expectedFields.model_type, 'Iris model identity is part of its typed public request');
+    } else {
+      assert.equal(Object.hasOwn(request, serverOnly), false, `${serverOnly} remains server-owned`);
+    }
   }
 }
 
@@ -78,11 +82,30 @@ async function attachInterceptedApp(page, bundle, state) {
     if (url.pathname === '/api/v1/worlds' && request.method() === 'GET') {
       return jsonResponse(route, {worlds: state.worlds});
     }
+    if (url.pathname === '/api/v1/worlds/inputs' && request.method() === 'POST') {
+      const upload = {contentType: request.headers()['content-type'], bytes: request.postDataBuffer()?.length || 0};
+      state.uploads.push(upload);
+      assert.match(upload.contentType, /^multipart\/form-data; boundary=/);
+      assert.ok(upload.bytes > 0, 'A selected image is posted as multipart bytes');
+      const uploadId = state.uploads.length === 1 ? 'f'.repeat(32) : 'e'.repeat(32);
+      return jsonResponse(route, {upload_id: uploadId, format: 'jpeg', width: 48, height: 32});
+    }
     if (url.pathname === '/api/v1/worlds/requests' && request.method() === 'POST') {
       const body = request.postDataJSON();
       state.posts.push(body);
       if (body.operation === 'create') {
         state.createRequestId = body.client_request_id;
+        if (state.iris) {
+          state.worlds = [state.publishedWorld];
+          return jsonResponse(route, {
+            client_request_id: body.client_request_id,
+            request_digest: body.request_digest,
+            state: 'published',
+            job_id: 'job-owned-iris-create',
+            job_status: 'completed',
+            world: state.publishedWorld,
+          });
+        }
         // Model an accepted request whose POST response was lost. The client
         // must recover the owner through GET and must not POST it again.
         return route.abort('failed');
@@ -177,6 +200,7 @@ async function main() {
     const state = {
       documentLoads: 0,
       posts: [],
+      uploads: [],
       cancels: [],
       receiptGets: {},
       worlds: [],
@@ -275,6 +299,7 @@ async function main() {
     const mobileState = {
       documentLoads: 0,
       posts: [],
+      uploads: [],
       cancels: [],
       receiptGets: {},
       worlds: [],
@@ -291,6 +316,69 @@ async function main() {
       'Closing the mobile explorer restores focus to its opening control');
     assert.deepEqual(mobileErrors, [], 'The mobile focus workflow has no browser runtime errors');
     await mobile.close();
+
+    const iris = await browser.newPage({viewport: {width: 1365, height: 900}});
+    const irisErrors = [];
+    iris.on('pageerror', error => irisErrors.push(error.message));
+    const irisWorldId = 'c'.repeat(32);
+    const irisState = {
+      iris: true,
+      documentLoads: 0,
+      posts: [],
+      uploads: [],
+      cancels: [],
+      receiptGets: {},
+      worlds: [],
+      createRequestId: null,
+      moveRequestId: null,
+      publishedWorld: {
+        world_id: irisWorldId,
+        model_type: 'abot_world_iris_5b',
+        fps: 16,
+        title: 'Lantern forest',
+        description: 'A lantern-lit forest path',
+        segment_count: 1,
+        recording_available: true,
+      },
+    };
+    await attachInterceptedApp(iris, bundle, irisState);
+    await iris.getByRole('combobox', {name: 'Model for new world'}).selectOption('abot_world_iris_5b');
+    assert.equal(await iris.getByRole('checkbox', {name: /I will use the decoder only under these terms/}).count(), 0,
+      'Iris does not prompt for Hy-Nomas PixelUMM terms');
+    await iris.getByRole('textbox', {name: 'Create a world'}).fill('A lantern-lit forest path');
+    await iris.getByLabel('Iris starting image').setInputFiles({
+      name: 'opening.jpg', mimeType: 'image/jpeg', buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+    });
+    await iris.getByText('Ready: opening.jpg').waitFor({state: 'visible'});
+    await iris.getByLabel('Iris character reference images').setInputFiles([{
+      name: 'head.jpg', mimeType: 'image/jpeg', buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+    }]);
+    await iris.getByText('1. head.jpg').waitFor({state: 'visible'});
+    await iris.getByText(/12 frames per block at 16 fps\. Iris video is silent/).waitFor({state: 'visible'});
+    await iris.getByRole('button', {name: 'Create world'}).click();
+    await iris.getByRole('heading', {name: 'Lantern forest'}).waitFor({state: 'visible', timeout: 5000});
+    assert.equal(irisState.uploads.length, 2, 'Start image and optional reference are uploaded separately');
+    assert.equal(irisState.posts.length, 1, 'Iris world creation is submitted once');
+    const irisCreateFields = {
+      description: 'A lantern-lit forest path',
+      model_type: 'abot_world_iris_5b',
+      operation: 'create',
+      reference_image_ids: ['e'.repeat(32)],
+      start_image_id: 'f'.repeat(32),
+    };
+    assertPublicRequest(irisState.posts[0], irisCreateFields);
+    await iris.getByRole('button', {name: 'Forward'}).click();
+    await iris.getByText('Owned request: queued').waitFor({state: 'visible', timeout: 5000});
+    assert.equal(irisState.posts.length, 2, 'Iris movement continues the selected scene once');
+    assertPublicRequest(irisState.posts[1], {
+      action: 'Forward',
+      duration_ms: 800,
+      model_type: 'abot_world_iris_5b',
+      operation: 'move',
+      world_id: irisWorldId,
+    });
+    assert.deepEqual(irisErrors, [], 'The Iris create and movement workflow has no browser runtime errors');
+    await iris.close();
   } finally {
     await browser.close();
   }

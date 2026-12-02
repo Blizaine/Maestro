@@ -28,6 +28,7 @@ import numpy as np
 
 USE_BLOCK_ATTN = False
 _FLASHVSR_ATTENTION_MODE = None
+_FLASHVSR_UNAVAILABLE_DENSE_MODES = set()
 
 
 def get_flashvsr_attention_mode():
@@ -324,9 +325,17 @@ def flash_attention(qkv_list: list[torch.Tensor], num_heads: int, compatibility_
         q = rearrange(q, "b s (n d) -> b s n d", n=num_heads)
         k = rearrange(k, "b s (n d) -> b s n d", n=num_heads)
         v = rearrange(v, "b s (n d) -> b s n d", n=num_heads)
-        qkv_list = [q, k, v]
-        del q, k, v
-        x = pay_attention(qkv_list, force_attention="sdpa" if compatibility_mode else get_flashvsr_attention_mode(), recycle_q=True)
+        dense_mode = "sdpa" if compatibility_mode else get_flashvsr_attention_mode()
+        if dense_mode in _FLASHVSR_UNAVAILABLE_DENSE_MODES:
+            dense_mode = "sdpa"
+        try:
+            x = pay_attention([q, k, v], force_attention=dense_mode, recycle_q=True)
+        except RuntimeError as error:
+            if dense_mode not in {"sage", "sage2"} or "Failed to find C compiler" not in str(error):
+                raise
+            _FLASHVSR_UNAVAILABLE_DENSE_MODES.add(dense_mode)
+            print(f"[FlashVSR] {dense_mode} cannot initialize without a C compiler. Using SDPA for dense attention.")
+            x = pay_attention([q, k, v], force_attention="sdpa", recycle_q=True)
         x = rearrange(x, "b s n d -> b s (n d)", n=num_heads)
     return x
 

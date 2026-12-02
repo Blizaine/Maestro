@@ -288,16 +288,15 @@ export function ServicesSettingsPanel() {
           </label>
           <select
             value={provider}
-            onChange={e => {
+            onChange={async e => {
               const newProvider = e.target.value
               const updates: Record<string, unknown> = { llm_provider: newProvider }
               // Auto-disable NSFW when switching to a public provider
               if (PUBLIC_PROVIDERS.has(newProvider) && servicesConfig.nsfw_mode) {
                 updates.nsfw_mode = false
               }
-              updateConfig(updates)
-              // Refresh model list for new provider
-              setTimeout(() => loadLlmModels(), 500)
+              await updateConfig(updates)
+              await loadLlmModels()
             }}
             className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
           >
@@ -317,8 +316,10 @@ export function ServicesSettingsPanel() {
               </label>
               <input
                 type="text"
-                value={servicesConfig.llm_remote_url}
-                onChange={e => updateConfig({ llm_remote_url: e.target.value })}
+                value={isOpenAI ? servicesConfig.llm_openai_base_url || '' : servicesConfig.llm_remote_url}
+                onChange={e => updateConfig(isOpenAI
+                  ? { llm_openai_base_url: e.target.value }
+                  : { llm_remote_url: e.target.value })}
                 placeholder={isRemote ? 'http://192.168.1.100:1234' : 'https://api.openai.com'}
                 className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
               />
@@ -370,6 +371,10 @@ export function ServicesSettingsPanel() {
             onChange={e => updateConfig({ llm_model_id: e.target.value })}
             className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
           >
+            <option value="" disabled>Choose an LLM model</option>
+            {servicesConfig.llm_model_id && !filteredModels.some(model => model.id === servicesConfig.llm_model_id) && (
+              <option value={servicesConfig.llm_model_id}>{servicesConfig.llm_model_id}</option>
+            )}
             {filteredModels.map(m => (
               <option key={m.id} value={m.id}>
                 {m.label} ({m.size_hint})
@@ -680,6 +685,7 @@ export function ServicesSettingsPanel() {
             <option value="auto">Auto (SpargeAttn if installed, else Triton)</option>
             <option value="triton_sparse">Triton Sparse (bundled)</option>
             <option value="sparge">SpargeAttn (best with motion — requires install)</option>
+            <option value="sparsegp">SparseGP (Experimental, Auto fallback)</option>
           </select>
           <p className="text-[10px] text-text-muted mt-1">
             SpargeAttn gives the best quality when there's motion but needs a separate install. Auto uses the bundled Triton kernels otherwise.

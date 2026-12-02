@@ -37,6 +37,26 @@ Runtime upgrades are explicit menu actions. A missing performance-runtime marker
 does not automatically run Update when you open the launcher. If offered,
 **Start with Compatibility Runtime** keeps the existing runtime available.
 
+### v4.3.0 (2026-12-01)
+
+- **New image models.** Ideogram 4.0 FP8 generates posters and typography with
+  automatic structured prompts. Ming Image 0.2 Design supports detailed layouts
+  and reference editing. SenseNova U1.6 adds image generation and editing with
+  optional text review.
+- **Kandinsky SR 2.0.** Upscale images and video in Studio and Media Flow. Video
+  upscaling carries the source soundtrack into the finished clip.
+- **New Worlds and video tools.** Explore an image-driven world with ABot-World
+  Iris, reconstruct scenes from photos or video with LingBot-Map 2, or try
+  10-second audio-video generation with MAGI-2 Preview.
+- **More ways to finish a video.** NVIDIA H.264 and H.265 encoding, ProRes 422
+  MOV export, and optional background saving for eligible H3 Frames clips.
+- **Better H3 and Director workflows.** Optional H3 Fused Self Refiner, Sol3
+  attention, per-clip retakes for supported seamless Director projects, and
+  broader model-specific prompting guides.
+
+Maestro v4.3.0 is available on **Main and Dev**.
+[Release notes](docs/RELEASE_NOTES_V4.3.0.md) · [Detailed changes](CHANGELOG.md#430--2026-12-01)
+
 ### v4.2.0 (2026-11-23)
 
 - **Generate H3 video in 2 or 4 steps** with pi-H3 Frames recipes and dedicated
@@ -263,35 +283,6 @@ the workload and hardware. The 8-GB laptop results cover selected workflows with
 Use **Update** in Pinokio, restart Maestro and refresh the browser. See the
 [complete release notes](docs/RELEASE_NOTES_V2.6.0.md) and
 [validation scope](docs/VALIDATION_V2.6.0.md).
-
-### v2.5.0 (2026-09-28)
-
-**LoRA improvements, Qwen Image 2.1 tools, gallery playback and editing, and Windows 10 DLSS**
-
-Includes the v2.4.1 and v2.4.2 updates below.
-
-- **Readable LoRA names:** creator titles and editable display names across Studio, Director and My LoRAs, with version/variant labels and stable release/download dates. Original files and update tracking stay intact.
-- **LoRA-aware enhancement:** active adapters' guides and trigger words reach the prompt writer, including H3 Frames and References. Downloads save available creator guidance automatically without loading an LLM.
-- **Broader H3 LoRA support:** load compatible CivitAI adapters that use flattened module names, while retaining checks for incompatible or ambiguous weights.
-- **Gallery slideshow:** automatically advance after each video, choose 1–10 seconds per image, and transition with the same upward swipe. Viewer controls fade during playback and return when tapped.
-- **Sharper previews and easier uploads:** responsive video posters up to 1920 pixels, plus a fix for Frames image selections disappearing after the mobile photo picker closes.
-- **H3 window timing:** preserve multi-window timing from Enhance through Generate (#160).
-- **Use gallery audio:** send songs, soundtracks and voice samples directly to compatible inputs in the active sidebar, including Director, Studio references, Speech, Revoice and YuE2.
-- **Trim before using:** choose an audio or video excerpt with a waveform or filmstrip, draggable handles, exact times and quick 3/5/10-second selections. Preview or zoom into the range, or use the full clip. Originals stay unchanged.
-- **Krea Identity Edit:** Subject likeness, separate Scene likeness for two references, and Grounding resolution for RAW and Turbo. Settings persist per model and travel with queued jobs, presets and output settings.
-- **Krea reference fixes:** preserve native reference proportions before grounding, fit reference latents without stretching, and hide Turbo's ineffective guidance control while keeping RAW guidance adjustable.
-- **Qwen Image 2.1:** pose/depth/edge transfer, inpainting, LanPaint, outpainting, native **2K** presets, optional reference KV caching, and managed **Viggle Turbo** 4/5/6-step profiles. Updated prompt guidance, base settings and VAE tiling; fixed the inpainting-mode error on ordinary image generation.
-- **H3 and LTX performance:** automatic H3 INT8 ConvRot video VAE selection with INT8 transformers, plus optional Comfy Kitchen kernels on supported RTX 50 hardware with compatibility fallbacks.
-- **Windows 10 DLSS — Experimental:** optional 1x neural enhancement and 1.5x/1.724x/2x/3x upscaling for images and videos. Improved frame processing, audio preservation and worker cleanup. Requires a separate opt-in installation. DLSS Frame Generation is also available on supported Windows 10 systems after its separate installation and hardware/worker capability checks. [Setup guide](docs/DLSS5.md).
-- **Gallery ordering:** keep results in chronological order during generation, refresh and pagination, while retaining the selected item (#155).
-- **Media Info:** timestamps, measured resolution and file details, plus finishing method, scale, before/after resolution and frame rate, source and processing time when available.
-- **Upload cleanup:** delete uploaded media from the gallery with confirmation and protection for inputs used by active jobs.
-
-Use **Update** in Pinokio, restart Maestro and refresh the browser. Your existing projects, settings and media stay in place. Optional model assets download when first used; the Windows 10 DLSS backend requires explicit installation.
-
-[Full v2.5.0 release notes](docs/RELEASE_NOTES_V2.5.0.md) · [Validation and remaining limits](docs/VALIDATION_V2.5.0.md) · [Changelog](CHANGELOG.md)
-
-Included update details: [v2.4.2 release notes](docs/RELEASE_NOTES_V2.4.2.md) and [validation](docs/VALIDATION_V2.4.2.md); [v2.4.1 release notes](docs/RELEASE_NOTES_V2.4.1.md) and [validation](docs/VALIDATION_V2.4.1.md).
 
 ## Requirements
 

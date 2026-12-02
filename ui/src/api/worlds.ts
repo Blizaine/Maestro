@@ -1,13 +1,15 @@
-/** Typed client for the experimental Hy-Nomas Worlds workflow. */
+/** Typed client for the experimental Hy-Nomas and ABot-World Iris workflows. */
 
 const BASE = ''
 const ACK_FIELD = 'acknowledge_pixelumm_noncommercial' as const
+export const IRIS_MODEL_TYPE = 'abot_world_iris_5b' as const
 
 export const PIXELUMM_LICENSE_URL =
   'https://developer.download.nvidia.com/licenses/NVIDIA-OneWay-Noncommercial-License-22Mar2022.pdf'
 
 export interface WorldRecord {
   world_id: string
+  model_type?: 'hy_nomas' | typeof IRIS_MODEL_TYPE
   title?: string
   description?: string
   created_at?: number | string
@@ -18,16 +20,28 @@ export interface WorldRecord {
   recording_available?: boolean
   segment_count?: number
   last_action?: string
+  fps?: number
 }
 
 export type WorldRequestFields =
   | { operation: 'create'; description: string; [ACK_FIELD]: true }
   | { operation: 'continue'; world_id: string; text: string; [ACK_FIELD]: true }
   | { operation: 'move'; world_id: string; action: WorldMoveAction; duration_ms: number; [ACK_FIELD]: true }
+  | { operation: 'create'; model_type: typeof IRIS_MODEL_TYPE; description: string; start_image_id: string; reference_image_ids: string[] }
+  | { operation: 'continue'; model_type: typeof IRIS_MODEL_TYPE; world_id: string; text: string }
+  | { operation: 'move'; model_type: typeof IRIS_MODEL_TYPE; world_id: string; action: WorldMoveAction; duration_ms: number }
 
 export type WorldMoveAction =
   | 'Forward' | 'Backward' | 'Left' | 'Right'
   | 'Look_Left' | 'Look_Right' | 'Look_Up' | 'Look_Down' | 'Wait'
+  | 'Jump' | 'Sprint' | 'Crouch' | 'Attack' | 'Aim' | 'Roll'
+
+export interface UploadedWorldInput {
+  upload_id: string
+  format: string
+  width: number
+  height: number
+}
 
 export type WorldRequest = WorldRequestFields & {
   client_request_id: string
@@ -195,19 +209,30 @@ export function cancelWorldRequest(requestId: string): Promise<WorldRequestRecei
   })
 }
 
-export function downloadWorld(worldId: string): Promise<Blob> {
+export async function uploadWorldInput(file: File): Promise<UploadedWorldInput> {
+  const form = new FormData()
+  form.append('file', file, file.name)
+  const response = await fetch(`${BASE}/api/v1/worlds/inputs`, { method: 'POST', body: form })
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({})) as { detail?: string; error?: string }
+    throw new Error(error.detail || error.error || `World image upload failed (${response.status}).`)
+  }
+  return response.json() as Promise<UploadedWorldInput>
+}
+
+export function downloadWorld(worldId: string, acknowledgePixelummNoncommercial = true): Promise<Blob> {
+  const body = acknowledgePixelummNoncommercial ? JSON.stringify({ [ACK_FIELD]: true }) : undefined
   return requestBlob(`/api/v1/worlds/${encodeURIComponent(worldId)}/save`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ [ACK_FIELD]: true }),
+    ...(body ? { headers: { 'Content-Type': 'application/json' }, body } : {}),
   })
 }
 
-export function recordWorld(worldId: string): Promise<Blob> {
+export function recordWorld(worldId: string, acknowledgePixelummNoncommercial = true): Promise<Blob> {
+  const body = acknowledgePixelummNoncommercial ? JSON.stringify({ [ACK_FIELD]: true }) : undefined
   return requestBlob(`/api/v1/worlds/${encodeURIComponent(worldId)}/record`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ [ACK_FIELD]: true }),
+    ...(body ? { headers: { 'Content-Type': 'application/json' }, body } : {}),
   })
 }
 

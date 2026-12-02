@@ -1,0 +1,43 @@
+{
+    "model": {
+        "name": "MAGI-2 Preview",
+        "architecture": "magi2",
+        "description": "Experimental native MAGI-2 Preview Frames backend. Generates a fixed 10-second audio-video clip from text or text plus one start image.",
+        "selector_help": "Optional public downloads total about 106 GB: the 71.8 GB NVFP4 preview checkpoint, 26.9 GB INT8 ConvRot Qwen3.5 encoder, Stable Audio VAE and Wan 2.2 VAE. First load prepares a separate pinned WanGP runtime. Needs at least 96 GiB system RAM and 8 GiB VRAM. The preview is fixed at 125 frames and 12.5 fps, usually 896x512 or 512x896. Experimental; no weights are bundled.",
+        "URLs": [
+            "magi2_preview_nvfp4.safetensors"
+        ],
+        "download_sources": {
+            "magi2_preview_nvfp4.safetensors": {
+                "url": "https://huggingface.co/DeepBeepMeep/Magi_2/resolve/32cc21d197100a7f19eecc160c7cbd2898fbcd1c/magi2_preview_nvfp4.safetensors",
+                "sha256": "7ab1f8107d1a1bffd7b12cf01cf42c06f9f22eb4d61c24d4a621ef7ee06dfd68",
+                "size_bytes": 71829599560,
+                "anonymous": true
+            },
+            "qwen3_5_27b_text_int8_convrot.safetensors": {
+                "url": "https://huggingface.co/DeepBeepMeep/Magi_2/resolve/32cc21d197100a7f19eecc160c7cbd2898fbcd1c/Qwen3.5-27B/qwen3_5_27b_text_int8_convrot.safetensors",
+                "sha256": "371e560c3d2404c4888ecd2b3c1a8699a28dd42a0fe6c28f6848a9c406998ee5",
+                "size_bytes": 26914519100,
+                "anonymous": true
+            }
+        },
+        "source_repo": "https://huggingface.co/DeepBeepMeep/Magi_2",
+        "source_revision": "32cc21d197100a7f19eecc160c7cbd2898fbcd1c",
+        "license_name": "Apache-2.0 upstream MAGI-2 base; the DeepBeepMeep quantized repository has no separate license declaration",
+        "license_url": "https://huggingface.co/sand-ai/MAGI-2-preview/blob/main/LICENSE",
+        "model_size_gb": 106
+    },
+    "prompt": "context: a quiet botanical greenhouse just after rain\naesthetics: style=natural cinematic realism; mood=curious and calm; color=soft green with warm morning light\naudio: language=none; ambience=light rain dripping from leaves and distant birds; no music\nsubjects:\n - <subject 1> | a red fox :: gender=unknown; clothing=none\ntimeline:\n - 00:00.0-00:04.0 wide view of the greenhouse as the fox steps carefully between wet plants\n - 00:04.0-00:10.0 the fox pauses at a bright leaf, looks toward the camera, then slips behind the foliage",
+    "negative_prompt": "",
+    "resolution": "896x512",
+    "batch_size": 1,
+    "video_length": 125,
+    "num_inference_steps": 100,
+    "guidance_scale": 5.0,
+    "audio_guidance_scale": 7.0,
+    "flow_shift": 7.0,
+    "sample_solver": "unipc",
+    "image_prompt_type": "",
+    "video_prompt_type": "",
+    "prompt_enhancer": ""
+}

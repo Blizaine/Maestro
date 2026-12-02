@@ -65,7 +65,6 @@ _ASPECT_RATIO_GRID_PATH = _ROOT / "ui" / "src" / "components" / "Sidebar" / "Asp
 _MODEL_SELECTOR_PATH = _ROOT / "ui" / "src" / "components" / "Sidebar" / "ModelSelector.tsx"
 _LORA_SELECTOR_PATH = _ROOT / "ui" / "src" / "components" / "SettingsDrawer" / "LoraSelector.tsx"
 _ENHANCE_GUIDES_PATH = _APP / "services" / "enhance_guides.py"
-_PROMPT_POLISH_PATH = _APP / "services" / "director" / "prompt_polish.py"
 _H3_ENHANCE_GUIDE_PATH = _APP / "services" / "llm_guides" / "enhance" / "minimax_h3_video.md"
 _H3_REF2VA_GUIDE_PATH = (
     _APP / "services" / "llm_guides" / "enhance" / "minimax_h3_ref2va_video.md"
@@ -1251,6 +1250,16 @@ class TestMiniMaxH3Definition(unittest.TestCase):
         self.assertEqual(size_next(239, 124, 17, model_def), 124)
         self.assertEqual(size_next(99, 124, 17, model_def), 124)
 
+    def test_planned_seamless_frames_fit_one_pass_without_padding_the_result(self):
+        normalize = _load_h3_memory_helpers()["normalize_h3_window_geometry"]
+        timeline = {
+            "video_length": 248, "sliding_window_size": 345,
+            "minimax_h3_multi_window": True, "h3_window_prompts": ["Opening scene."],
+        }
+        normalize(timeline, {"frames_maximum": 345})
+        self.assertEqual(timeline["video_length"], 248)
+        self.assertEqual(timeline["sliding_window_size"], 345)
+
     def test_h3_single_prompt_is_paced_and_dialogue_partitioned_per_window(self):
         pace = _load_h3_memory_helpers()["pace_h3_sliding_window_prompt"]
         prompt = (
@@ -1640,6 +1649,35 @@ class TestMiniMaxH3Definition(unittest.TestCase):
         self.assertEqual(sequence["sliding_window_size"], 345)
         self.assertEqual(sequence["sliding_window_overlap"], 18)
 
+        from services.h3_sequence_planner import compute_h3_native_sequence_windows
+
+        two_window_sequence = {**sequence, "video_length": 230, "sliding_window_size": 124}
+        fix_settings = _load_source_function(_APP / "wgp.py", "fix_settings")
+        fix_settings.__globals__.update({
+            "get_model_def": lambda _model: model_def,
+            "get_base_model_type": lambda _model: "minimax_h3_ref2va",
+            "get_model_handler": lambda _model: runtime_handler,
+            "any_audio_track": lambda _model: False,
+            "del_in_sequence": lambda value, _letters: value,
+        })
+        # Live submissions are stamped before preset migration. Existing
+        # versionless presets still need the original migration path.
+        stamp = _load_source_function(_LAUNCH_PATH, "_stamp_live_generation_settings_version")
+        stamp.__globals__["wgp"] = types.SimpleNamespace(settings_version=2.58)
+        stamp(two_window_sequence)
+        fix_settings("minimax_h3_ref2va", two_window_sequence)
+        self.assertEqual(two_window_sequence["video_length"], 230)
+        self.assertIsNone(runtime_handler.validate_generative_settings(
+            "minimax_h3_ref2va", model_def, two_window_sequence,
+        ))
+        self.assertEqual(two_window_sequence["video_length"], 230)
+        windows = compute_h3_native_sequence_windows(
+            two_window_sequence["video_length"],
+            window_frames=two_window_sequence["sliding_window_size"],
+            overlap_frames=two_window_sequence["sliding_window_overlap"],
+        )
+        self.assertEqual([(window["start_frame"], window["end_frame"]) for window in windows], [(0, 124), (124, 230)])
+
     def test_first_last_multi_window_toggle_enforces_one_native_pass(self):
         inserted = False
         if str(_APP) not in sys.path:
@@ -1896,7 +1934,7 @@ class TestMiniMaxH3Definition(unittest.TestCase):
         worker_start = launch.index("def _run_generation(")
         worker = launch[worker_start:]
         self.assertLess(
-            worker.index("generation_slot(_gen_lock, job)) as acquired:"),
+            worker.index("generation_slot(_gen_lock, job)"),
             worker.index("_apply_deferred_prompt_enhancement(job, raw_params)"),
         )
         self.assertLess(
@@ -2302,15 +2340,16 @@ class TestMiniMaxH3Definition(unittest.TestCase):
         self.assertIn('md.get("returns_audio", False)', _read(_LAUNCH_PATH))
 
     def test_h3_prompt_guides_cover_native_audio_and_director(self):
-        self.assertIn('"minimax_h3": "minimax_h3_video.md"', _read(_ENHANCE_GUIDES_PATH))
-        self.assertIn('"minimax_h3": "minimax_h3_video"', _read(_PROMPT_POLISH_PATH))
-        self.assertIn(
-            '"minimax_h3_ref2va": "minimax_h3_ref2va_video"',
-            _read(_PROMPT_POLISH_PATH),
-        )
+        with mock.patch.object(sys, "path", [str(_APP), *sys.path]):
+            from services.director.prompt_polish import get_video_guide
+            from services.enhance_guides import get_enhance_guide
+
         enhance_guide = _read(_H3_ENHANCE_GUIDE_PATH)
         dialect_guide = _read(_H3_DIALECT_GUIDE_PATH)
         ref2va_dialect_guide = _read(_H3_REF2VA_DIALECT_GUIDE_PATH)
+        self.assertEqual(get_enhance_guide("minimax_h3", "video"), enhance_guide.strip())
+        self.assertEqual(get_video_guide("minimax_h3", "light"), dialect_guide.strip())
+        self.assertEqual(get_video_guide("minimax_h3_ref2va", "light"), ref2va_dialect_guide.strip())
         self.assertIn("joint video-and-audio", enhance_guide)
         for required in (
             "integrated_multimodal_description:",
@@ -5259,6 +5298,25 @@ class TestMiniMaxH3RuntimeMath(unittest.TestCase):
             output = attention(owned)
         self.assertEqual(owned, [])
         self.assertEqual(tuple(output.shape), (1, 4, 8))
+
+    def test_dense_sage2_recovers_from_missing_sm86_compiler(self):
+        from shared import attention
+
+        device = self.torch.device("cuda:0")
+        runtime = types.ModuleType("triton.runtime")
+        driver = mock.Mock()
+        driver.active.get_current_device.side_effect = RuntimeError("Failed to find C compiler")
+        runtime.driver = driver
+        attention._sage2_runtime_ready.cache_clear()
+        self.addCleanup(attention._sage2_runtime_ready.cache_clear)
+
+        with mock.patch.dict(sys.modules, {"triton.runtime": runtime}), mock.patch.object(
+            attention, "_cuda_capability", return_value=(8, 6)
+        ):
+            self.assertFalse(attention._sage2_runtime_ready(device))
+            self.assertFalse(attention._sage2_runtime_ready(device))
+            self.assertIsNone(attention.sage2_staged_settings(device, "sage2"))
+        driver.active.get_current_device.assert_called_once()
 
     def test_curve_adaln_uses_fp32_math_with_compact_fp16_storage(self):
         from models.minimax_h3.transformer import MiniMaxH3AdaLNProjection

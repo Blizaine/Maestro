@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from functools import wraps
+from io import BytesIO
 import threading
 import uuid
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 from fastapi import FastAPI
 import httpx
 import pytest
+from PIL import Image
 
 
 import sys
@@ -17,6 +19,7 @@ if str(_APP) not in sys.path:
     sys.path.insert(0, str(_APP))
 
 from services.worlds_workflow import (  # noqa: E402
+    IRIS_MODEL_TYPE,
     WORLD_GUIDANCE,
     WORLD_MODEL_TYPE,
     WORLD_RESOLUTION,
@@ -49,6 +52,21 @@ def _payload(operation: str, **specific):
         "client_request_id": str(uuid.uuid4()),
         "request_digest": canonical_request_digest(fields),
     }
+
+
+def _iris_payload(operation: str, **specific):
+    fields = {"operation": operation, "model_type": IRIS_MODEL_TYPE, **specific}
+    return {
+        **fields,
+        "client_request_id": str(uuid.uuid4()),
+        "request_digest": canonical_request_digest(fields),
+    }
+
+
+def _image_bytes():
+    buffer = BytesIO()
+    Image.new("RGB", (48, 32), (40, 110, 90)).save(buffer, format="JPEG")
+    return buffer.getvalue()
 
 
 class WorldsHarness:
@@ -196,6 +214,44 @@ def test_request_contract_digest_prompts_and_fixed_generation_defaults():
     }
 
 
+def test_iris_body_uses_official_world_contract_without_pixelumm_ack_or_audio():
+    create = _iris_payload(
+        "create", description="A lantern-lit forest path", start_image_id="a" * 32,
+        reference_image_ids=["b" * 32],
+    )
+    request_id, fields, digest = normalize_world_request(create)
+    assert request_id == create["client_request_id"]
+    assert digest == create["request_digest"]
+    assert "acknowledge_pixelumm_noncommercial" not in fields
+
+    body = build_generation_body(
+        fields,
+        client_submission_id=request_id,
+        image_start="C:/worlds/inputs/start.jpg",
+        image_refs=["C:/worlds/inputs/head.jpg"],
+    )
+    assert body["model_type"] == IRIS_MODEL_TYPE
+    assert body["prompt"] == "A lantern-lit forest path"
+    assert body["image_prompt_type"] == "S"
+    assert body["video_prompt_type"] == "I"
+    assert body["num_inference_steps"] == 4
+    assert body["video_length"] == 49
+    assert body["resolution"] == "1280x704"
+    assert body["image_refs"] == ["C:/worlds/inputs/head.jpg"]
+    assert body["custom_settings"]["world_output"] == "world_video"
+    assert "acknowledge_pixelumm_noncommercial" not in body["custom_settings"]
+
+    move = _iris_payload("move", world_id="iris-world", action="Sprint", duration_ms=800)
+    _, move_fields, _ = normalize_world_request(move)
+    continued = build_generation_body(
+        move_fields, client_submission_id=move["client_request_id"], custom_guide="C:/worlds/iris.wgpworld"
+    )
+    assert continued["prompt"] == "[Sprint 0.8s]"
+    assert continued["image_prompt_type"] == "T"
+    assert continued["video_length"] == 13
+    assert "video_prompt_type" not in continued
+
+
 @pytest.mark.parametrize("bad", [800.0, True, 0, 10_001])
 def test_move_duration_requires_bounded_integer_milliseconds(bad):
     fields = {"operation": "move", "acknowledge_pixelumm_noncommercial": True,
@@ -281,6 +337,65 @@ async def test_create_move_save_reopen_record_capture_and_publication(tmp_path):
         assert capture.status_code == 200
         assert capture.headers["content-type"] == "image/jpeg"
         assert capture.content.startswith(b"\xff\xd8")
+
+
+@_run_async_test
+async def test_iris_upload_move_save_and_record_need_no_pixelumm_ack(tmp_path):
+    h = WorldsHarness(tmp_path)
+    image = _image_bytes()
+    async with h.client() as client:
+        start = await client.post(
+            "/api/v1/worlds/inputs",
+            files={"file": ("opening.jpg", image, "image/jpeg")},
+        )
+        reference = await client.post(
+            "/api/v1/worlds/inputs",
+            files={"file": ("head.png.jpg", image, "image/jpeg")},
+        )
+        assert start.status_code == reference.status_code == 200
+        start_id, reference_id = start.json()["upload_id"], reference.json()["upload_id"]
+
+        create = _iris_payload(
+            "create", description="A lantern-lit forest path", start_image_id=start_id,
+            reference_image_ids=[reference_id],
+        )
+        accepted = await client.post("/api/v1/worlds/requests", json=create)
+        assert accepted.status_code == 200
+        create_body = h.submit_calls[-1]
+        assert create_body["model_type"] == IRIS_MODEL_TYPE
+        assert Path(create_body["image_start"]).is_file()
+        assert Path(create_body["image_refs"][0]).is_file()
+        assert create_body["video_prompt_type"] == "I"
+        assert "acknowledge_pixelumm_noncommercial" not in create_body["custom_settings"]
+
+        iris_world_id = "iris-world"
+        h.worlds[iris_world_id] = {
+            "world_id": iris_world_id,
+            "model_type": IRIS_MODEL_TYPE,
+            "fps": 16,
+            "title": "Lantern forest",
+            "description": "A lantern-lit forest path",
+            "recording_available": True,
+            "segment_count": 1,
+            "video_url": "/media/iris-world.mp4",
+            "poster_url": "/media/iris-world.jpg",
+        }
+        move = _iris_payload("move", world_id=iris_world_id, action="Forward", duration_ms=800)
+        moved = await client.post("/api/v1/worlds/requests", json=move)
+        assert moved.status_code == 200
+        move_body = h.submit_calls[-1]
+        assert move_body["model_type"] == IRIS_MODEL_TYPE
+        assert move_body["prompt"] == "[Forward 0.8s]"
+        assert move_body["custom_guide"] == str(h.source.resolve())
+        assert move_body["custom_settings"]["world_output"] == "world_video"
+        assert "acknowledge_pixelumm_noncommercial" not in move_body["custom_settings"]
+
+        saved = await client.post(f"/api/v1/worlds/{iris_world_id}/save")
+        recording = await client.post(f"/api/v1/worlds/{iris_world_id}/record")
+        public = await client.get(f"/api/v1/worlds/{iris_world_id}")
+        assert saved.status_code == recording.status_code == public.status_code == 200
+        assert public.json()["world"]["model_type"] == IRIS_MODEL_TYPE
+        assert public.json()["world"]["fps"] == 16
 
 
 @_run_async_test

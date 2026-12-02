@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from io import BytesIO
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
 import sys
+import copy
+import uuid
 import unittest
 import zipfile
 
@@ -23,6 +26,42 @@ from app.services.worlds_storage import (
     _read_world_archive,
     _normalise_probe_result,
 )
+from app.services.worlds_runtime import persist_image_review, persist_reconstruction_sidecar, reconstruction_report
+
+
+class ReconstructionArchiveTests(unittest.TestCase):
+    def test_reconstruction_archive_is_paired_and_downloadable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            preview = Path(folder) / "Room preview.png"
+            preview.write_bytes(b"image")
+            output = BytesIO()
+            with zipfile.ZipFile(output, "w") as archive:
+                archive.writestr("scene.ply", "ply")
+                archive.writestr("points.ply", "ply")
+                archive.writestr("cameras.json", "[]")
+                archive.writestr("manifest.json", json.dumps({
+                    "format": "lingbot-map2-scene", "version": 1,
+                    "files": ["scene.ply", "points.ply", "cameras.json"],
+                }))
+            result = persist_reconstruction_sidecar(preview, {".lingbot.zip": output.getvalue()})
+            self.assertEqual(Path(result).read_bytes(), output.getvalue())
+            report = reconstruction_report({
+                "status": "completed", "workspace": "World Studies",
+                "out_dir": folder, "output_files": [preview.name],
+            })
+            self.assertEqual(report["archive_url"], "/api/v1/file/Room%20preview.lingbot.zip?workspace=World%20Studies")
+            with self.assertRaisesRegex(ValueError, "valid ZIP"):
+                persist_reconstruction_sidecar(preview, {".lingbot.zip": b"bad"})
+
+    def test_image_review_is_saved_beside_its_primary_media(self):
+        with tempfile.TemporaryDirectory() as folder:
+            preview = Path(folder) / "poster.png"
+            preview.write_bytes(b"image")
+            file = Path(persist_image_review(preview, {"_critique.txt": b"Verify the subtitle."}))
+            self.assertEqual(file.name, "poster_critique.txt")
+            self.assertEqual(file.read_text(encoding="utf-8"), "Verify the subtitle.")
+            with self.assertRaises(FileExistsError):
+                persist_image_review(preview, {"_critique.txt": b"A different review."})
 
 
 def _jpeg() -> bytes:
@@ -60,6 +99,60 @@ def _manifest(*, frames=4, generations=1, width=832, height=480, world_id=None):
     if world_id is not None:
         value["world_id"] = world_id
     return value
+
+
+def _iris_manifest(*, segment_frames=(49,), world_id="a" * 32):
+    scene = "A lantern-lit forest path"
+    blocks = []
+    world_segments = []
+    for frames in segment_frames:
+        count = (frames - 1) // 12 if not blocks else frames // 12
+        blocks.extend({"keys": ["w"], "description": scene, "local": ""} for _ in range(count))
+        world_segments.append({
+            "visual_description_long": scene,
+            "description_change": "",
+            "instruction": "",
+            "camera": {"keys": "w"},
+        })
+    return {
+        "format": "wgpworld", "version": 1, "world_id": world_id,
+        "model_type": "abot_world_iris_5b", "width": 32, "height": 32,
+        "fps": 16, "steps": 4, "window": 21, "seed": 37,
+        "iris_vae_mode": "auto",
+        "world": {"description": scene, "segments": world_segments},
+        "segments": [{"video_frames": frames} for frames in segment_frames],
+        "blocks": blocks, "contexts": [[scene, ""]],
+        "action_state": [[], None, 0, []],
+    }
+
+
+def _iris_safetensors(manifest):
+    block_count = len(manifest["blocks"])
+    shapes = {
+        "latents": [48, 1 + 3 * block_count, manifest["height"] // 16, manifest["width"] // 16],
+        "refs": [5, 48, 1, 32, 32],
+        "mask": [5],
+        "text_0": [1, 512, 4096],
+    }
+    header = {}
+    offset = 0
+    for name, shape in shapes.items():
+        size = math.prod(shape) * 2
+        header[name] = {"dtype": "BF16", "shape": shape, "data_offsets": [offset, offset + size]}
+        offset += size
+    encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    encoded += b" " * ((-len(encoded)) % 8)
+    return len(encoded).to_bytes(8, "little") + encoded + bytes(offset)
+
+
+def _iris_archive(manifest, poster):
+    output = BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("manifest.json", json.dumps(manifest, separators=(",", ":")))
+        archive.writestr("tensors.safetensors", _iris_safetensors(manifest))
+        archive.writestr("thumbnail.jpg", poster)
+        archive.writestr("poster.jpg", poster)
+    return output.getvalue()
 
 
 class WorldsStorageTests(unittest.TestCase):
@@ -212,6 +305,104 @@ class WorldsStorageTests(unittest.TestCase):
                     ]
                 }
             )
+
+    def test_ffprobe_confirms_iris_16fps_and_rejects_audio(self):
+        result = _normalise_probe_result(
+            {"streams": [{
+                "codec_type": "video", "width": 32, "height": 32,
+                "nb_read_frames": "49", "r_frame_rate": "16/1", "avg_frame_rate": "16/1",
+            }]},
+            16,
+            require_silent=True,
+        )
+        self.assertEqual(result, {"width": 32, "height": 32, "frame_count": 49, "fps": 16})
+        with self.assertRaisesRegex(WorldsStorageError, "audio stream"):
+            _normalise_probe_result(
+                {"streams": [
+                    {"codec_type": "video", "width": 32, "height": 32,
+                     "nb_read_frames": "49", "r_frame_rate": "16/1", "avg_frame_rate": "16/1"},
+                    {"codec_type": "audio"},
+                ]},
+                16,
+                require_silent=True,
+            )
+
+    def test_real_iris_world_archive_header_is_bounded_and_matches_16fps_schema(self):
+        manifest = _iris_manifest()
+        archive_bytes = _iris_archive(manifest, self.poster)
+        path = self.base / "iris-world.wgpworld"
+        path.write_bytes(archive_bytes)
+        parsed, poster = _read_world_archive(path)
+        self.assertEqual(parsed["model_type"], "abot_world_iris_5b")
+        self.assertEqual((parsed["width"], parsed["height"], parsed["fps"]), (32, 32, 16))
+        self.assertEqual(len(parsed["blocks"]), 4)
+        self.assertEqual(poster, self.poster)
+
+        bad = dict(manifest, fps=24)
+        bad_path = self.base / "wrong-rate.wgpworld"
+        bad_path.write_bytes(_iris_archive(bad, self.poster))
+        with self.assertRaisesRegex(WorldsStorageError, "16 fps"):
+            _read_world_archive(bad_path)
+
+    def test_iris_publish_continue_and_record_preserve_16fps_silent_motion(self):
+        request_id = str(uuid.uuid4())
+        manifest = _iris_manifest()
+        archive = _iris_archive(manifest, self.poster)
+        video = b"iris-create-video"
+        output_name = self._source_files(
+            "iris-create", video, archive, manifest,
+            {"width": 32, "height": 32, "frame_count": 49, "fps": 16},
+        )
+        job, receipt = self._ids(request_id, "job-iris-create", outputs=[output_name])
+        job["out_dir"] = str(self.job_workspace)
+        receipt["request"] = {
+            "operation": "create", "model_type": "abot_world_iris_5b",
+            "description": manifest["world"]["description"],
+        }
+        created = self.storage.publish_completed_generation(job, receipt)["world"]
+        self.assertEqual(created["model_type"], "abot_world_iris_5b")
+        self.assertEqual(created["fps"], 16)
+        self.assertEqual(self.storage._read_record(created["world_id"])["frame_count"], 49)
+        self.assertEqual(created["segment_count"], 1)
+
+        continued_manifest = copy.deepcopy(manifest)
+        continued_manifest["world_id"] = "b" * 32
+        continued_manifest["blocks"].append({"keys": ["w"], "description": manifest["world"]["description"], "local": ""})
+        continued_manifest["segments"].append({"video_frames": 12})
+        continued_manifest["world"]["segments"].append({
+            "visual_description_long": manifest["world"]["description"],
+            "description_change": "",
+            "instruction": "",
+            "camera": {"keys": "w"},
+        })
+        child_request_id = str(uuid.uuid4())
+        child_archive = _iris_archive(continued_manifest, self.poster)
+        child_output = self._source_files(
+            "iris-move", b"iris-move-video", child_archive, continued_manifest,
+            {"width": 32, "height": 32, "frame_count": 12, "fps": 16},
+        )
+        child_job, child_receipt = self._ids(child_request_id, "job-iris-move", outputs=[child_output])
+        child_job["out_dir"] = str(self.job_workspace)
+        child_receipt["request"] = {
+            "operation": "move", "model_type": "abot_world_iris_5b",
+            "world_id": created["world_id"], "action": "Forward", "duration_ms": 800,
+        }
+        moved = self.storage.publish_completed_generation(child_job, child_receipt)["world"]
+        self.assertEqual(moved["fps"], 16)
+        self.assertEqual(moved["segment_count"], 2)
+        moved_record = self.storage._read_record(moved["world_id"])
+        self.assertEqual(moved_record["frame_count"], 12)
+        self.assertEqual(moved_record["generation_count"], 2)
+
+        self.probes[b"recording-2"] = {"width": 32, "height": 32, "frame_count": 61, "fps": 16}
+        recording = self.storage.record_world(moved["world_id"])
+        metadata = json.loads((recording.parent / "recording.json").read_text(encoding="utf-8"))
+        self.assertEqual(metadata["fps"], 16)
+        self.assertEqual(metadata["frame_count"], 61)
+        args = self.ffmpeg_calls[-1]
+        self.assertIn("-an", args)
+        self.assertIn("fps=16", args[args.index("-filter_complex") + 1])
+        self.assertEqual(args[args.index("-r") + 1], "16")
 
     def test_publish_verifies_job_owner_media_manifest_and_is_idempotent(self):
         request_id = "aaaaaaaa-1234-4234-9234-123456789abc"

@@ -27,6 +27,28 @@ HYPERFLOW_STEPS = (4, 6, 8)
 HYPERFLOW_DEFAULT_STEPS = 6
 HYPERFLOW_VIDEO_SHIFT = 12.0
 HYPERFLOW_AUDIO_SHIFT = 3.0
+HYPERFLOW_SAMPLING_DEFAULTS = {
+    "num_inference_steps": HYPERFLOW_DEFAULT_STEPS,
+    "guidance_phases": 1,
+    "guidance_scale": 1.0,
+    "flow_shift": HYPERFLOW_VIDEO_SHIFT,
+    "audio_flow_shift": HYPERFLOW_AUDIO_SHIFT,
+    "sample_solver": "euler",
+    "denoising_strength": 1.0,
+    "minimax_h3_turbo_mode": False,
+    "minimax_h3_turbo_preset": "",
+    "skip_steps_cache_type": "",
+}
+
+
+def apply_flash_sampling_defaults(settings: dict) -> None:
+    """Keep the requested schedule length and restore checkpoint-owned settings."""
+    steps = settings.get("num_inference_steps")
+    if isinstance(steps, str) and steps.strip().isdigit():
+        steps = int(steps)
+    settings.update(HYPERFLOW_SAMPLING_DEFAULTS)
+    if steps in HYPERFLOW_STEPS:
+        settings["num_inference_steps"] = int(steps)
 
 
 def probe_flash_checkpoint(state_dict, metadata, *, num_layers: int = 50) -> dict:

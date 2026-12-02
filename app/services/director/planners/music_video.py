@@ -2638,6 +2638,7 @@ class MusicVideoPlanner(BasePlanner):
         # detailed writer develops that beat over its assigned native clips.
         timeline = [{"clip_index": i, **c} for i, c in enumerate(groups)]
         schema = creative_plan_schema()
+        section_schema = copy.deepcopy(schema)
         schema["minItems"] = schema["maxItems"] = len(groups)
         event_field = schema["items"]["properties"]["source_event_ids"]
         event_ids = [event["event_id"] for event in contract.get("events", [])]
@@ -2647,6 +2648,7 @@ class MusicVideoPlanner(BasePlanner):
             # was a bookkeeping trap even when their visual beats were sound.
             schema["items"]["properties"].pop("source_event_ids")
             schema["items"]["required"].remove("source_event_ids")
+            section_schema["items"]["properties"]["source_event_ids"]["items"]["enum"] = event_ids
             response_properties = {
                 "beats": schema,
                 "source_event_clips": {
@@ -3107,6 +3109,8 @@ class MusicVideoPlanner(BasePlanner):
                 ids_by_group[item["clip_index"]].append(item["event_id"])
 
             def write_section(_batch, start, section, previous):
+                batch_schema = copy.deepcopy(section_schema)
+                batch_schema["minItems"] = batch_schema["maxItems"] = len(section)
                 rows = self._call_llm_json(
                     user_prompt=(
                         "Write only these timeline groups as a JSON array. Use their original "
@@ -3124,11 +3128,11 @@ class MusicVideoPlanner(BasePlanner):
                             ],
                         }, ensure_ascii=False)
                         + lyric_context + "\nRequired JSON schema:\n"
-                        + json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+                        + json.dumps(batch_schema, ensure_ascii=False, separators=(",", ":"))
                     ),
                     system_prompt="Write compact section beats with the supplied source actions and camera constraints. Return only the requested JSON array.",
                     max_tokens=160 * len(section) + 1024, temperature=0.45, thinking_budget=0,
-                    json_schema=schema, remote_json_schema=True,
+                    json_schema=batch_schema, remote_json_schema=True,
                 )
                 return rows
 
@@ -3302,7 +3306,11 @@ class MusicVideoPlanner(BasePlanner):
                     return expand_and_checkpoint(baseline, quality_notes_for(baseline))
         if baseline is not None:
             return expand_and_checkpoint(baseline, quality_notes_for(baseline))
-        if len(groups) >= 12 and focused_map_repair is None:
+        if len(groups) >= 12:
+            # A long outline can be structurally sound even when its event map
+            # and the focused map-only repair are not. Recover through the
+            # section writer, which validates map order, each assigned actor
+            # action, and every accepted batch checkpoint before publishing.
             try:
                 outline = plan_sections()
             except RuntimeError as error:

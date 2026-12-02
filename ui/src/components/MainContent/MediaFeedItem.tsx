@@ -838,14 +838,30 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
     }
   }
 
-  const handleDownload = () => {
+  const handleDownloadFile = (name: string) => {
     const link = document.createElement('a')
-    link.href = getFileUrl(file.name, file.workspace)
-    link.download = file.name
+    link.href = getFileUrl(name, file.workspace)
+    link.download = name
     document.body.appendChild(link)
     link.click()
     document.body.removeChild(link)
   }
+
+  const handleDownload = () => handleDownloadFile(file.name)
+
+  const critiqueFilename = (() => {
+    if (
+      file.type !== 'image'
+      || !meta
+      || meta.source !== 'sidecar'
+      || file.name.includes('/')
+      || file.name.includes('\\')
+    ) return null
+    const match = /^(.+)\.(?:png|jpe?g|webp)$/i.exec(file.name)
+    if (!match) return null
+    const expectedName = `${match[1]}_critique.txt`
+    return meta.model_details?.image_review === expectedName ? expectedName : null
+  })()
 
   return (
     <div
@@ -1226,6 +1242,19 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
                 <Download size={14} />
                 <span>Download</span>
               </button>
+              {critiqueFilename && (
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    handleDownloadFile(critiqueFilename)
+                    setShowActionMenu(false)
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary"
+                >
+                  <Download size={14} />
+                  <span>Download critique</span>
+                </button>
+              )}
               {!browsingUploads && (
                 <>
                   <button
