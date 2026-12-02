@@ -93,6 +93,25 @@ jobs:
           "gguf==0.17.1"
           "triton==3.3.1"
           "easydict==1.13"
+      - name: Experimental models and finishing regressions (CPU only)
+        run: >-
+          python -m pytest -q
+          tests/test_magi2_handler.py
+          tests/test_iris_handler.py
+          tests/test_iris_runtime.py
+          tests/test_lingbot_map2.py
+          tests/test_ming_sensenova_model_defs.py
+          tests/test_ming_sensenova_vae.py
+          tests/test_ming_sensenova_attention_compat.py
+          tests/test_background_video_save.py
+          tests/test_kandinsky_sr.py
+          tests/test_kandinsky_video_io.py
+          tests/test_lora_residency.py
+          tests/test_model_hardware.py
+          tests/test_ideogram4_runtime.py
+          tests/test_model_prompt_guides.py
+          tests/test_director_seamless_retention.py
+          tests/test_gallery_generated_companions.py
       - name: Python unit tests
         # Native-library failures need an active test name and Python stack,
         # rather than an anonymous exit 139 after buffered progress dots.
@@ -126,25 +145,6 @@ jobs:
           tests/test_title_cards.py
           tests/test_production_review.py
           tests/test_production_finishing_graphics.py
-      - name: Experimental models and finishing regressions (CPU only)
-        run: >-
-          python -m pytest -q
-          tests/test_magi2_handler.py
-          tests/test_iris_handler.py
-          tests/test_iris_runtime.py
-          tests/test_lingbot_map2.py
-          tests/test_ming_sensenova_model_defs.py
-          tests/test_ming_sensenova_vae.py
-          tests/test_ming_sensenova_attention_compat.py
-          tests/test_background_video_save.py
-          tests/test_kandinsky_sr.py
-          tests/test_kandinsky_video_io.py
-          tests/test_lora_residency.py
-          tests/test_model_hardware.py
-          tests/test_ideogram4_runtime.py
-          tests/test_model_prompt_guides.py
-          tests/test_director_seamless_retention.py
-          tests/test_gallery_generated_companions.py
 
   agent-access:
     name: Isolated Agent Access protocols and security
