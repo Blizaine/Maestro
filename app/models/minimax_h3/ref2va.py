@@ -804,7 +804,7 @@ def _ref2va_subject_identity_alias_targets(
     """
 
     declaration = re.match(
-        r"^\s*<Subject\s+\d+>\s+is\s+",
+        r"^\s*<Subject\s+\d+>(?:\s*\(S\d+\))?\s+is\s+",
         str(clause or ""),
         re.IGNORECASE,
     )
