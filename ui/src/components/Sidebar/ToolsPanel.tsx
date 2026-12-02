@@ -8,6 +8,13 @@ import { dlssSpatialOptions, useDlssAvailability } from '../../lib/mediaFlow'
 import { FaceRefinerButton } from '../Characters/FaceRefiner'
 import { GalleryInput } from '../shared/GalleryInput'
 import { flashvsrOptions } from '../../lib/flashvsr'
+import {
+  isKandinskyImageSrMethod,
+  isKandinskySrMethod,
+  kandinskyImageSrOptions,
+  kandinskyVideoSrOptions,
+  normalizeKandinskyCreativity,
+} from '../../lib/kandinskySr'
 
 // Upscale methods — same set as Post Processing's Spatial Upsampling, minus the
 // VAE options (those are tied to the generation pipeline, not a standalone clip).
@@ -15,6 +22,7 @@ const upscaleMethods = [
   { value: '', label: 'Original size (temporal only)' },
   ...dlssSpatialOptions,
   ...flashvsrOptions,
+  ...kandinskyVideoSrOptions,
   { value: 'h3_regenerate_ic', label: 'H3 Regenerate 2K IC (Experimental)' },
   { value: 'lanczos1.5', label: 'Lanczos 1.5x (fast)' },
   { value: 'lanczos2', label: 'Lanczos 2x (fast)' },
@@ -22,6 +30,7 @@ const upscaleMethods = [
 
 const imageUpscaleMethods = [
   ...dlssSpatialOptions,
+  ...kandinskyImageSrOptions,
   { value: 'flashvsr2', label: 'FlashVSR v1.1 2× (AI detail)' },
   { value: 'flashvsrplus2', label: 'FlashVSR+ Turbo 2× (AI detail)' },
   { value: 'lanczos1.5', label: 'Lanczos 1.5x (fast)' },
@@ -133,6 +142,9 @@ export function ToolsPanel({
     || (tool === 'revoice' && hasRefs)
   )
   const flashvsrOff = flashvsrMode === 0 && method.startsWith('flashvsr')
+  const kandinskyMethod = isKandinskySrMethod(method)
+  const kandinskyImageMethod = mediaKind === 'image' && isKandinskyImageSrMethod(method)
+  const kandinskyCreativity = normalizeKandinskyCreativity(customSettings?.kandinsky_creativity)
 
   const handleRun = () => {
     // setToolsTool is synchronous; reading from the store immediately after
@@ -233,6 +245,12 @@ export function ToolsPanel({
               const value = e.target.value
               setMethod(value)
               if (value.startsWith('flashvsr') || value === 'h3_regenerate_ic') setParam('temporal_upsampling', '')
+              if (isKandinskyImageSrMethod(value)) {
+                setParam('custom_settings', {
+                  ...(customSettings || {}),
+                  kandinsky_creativity: normalizeKandinskyCreativity(customSettings?.kandinsky_creativity),
+                })
+              }
             }}
             className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
           >
@@ -240,7 +258,17 @@ export function ToolsPanel({
               <option key={o.value} value={o.value} disabled={dlss.disabled(o.value)}>{dlss.label(o.value, o.label)}</option>
             ))}
           </select>
-          {!method.startsWith('flashvsr') && method !== 'h3_regenerate_ic' && <MediaFinishingControls spatial={method} temporal={temporal}
+          {kandinskyImageMethod && <label className="block mt-3 space-y-1.5">
+            <span className="flex items-center justify-between text-[11px] text-text-muted uppercase tracking-wider">
+              <span>Creativity</span><span className="text-text-secondary normal-case">{kandinskyCreativity}</span>
+            </span>
+            <input type="range" min={0} max={8} step={1} value={kandinskyCreativity}
+              onChange={event => setParam('custom_settings', {
+                ...(customSettings || {}),
+                kandinsky_creativity: Number(event.target.value),
+              })} className="w-full" />
+          </label>}
+          {!kandinskyMethod && !method.startsWith('flashvsr') && method !== 'h3_regenerate_ic' && <MediaFinishingControls spatial={method} temporal={temporal}
             onTemporal={value => setParam('temporal_upsampling', value)} options={customSettings || {}} image={mediaKind === 'image'}
             onOptions={value => setParam('custom_settings', value)} />}
           {flashvsrOff && (
@@ -249,7 +277,9 @@ export function ToolsPanel({
             </p>
           )}
           <p className="text-[10px] text-text-muted mt-1.5 leading-snug">
-            {method === 'h3_regenerate_ic'
+            {kandinskyMethod
+              ? `Kandinsky model weights download the first time you run them.${mediaKind === 'video' ? ' Video uses two fixed steps and does not need a prompt.' : ''}`
+              : method === 'h3_regenerate_ic'
               ? 'Refine a single draft from 3.75 to 14.37 seconds at up to 2560 × 1440. Weights download on first use.'
               : 'FlashVSR is model-based super-resolution (sharper, slower; weights download on first use). Lanczos is a fast classic resize.'}
             {mediaKind === 'video' ? " The clip's audio is preserved." : ''}

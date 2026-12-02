@@ -96,6 +96,7 @@ from shared.utils.utils import has_video_file_extension, has_image_file_extensio
 from shared.utils.audio_video import extract_audio_tracks, combine_video_with_audio_tracks, combine_and_concatenate_video_with_audio_tracks, cleanup_temp_audio_files, normalize_audio_pair_volumes_to_temp_files, save_video, save_image, slice_audio_file_from_frame
 from shared.utils.audio_video import save_image_metadata, read_image_metadata, extract_audio_track_to_wav, write_wav_file, save_audio_file, get_audio_codec_extension, append_sliding_window_audio, create_silent_wav_file
 from services.video_encoding import get_video_encoding
+from services.lora_residency import LoraResidency, adapter_set_key
 from shared.utils.audio_metadata import save_audio_metadata, read_audio_metadata, extract_creation_datetime_from_metadata, resolve_audio_creation_datetime
 from shared.utils.video_metadata import save_video_metadata
 from shared.match_archi import match_nvidia_architecture
@@ -187,6 +188,7 @@ task_id = 0
 unique_id = 0
 unique_id_lock = threading.Lock()
 offloadobj = enhancer_offloadobj = wan_model = None
+_lora_residency = LoraResidency()
 reload_needed = True
 # Remembers the VAE-upsampling kwarg last passed to load_models. Used as the
 # fallback comparison target for models whose vae object doesn't expose an
@@ -259,6 +261,7 @@ def clear_gen_cache():
 def release_model():
     global wan_model, offloadobj, reload_needed
     reload_needed = True
+    _lora_residency.clear(unload=offload.unload_loras_from_model)
     wan_model = None
     clear_gen_cache()
     previous_offload, offloadobj = offloadobj, None
@@ -1257,8 +1260,9 @@ def validate_settings(state, model_type, single_prompt, inputs):
     else:
         image_refs = None
 
+    accepts_video_guide = not image_outputs or model_def.get("skip_video_guide_preprocess", False)
     if "V" in video_prompt_type:
-        if image_outputs:
+        if not accepts_video_guide:
             if image_guide is None:
                 gr.Info("You must provide a Control Image")
                 return ret()
@@ -1308,7 +1312,7 @@ def validate_settings(state, model_type, single_prompt, inputs):
         denoising_strength = 1.0
         masking_strength = 1.0
     
-    if image_outputs:
+    if not accepts_video_guide:
         video_guide = None
         video_mask = None
     else:
@@ -2248,6 +2252,14 @@ family_handlers = ["models.wan.wan_handler", "models.wan.ovi_handler", "models.w
 family_handlers.append("models.TTS.fish_audio_small.fish_audio_small_handler")
 family_handlers.append("models.TTS.zonos3.zonos3_handler")
 family_handlers.append("models.hy_nomas.hy_nomas_handler")
+family_handlers.extend([
+    "models.abot_world.iris_handler",
+    "models.lingbot_map2.lingbot_handler",
+    "models.ideogram4.ideogram4_handler",
+    "models.magi2.magi2_handler",
+    "models.ming_image.ming_handler",
+    "models.sensenova_u1.sensenova_u1_handler",
+])
 DEFAULT_LORA_ROOT = "loras"
 
 def register_family_lora_args(parser, lora_root):
@@ -3037,6 +3049,7 @@ def get_runtime_model_def(model_type, runtime_options=None):
         return model_def
     return resolver(dict(model_def), {
         "transformer_quantization": transformer_quantization,
+        "text_encoder_quantization": model_def.get("text_encoder_quantization") or text_encoder_quantization,
         **(runtime_options or {}),
     })
 
@@ -3408,8 +3421,8 @@ def fix_settings(model_type, ui_defaults, min_settings_version = 0):
             ui_defaults["perturbation_layers"] = [14, 19]
 
     audio_prompt_type = ui_defaults.get("audio_prompt_type", None)
-    if settings_version < 2.2: 
-        if not base_model_type in ["vace_1.3B","vace_14B", "sky_df_1.3B", "sky_df_14B", "ltxv_13B"]:
+    if settings_version < 2.2:
+        if base_model_type not in ["vace_1.3B", "vace_14B", "sky_df_1.3B", "sky_df_14B", "ltxv_13B"]:
             for p in  ["sliding_window_size", "sliding_window_overlap", "sliding_window_overlap_noise", "sliding_window_discard_last_frames"]:
                 if p in ui_defaults: del ui_defaults[p]
 
@@ -5164,7 +5177,8 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
     _cumulative_total_locked = [False]  # once locked, total won't grow from overrides
     _current_pass_steps = [num_inference_steps]  # steps in current pass
     _first_override = [True]      # first override sets pass 1 (not an accumulation)
-    def callback(step_idx = -1, latent = None, force_refresh = True, read_state = False, override_num_inference_steps = -1, pass_no = -1, preview_meta=preview_meta, denoising_extra ="", progress_unit = None, total_steps_hint = -1):
+    def callback(step_idx = -1, latent = None, force_refresh = True, read_state = False, override_num_inference_steps = -1, pass_no = -1, preview_meta=preview_meta, denoising_extra ="", progress_unit = None, total_steps_hint = -1, progress_title = None):
+        named_phase = progress_title is not None
         in_pause = False
         with gen_lock:
             process_status = gen.get("process_status", None)
@@ -5208,7 +5222,7 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
             _cumulative_total[0] = total_steps_hint
             _cumulative_total_locked[0] = True
 
-        if override_num_inference_steps > 0:
+        if not named_phase and override_num_inference_steps > 0:
             if _first_override[0]:
                 # First override: sets pass 1 steps (no accumulation yet)
                 _first_override[0] = False
@@ -5237,14 +5251,19 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
                         _cumulative_total[0] = _cumulative_offset[0] + override_num_inference_steps
             gen["num_inference_steps"] = override_num_inference_steps
 
-        num_inference_steps = gen.get("num_inference_steps", 0)
+        num_inference_steps = (
+            override_num_inference_steps
+            if named_phase and override_num_inference_steps > 0
+            else gen.get("num_inference_steps", 0)
+        )
         status = gen["progress_status"]
         state["refresh"] = refresh_id
         if read_state:
             phase, state_step_idx = gen["progress_phase"]
             step_idx = state_step_idx if step_idx < 0 else step_idx + 1
         else:
-            sagegp_runtime.set_step(step_idx + 1)
+            if not named_phase:
+                sagegp_runtime.set_step(step_idx + 1)
             step_idx += 1         
             if gen.get("abort", False):
                 # Model wrappers may clear their flag at generate() entry;
@@ -5256,6 +5275,8 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
                 phase = "Aborting"    
             elif gen.get("early_stop", False):
                 phase = "Early Stop in progress"
+            elif named_phase:
+                phase = progress_title
             elif step_idx  == num_inference_steps:
                 phase = "VAE Decoding"    
             else:
@@ -5279,8 +5300,11 @@ def build_callback(state, pipe, send_cmd, status, num_inference_steps, preview_m
         status_msg = merge_status_context(status, f"{phase} | {format_time(elapsed_time)}")              
         if step_idx >= 0:
             # Report cumulative progress across all passes
-            cum_step = _cumulative_offset[0] + step_idx
-            cum_total = _cumulative_total[0] if _cumulative_total[0] > 0 else num_inference_steps
+            cum_step = step_idx if named_phase else _cumulative_offset[0] + step_idx
+            cum_total = (
+                num_inference_steps
+                if named_phase or _cumulative_total[0] <= 0 else _cumulative_total[0]
+            )
             progress_args = [(cum_step, cum_total), status_msg, cum_total]
             if progress_unit:
                 progress_args.append(progress_unit)
@@ -6892,6 +6916,8 @@ def resolve_h3_attention_override(model_type, override_attention, model_def):
     """Resolve explicit overrides before applying the Pika Flex SLA default."""
 
     requested = str(override_attention or "").strip().lower()
+    if requested == "sol3":
+        return requested
     if requested not in {"", "auto", "default"}:
         from models.minimax_h3.pika_flex import normalize_pika_flex_attention
 
@@ -6944,7 +6970,7 @@ class DynamicClass:
         """Alias for assign() - more dict-like"""
         return self.assign(**dict)
 
-def process_prompt_enhancer(model_def, prompt_enhancer, original_prompts,  image_start, original_image_refs, is_image, audio_only, seed, prompt_enhancer_instructions = None, resolution=None ):
+def process_prompt_enhancer(model_def, prompt_enhancer, original_prompts,  image_start, original_image_refs, is_image, audio_only, seed, prompt_enhancer_instructions = None, resolution=None, *, model_type="" ):
     global enhancer_offloadobj
     prompt_enhancer_mode = str(prompt_enhancer or "")
     prompt_enhancer_instructions = model_def.get("image_prompt_enhancer_instructions" if is_image else "video_prompt_enhancer_instructions", None)
@@ -6994,6 +7020,16 @@ def process_prompt_enhancer(model_def, prompt_enhancer, original_prompts,  image
             )
             prompt_images += original_image_refs[:ref_limit]
     prompt_images = [Image.open(img) if isinstance(img,str) else img for img in prompt_images]
+    if not prompt_enhancer_instructions and not audio_only:
+        from services.authoring_guides import enhancement_supplements
+        from services.enhance_guides import get_enhance_guide
+
+        mode = "image" if is_image else "video"
+        model_type = model_type or model_def.get("architecture") or ""
+        prompt_enhancer_instructions = "\n\n".join([
+            get_enhance_guide(model_type, mode, has_images=bool(prompt_images), model_def=model_def),
+            *enhancement_supplements(mode, model_type),
+        ])
     if len(original_prompts) == 0 and "T" not in prompt_enhancer_mode:
         return None
     else:
@@ -7118,7 +7154,10 @@ def enhance_prompt(state, prompt, prompt_enhancer, multi_images_gen_type, multi_
         progress((i , num_prompts), desc=status, total= num_prompts)
 
         try:
-            enhanced_prompt = process_prompt_enhancer(model_def, prompt_enhancer, [one_prompt],  start_images, original_image_refs, is_image, audio_only, seed, resolution=inputs.get("resolution"))
+            enhanced_prompt = process_prompt_enhancer(
+                model_def, prompt_enhancer, [one_prompt], start_images, original_image_refs,
+                is_image, audio_only, seed, resolution=inputs.get("resolution"), model_type=model_type,
+            )
         except Exception as e:
             unload_prompt_enhancer_runtime()
             enhancer_offloadobj.unload_all()
@@ -7265,7 +7304,7 @@ def concatenate_multi_clip_videos(
     codec_type = codec_type or configured_video.get("video_output_codec", "libx264_8")
     container = container or configured_video.get("video_container", "mp4")
     try:
-        video_encoding = _get_video_encoding(codec_type, container)
+        video_encoding = _get_video_encoding(codec_type, container, ffmpeg_bin=ffmpeg_bin)
     except (TypeError, ValueError) as exc:
         print(f"[Multi-Clip] Invalid video encoding choice: {exc}")
         return False
@@ -8458,7 +8497,7 @@ def generate_video(
             )
         if not os.path.isfile(_h3_output_audio_path):
             raise ValueError("The selected output-only soundtrack is no longer available.")
-        if str(audio_prompt_type or "").strip() == "AD" and (audio_guide or input_waveform is not None):
+        if str(audio_prompt_type or "").strip() == "AD" and audio_guide:
             raise ValueError(
                 "Keep source audio (output only) cannot be combined with a separate "
                 "Frames Music / performance soundtrack. Choose one output soundtrack."
@@ -8514,6 +8553,11 @@ def generate_video(
     vae_upsampling = model_def.get("vae_upsampler", None)
     model_kwargs = {}
     world_generate_kwargs = {}
+    native_video_guide = None
+    if model_def.get("skip_video_guide_preprocess"):
+        # Reconstruction samples the original camera footage across its full
+        # duration. The ordinary guide processor crops to the output length.
+        native_video_guide, video_guide = video_guide, None
     if model_def.get("world_model"):
         from services.worlds_runtime import world_runtime_context, world_generation_context
         model_kwargs.update(world_runtime_context(model_def, custom_settings))
@@ -8675,7 +8719,7 @@ def generate_video(
         else:
             send_cmd("status", f"Loading model {_model_label}...")
         model_load_kwargs = dict(model_kwargs)
-        if model_def.get("external_runtime") == "fish_small":
+        if model_def.get("external_runtime"):
             model_load_kwargs.update(
                 check_cancelled=lambda: bool(gen.get("abort", False)),
                 set_progress_status=set_progress_status,
@@ -8707,6 +8751,15 @@ def generate_video(
     attn = overridden_attention if overridden_attention is not None else attention_mode
     if attn == "auto":
         attn = get_auto_attention()
+    elif attn == "sol3" and (
+        attn not in override_attention_modes_supported
+        or not model_def.get("sol_attention", False)
+        or model_def.get("minimax_h3_pika_flex", False)
+    ):
+        attn = get_auto_attention()
+        note = f"Sol3 is unavailable for this model or runtime. Using {attn} attention."
+        print(f"[MiniMax H3 Sol3] {note}")
+        send_cmd("info", note)
     elif attn == "sol" and not model_def.get("sol_attention", False):
         send_cmd(
             "info",
@@ -8761,6 +8814,8 @@ def generate_video(
         print("[Pika H3 Flex] Sage2 is unavailable in this runtime; using dense SDPA.")
         attn = "sdpa"
     elif attn in sagegp_runtime.MODES and attn not in override_attention_modes_supported:
+        from shared.attention import get_default_attention_mode
+
         fallback = get_default_attention_mode()
         send_cmd("info", f"SageGP mode '{attn}' is unavailable on this GPU. Using {fallback} attention.")
         attn = fallback
@@ -9070,6 +9125,23 @@ def generate_video(
     else:     
         trans_lora, trans2_lora = trans, trans2
 
+    lora_residency_key = None
+    if (
+        server_config.get("keep_loras_loaded") is True
+        and loras_selected
+        and trans_lora is not None and trans2_lora is None
+        and not model_def.get("external_runtime")
+    ):
+        import psutil
+
+        lora_residency_key = adapter_set_key(
+            loras_selected, (model_type, loaded_profile, server_config.get("max_reserved_loras", -1)),
+            available_ram=psutil.virtual_memory().available,
+        )
+    reusable_loras = _lora_residency.take(
+        trans_lora, lora_residency_key, unload=offload.unload_loras_from_model,
+    )
+
     if len(loras_selected) > 0 and not model_def.get("external_runtime"):
         pinnedLora = loaded_profile !=5  # and transformer_loras_filenames == None False # # # 
         preprocess_target = trans_lora if trans_lora is not None else trans
@@ -9105,12 +9177,16 @@ def generate_video(
         }
         retry_loras_unpinned = False
         try:
-            offload.load_loras_into_model(
-                trans_lora,
-                loras_selected,
-                loras_list_mult_choices_nums,
-                **lora_load_kwargs,
-            )
+            if reusable_loras:
+                offload.activate_loras(trans_lora, reusable_loras, loras_list_mult_choices_nums)
+                print("[LoRA] Reused adapters on the loaded model.")
+            else:
+                offload.load_loras_into_model(
+                    trans_lora,
+                    loras_selected,
+                    loras_list_mult_choices_nums,
+                    **lora_load_kwargs,
+                )
         except AssertionError as exc:
             if not (
                 pin_loaded_loras
@@ -9151,7 +9227,14 @@ def generate_video(
     model_filename = get_model_filename(base_model_type)  
 
     _, _, latent_size = get_model_min_frames_and_step(model_type)
-    video_length = normalize_model_total_frame_count(video_length, model_def, window_size=sliding_window_size)
+    planned_h3_frames_timeline = (
+        model_def.get("sliding_window_exact_total_frames", False)
+        and minimax_h3_multi_window is True
+        and bool(h3_window_prompts)
+        and not model_def.get("omni_reference", False)
+    )
+    if not planned_h3_frames_timeline:
+        video_length = normalize_model_total_frame_count(video_length, model_def, window_size=sliding_window_size)
     published_video_length = video_length
     recast_warmup_frames = _resolve_scail2_recast_warmup_frames(
         custom_settings, model_def, video_prompt_type, latent_size,
@@ -9517,14 +9600,19 @@ def generate_video(
             + "."
         )
 
-    def _cleanup_generation_resources():
+    def _cleanup_generation_resources(*, retain_loras=False):
         """Release preparation/runtime state on success, failure, or abort."""
         clear_status(state)
         trans.cache = None
         if hasattr(wan_model, "release_special_loras"):
             wan_model.release_special_loras()
         if not model_def.get("external_runtime"):
-            offload.unload_loras_from_model(trans_lora)
+            retained = retain_loras and _lora_residency.retain(
+                trans_lora, lora_residency_key,
+                deactivate=lambda model: offload.activate_loras(model, []),
+            )
+            if not retained:
+                offload.unload_loras_from_model(trans_lora)
             if trans2_lora is not None:
                 offload.unload_loras_from_model(trans2_lora)
         if trans2 is not None:
@@ -9696,7 +9784,11 @@ def generate_video(
         start_time = time.time()
         if prompt_enhancer_image_caption_model != None and prompt_enhancer !=None and len(prompt_enhancer)>0 and enhancer_mode == 0:
             send_cmd("progress", [0, get_latest_status(state, "Enhancing Prompt")])
-            enhanced_prompts = process_prompt_enhancer(model_def, prompt_enhancer, original_prompts,  image_start if image_start is not None else image_end , original_image_refs, is_image, audio_only, seed, resolution=f"{width}x{height}" )
+            enhanced_prompts = process_prompt_enhancer(
+                model_def, prompt_enhancer, original_prompts,
+                image_start if image_start is not None else image_end, original_image_refs,
+                is_image, audio_only, seed, resolution=f"{width}x{height}", model_type=model_type,
+            )
             unload_prompt_enhancer_runtime()
             if enhanced_prompts is not None:
                 print(f"Enhanced prompts: {enhanced_prompts}" )
@@ -10335,6 +10427,8 @@ def generate_video(
                 # its latent disagree with those tensors.  Later windows do
                 # need their generated history as input_video.
                 input_video_for_model = None if fake_start_image and window_no == 1 else pre_video_guide
+                if native_video_guide is not None:
+                    input_video_for_model = native_video_guide
                 prefix_frames_count = source_video_overlap_frames_count if window_no <= 1 else reuse_frames
                 generation_seed = seed
                 h3_long_sequence_window_policy = None
@@ -10427,6 +10521,7 @@ def generate_video(
                 artifact_metadata = None
                 speech_generation = None
                 model_side_files = None
+                image_suffixes = None
                 samples = call_with_sticky_interrupt(
                     gen,
                     wan_model,
@@ -10707,6 +10802,7 @@ def generate_video(
             if samples != None:
                 if isinstance(samples, dict):
                     model_side_files = samples.get("side_files")
+                    image_suffixes = samples.get("image_suffixes")
                     overlapped_latents = samples.get("latent_slice", None)
                     BGRA_frames = samples.get("BGRA_frames", None)
                     generated_audio = samples.get("audio", generated_audio)
@@ -10894,7 +10990,10 @@ def generate_video(
                         generated_audio = truncate_audio( generated_audio, reuse_frames, 0, fps, output_audio_sampling_rate,)
 
                 source_bound = model_def.get("preserve_guide_frame_count", False)
-                if source_bound or (sliding_window and model_def.get("sliding_window_trim_to_requested", False)):
+                if source_bound or (
+                    (sliding_window or planned_h3_frames_timeline)
+                    and model_def.get("sliding_window_trim_to_requested", False)
+                ):
                     # H3's individual passes must lie on a 17*n+5 grid, but
                     # the joined Studio duration can be any frame count. The
                     # final pass may therefore decode a few extra frames (or
@@ -11022,6 +11121,7 @@ def generate_video(
                     output_frame_count = None
                     any_mmaudio = False
                 else:
+                    send_cmd("status", "Saving video")
                     frames_already_processed_count += sample.shape[1]
                     if bounded_window_output:
                         from shared.utils.window_video_writer import WindowVideoWriter
@@ -11065,6 +11165,8 @@ def generate_video(
                     extension = container
                     output_dir = save_path
                 inputs = get_function_arguments(generate_video, locals())
+                if native_video_guide is not None:
+                    inputs["video_guide"] = native_video_guide
                 # This source is request-only and is consumed exclusively by
                 # the final mux below; keep it out of saved metadata and H3
                 # runtime inputs.
@@ -11090,6 +11192,11 @@ def generate_video(
                     file_name = os.path.basename(get_available_filename(output_dir, file_name))
                 else:
                     file_name = f"{time_flag}_seed{seed}_{sanitize_file_name(truncate_for_filesystem(save_prompt)).strip()}.{extension}"
+                if model_def.get("scene_reconstruction"):
+                    # Reconstruction publishes one preview and a companion with
+                    # the same stem. Distinguish even same-seed submissions.
+                    stem = os.path.splitext(file_name)[0]
+                    file_name = f"{stem[:160]}_{time.time_ns()}.{extension}"
                 video_path = os.path.join(output_dir, file_name)
 
                 # SE trim: remove distorted tail frames at the tensor level before saving
@@ -11125,16 +11232,35 @@ def generate_video(
                     ]
                     print(f"[Progressive] Center-cropped final video: {width}x{height} → {_orig_w}x{_orig_h}")
 
-                if audio_only:
+                deferred_save = None
+                if (
+                    task.get("_background_video_save") is not None
+                    and not (audio_only or is_image or sliding_window or multi_clip_info)
+                    and total_generation == 1 and not gen.get("extra_orders")
+                    and not (BGRA_frames is not None or _retake_stitch_info or model_side_files)
+                    and not (inline_processing or window_video_writer is not None or any_mmaudio)
+                    and not (control_audio_tracks or source_audio_tracks or output_new_audio_filepath or audio_source or _h3_output_audio_path)
+                    and (output_new_audio_data is None or full_generated_audio is not None)
+                    and task["_background_video_save"].reserve(video_path, output_video_frames)
+                ):
+                    deferred_save = task["_background_video_save"]
+                    video_path = str(deferred_save.path)
+                elif audio_only:
                     audio_path = os.path.join(output_dir, file_name)
                     audio_path = save_audio_file(audio_path, sample.squeeze(0), output_audio_sampling_rate, audio_codec)
                     video_path = audio_path
                 elif is_image:
                     image_path = os.path.join(output_dir, file_name)
                     sample =  sample.transpose(1,0)  #c f h w -> f c h w 
+                    if image_suffixes is not None and (
+                        len(image_suffixes) != len(sample) or len(set(image_suffixes)) != len(sample)
+                        or any(not re.fullmatch(r"(?:_\d+)?(?:_fixed\d*)?", suffix) for suffix in image_suffixes)
+                    ):
+                        raise ValueError("The image model returned invalid variant names.")
                     new_image_path = []
                     for no, img in enumerate(sample):  
-                        img_path = os.path.splitext(image_path)[0] + ("" if no==0 else f"_{no}") + ".jpg" 
+                        suffix = image_suffixes[no] if image_suffixes is not None else ("" if no == 0 else f"_{no}")
+                        img_path = os.path.splitext(image_path)[0] + suffix + ".jpg"
                         new_image_path.append(save_image(img, save_file = img_path, quality = image_output_codec or server_config.get("image_output_codec", None)))
 
                     video_path= new_image_path
@@ -11240,6 +11366,15 @@ def generate_video(
                     if len(saved_artifacts) != 1:
                         raise ValueError("Worlds requires one completed video and its native saved state.")
                     persist_world_sidecar(saved_artifacts[0], model_side_files, model_def)
+                elif model_def.get("scene_reconstruction"):
+                    from services.worlds_runtime import persist_reconstruction_sidecar
+                    if len(saved_artifacts) != 1:
+                        raise ValueError("Scene reconstruction requires one preview image.")
+                    persist_reconstruction_sidecar(saved_artifacts[0], model_side_files)
+                elif is_image and model_side_files and "_critique.txt" in model_side_files:
+                    from services.worlds_runtime import persist_image_review
+                    review = persist_image_review(saved_artifacts[0], model_side_files)
+                    artifact_metadata = dict(artifact_metadata or {}, image_review=os.path.basename(review))
                 with lock:
                     artifact_list = gen.setdefault("artifact_list", [])
                     for artifact_path in saved_artifacts:
@@ -11330,6 +11465,19 @@ def generate_video(
                     configs["processing"] = {**inline_processing, "completed_at": end_time}
                 # if sample_is_image: configs["is_image"] = True
                 metadata_choice = server_config.get("metadata_type","metadata")
+                if deferred_save is not None:
+                    from services.background_video_save import write_staged_video
+
+                    deferred_save.write_video = partial(
+                        write_staged_video, frames=tuple(output_video_frames), fps=output_fps,
+                        audio=output_new_audio_data, audio_rate=output_audio_sampling_rate,
+                        container=container, video_codec=server_config.get("video_output_codec"),
+                        audio_codec=server_config.get("audio_output_codec", "aac_128"),
+                        metadata=configs, metadata_type=metadata_choice, embedded_images=embedded_images,
+                    )
+                    # A single window has no downstream reader of this file.
+                    # The Studio worker will publish it after model cleanup.
+                    break
                 video_path = [video_path] if not isinstance(video_path, list) else video_path
                 for no, path in enumerate(video_path):
                     if metadata_choice == "json":
@@ -11732,7 +11880,7 @@ def generate_video(
         if window_video_writer is not None:
             window_video_writer.close()
         seed = set_seed(-1)
-    _cleanup_generation_resources()
+    _cleanup_generation_resources(retain_loras=not gen.get("abort", False))
 
     return not gen.get("abort", False)
 

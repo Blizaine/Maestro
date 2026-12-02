@@ -109,6 +109,19 @@ class H3AttentionFallbackTests(unittest.TestCase):
         self.assertEqual(self.select("auto", ["sdpa", "sage2"])[0], "sage2")
         self.assertEqual(self.select("sdpa", ["sdpa", "sage2"])[0], "sdpa")
 
+    def test_saved_sagegp_request_uses_dense_attention_on_unsupported_gpu(self):
+        result, messages = self.select("sagegp_adaptive", ["sdpa", "sage2"])
+        self.assertEqual(result, "sage2")
+        self.assertTrue(any("SageGP" in message[1] for message in messages))
+
+    def test_sol3_is_retained_on_supported_h3_and_uses_dense_fallback_elsewhere(self):
+        self.assertEqual(self.select("sol3", ["sdpa", "sol3"])[0], "sol3")
+        for compatible in (False, True):
+            with self.subTest(compatible=compatible):
+                result, messages = self.select("sol3", ["sdpa", "sage2"], compatible=compatible)
+                self.assertEqual(result, "sage2")
+                self.assertTrue(any("Sol3 is unavailable" in message[1] for message in messages))
+
     def test_unrelated_models_do_not_gain_sol_support(self):
         result, messages = self.select("sol", ["sdpa", "sage2", "sol"], compatible=False)
         self.assertIs(result, True)

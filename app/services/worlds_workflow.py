@@ -12,7 +12,9 @@ import asyncio
 import hashlib
 import inspect
 import json
+import os
 import re
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -22,13 +24,19 @@ from fastapi.responses import FileResponse, Response
 
 
 WORLD_MODEL_TYPE = "hy_nomas"
+IRIS_MODEL_TYPE = "abot_world_iris_5b"
 WORLD_RESOLUTION = "832x480"
 WORLD_VIDEO_LENGTH = 97
 WORLD_STEPS = 8
 WORLD_GUIDANCE = 1.0
+IRIS_RESOLUTION = "1280x704"
+IRIS_CREATE_VIDEO_LENGTH = 49
+IRIS_MOVE_VIDEO_LENGTH = 13
 MAX_WORLD_FILE_BYTES = 3 * 1024 * 1024 * 1024
 MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_RECORDING_BYTES = 3 * 1024 * 1024 * 1024
+MAX_WORLD_IMAGE_INPUT_BYTES = 32 * 1024 * 1024
+MAX_WORLD_IMAGE_INPUT_TOTAL_BYTES = 512 * 1024 * 1024
 PIXELUMM_LICENSE_URL = (
     "https://developer.download.nvidia.com/licenses/"
     "NVIDIA-OneWay-Noncommercial-License-22Mar2022.pdf"
@@ -38,7 +46,13 @@ _ACTIONS = {
     "Forward", "Backward", "Left", "Right", "Look_Left", "Look_Right",
     "Look_Up", "Look_Down", "Wait",
 }
+_IRIS_ACTIONS = {
+    "Forward", "Backward", "Left", "Right", "Look_Left", "Look_Right",
+    "Look_Up", "Look_Down", "Wait", "Jump", "Sprint", "Crouch",
+    "Attack", "Aim", "Roll",
+}
 _WORLD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_WORLD_INPUT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _TERMINAL = {"completed", "failed", "cancelled"}
 _ACTIVE = {"held", "queued", "running"}
@@ -67,6 +81,73 @@ def canonical_request_digest(request_fields: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _normalize_iris_world_request(payload: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
+    operation = payload.get("operation")
+    specific = {
+        "create": {"description", "start_image_id", "reference_image_ids"},
+        "continue": {"world_id", "text"},
+        "move": {"world_id", "action", "duration_ms"},
+    }.get(operation)
+    common = {"client_request_id", "request_digest", "operation", "model_type"}
+    if specific is None or set(payload) != common | specific:
+        raise HTTPException(status_code=422, detail="Iris request has missing or unsupported fields.")
+    request_id = payload.get("client_request_id")
+    if not isinstance(request_id, str):
+        raise HTTPException(status_code=422, detail="client_request_id must be a UUID.")
+    try:
+        if str(uuid.UUID(request_id)) != request_id:
+            raise ValueError("non-canonical UUID")
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=422, detail="client_request_id must be a canonical UUID.")
+    digest = payload.get("request_digest")
+    if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+        raise HTTPException(status_code=422, detail="request_digest must be a lowercase SHA-256 digest.")
+
+    fields: dict[str, Any] = {"operation": operation, "model_type": IRIS_MODEL_TYPE}
+    if operation == "create":
+        description = payload.get("description")
+        start_id = payload.get("start_image_id")
+        reference_ids = payload.get("reference_image_ids")
+        if not isinstance(description, str) or not description.strip() or len(description.strip()) > 5000:
+            raise HTTPException(status_code=422, detail="description must contain 1 to 5000 characters.")
+        if not isinstance(start_id, str) or not _WORLD_INPUT_ID_RE.fullmatch(start_id):
+            raise HTTPException(status_code=422, detail="start_image_id is invalid.")
+        if not isinstance(reference_ids, list) or len(reference_ids) > 5:
+            raise HTTPException(status_code=422, detail="Iris accepts at most five character reference images.")
+        if any(not isinstance(value, str) or not _WORLD_INPUT_ID_RE.fullmatch(value) for value in reference_ids):
+            raise HTTPException(status_code=422, detail="A character reference image ID is invalid.")
+        if start_id in reference_ids or len(set(reference_ids)) != len(reference_ids):
+            raise HTTPException(status_code=422, detail="Iris image IDs must be unique.")
+        fields.update(
+            description=description.strip(),
+            start_image_id=start_id,
+            reference_image_ids=list(reference_ids),
+        )
+    else:
+        world_id = payload.get("world_id")
+        if not isinstance(world_id, str) or not _WORLD_ID_RE.fullmatch(world_id):
+            raise HTTPException(status_code=422, detail="world_id is invalid.")
+        fields["world_id"] = world_id
+        if operation == "continue":
+            text = payload.get("text")
+            if not isinstance(text, str) or not text.strip() or len(text.strip()) > 2000:
+                raise HTTPException(status_code=422, detail="text must contain 1 to 2000 characters.")
+            fields["text"] = text.strip()
+        else:
+            action = payload.get("action")
+            if action not in _IRIS_ACTIONS:
+                raise HTTPException(status_code=422, detail="action is not supported by Iris.")
+            duration = payload.get("duration_ms")
+            if isinstance(duration, bool) or not isinstance(duration, int) or not 100 <= duration <= 10_000:
+                raise HTTPException(status_code=422, detail="duration_ms must be between 100 and 10000.")
+            fields.update(action=action, duration_ms=duration)
+
+    actual_digest = canonical_request_digest(fields)
+    if digest != actual_digest:
+        raise HTTPException(status_code=409, detail="World request digest does not match its fields.")
+    return request_id, fields, actual_digest
+
+
 def normalize_world_request(payload: Any) -> tuple[str, dict[str, Any], str]:
     """Validate the intentionally small client contract and recompute digest.
 
@@ -76,6 +157,8 @@ def normalize_world_request(payload: Any) -> tuple[str, dict[str, Any], str]:
     """
     if not isinstance(payload, dict):
         raise HTTPException(status_code=422, detail="World request must be a JSON object.")
+    if payload.get("model_type") == IRIS_MODEL_TYPE:
+        return _normalize_iris_world_request(payload)
     operation = payload.get("operation")
     common = {
         "client_request_id", "request_digest", "operation",
@@ -145,7 +228,7 @@ def normalize_world_request(payload: Any) -> tuple[str, dict[str, Any], str]:
 
 
 def build_native_prompt(fields: dict[str, Any]) -> str:
-    """Map the public action form to Hy-Nomas' documented bracket syntax."""
+    """Map a public action form to the selected world's documented syntax."""
     operation = fields["operation"]
     if operation == "create":
         return fields["description"]
@@ -161,8 +244,40 @@ def build_generation_body(
     *,
     client_submission_id: str,
     custom_guide: str | None = None,
+    image_start: str | Path | None = None,
+    image_refs: list[str | Path] | None = None,
 ) -> dict[str, Any]:
     """Create the fixed, trusted generation body used by the app callback."""
+    if fields.get("model_type") == IRIS_MODEL_TYPE:
+        operation = fields["operation"]
+        if operation == "create" and image_start is None:
+            raise ValueError("Iris world creation requires a validated start image.")
+        if operation != "create" and custom_guide is None:
+            raise ValueError("Continuing an Iris world requires its saved state.")
+        body: dict[str, Any] = {
+            "model_type": IRIS_MODEL_TYPE,
+            "prompt": build_native_prompt(fields),
+            "num_inference_steps": 4,
+            "guidance_scale": 1,
+            "video_length": IRIS_CREATE_VIDEO_LENGTH if operation == "create" else IRIS_MOVE_VIDEO_LENGTH,
+            "resolution": IRIS_RESOLUTION,
+            "image_prompt_type": "S" if operation == "create" else "T",
+            "custom_settings": {
+                "world_output": "world_video",
+                "iris_history_frames": "21",
+                "iris_vae_mode": "auto",
+            },
+            "_client_submission_id": client_submission_id,
+        }
+        if image_start is not None:
+            body["image_start"] = str(image_start)
+        if image_refs:
+            body["image_refs"] = [str(path) for path in image_refs]
+            body["video_prompt_type"] = "I"
+        if custom_guide is not None:
+            body["custom_guide"] = custom_guide
+        return body
+
     body: dict[str, Any] = {
         "model_type": WORLD_MODEL_TYPE,
         "prompt": build_native_prompt(fields),
@@ -224,9 +339,9 @@ def _public_world(world: Any) -> dict[str, Any]:
     # storage paths and internal manifest data are never exposed.
     result = {}
     for key in (
-        "world_id", "title", "description", "created_at", "updated_at",
+        "world_id", "model_type", "title", "description", "created_at", "updated_at",
         "video_url", "poster_url", "thumbnail_url", "recording_available",
-        "segment_count", "last_action",
+        "segment_count", "last_action", "fps",
     ):
         value = world.get(key)
         if value is not None:
@@ -234,6 +349,11 @@ def _public_world(world: Any) -> dict[str, Any]:
     world_id = result.get("world_id")
     if not isinstance(world_id, str) or not _WORLD_ID_RE.fullmatch(world_id):
         raise HTTPException(status_code=500, detail="Stored world record has an invalid identifier.")
+    model_type = result.get("model_type", WORLD_MODEL_TYPE)
+    if model_type not in {WORLD_MODEL_TYPE, IRIS_MODEL_TYPE}:
+        raise HTTPException(status_code=500, detail="Stored world record has an unsupported model type.")
+    if model_type == IRIS_MODEL_TYPE and result.get("fps", 16) != 16:
+        raise HTTPException(status_code=500, detail="Stored Iris world does not report its required 16 fps frame rate.")
     if "recording_available" in result:
         result["recording_available"] = result["recording_available"] is True
     return result
@@ -288,6 +408,54 @@ def create_worlds_router(
     root = Path(workspace_root)
     router = APIRouter()
     request_locks: dict[str, asyncio.Lock] = {}
+
+    def input_root() -> Path:
+        try:
+            resolved_root = root.expanduser().resolve()
+            resolved_root.mkdir(parents=True, exist_ok=True)
+            directory = resolved_root / "inputs"
+            if directory.is_symlink():
+                raise OSError("World input directory must not be a symbolic link.")
+            directory.mkdir(mode=0o700, exist_ok=True)
+            if directory.resolve(strict=True).parent != resolved_root:
+                raise OSError("World input directory escaped its storage root.")
+            return directory
+        except OSError as error:
+            raise HTTPException(status_code=503, detail="World image storage is unavailable.") from error
+
+    def resolve_image_input(upload_id: str) -> Path:
+        if not isinstance(upload_id, str) or not _WORLD_INPUT_ID_RE.fullmatch(upload_id):
+            raise HTTPException(status_code=404, detail="World image upload is unavailable.")
+        directory = input_root()
+        matches = [
+            directory / f"{upload_id}{suffix}"
+            for suffix in (".jpg", ".png", ".webp")
+            if (directory / f"{upload_id}{suffix}").is_file()
+        ]
+        if len(matches) != 1:
+            raise HTTPException(status_code=404, detail="World image upload is unavailable.")
+        path = matches[0]
+        try:
+            if path.is_symlink() or path.resolve(strict=True).parent != directory.resolve(strict=True):
+                raise OSError("World image upload path is unsafe.")
+            if not 0 < path.stat().st_size <= MAX_WORLD_IMAGE_INPUT_BYTES:
+                raise OSError("World image upload exceeds its size limit.")
+            from PIL import Image, UnidentifiedImageError
+
+            with Image.open(path) as image:
+                if (
+                    image.format not in {"JPEG", "PNG", "WEBP"}
+                    or image.width <= 0
+                    or image.height <= 0
+                    or image.width > 8192
+                    or image.height > 8192
+                    or image.width * image.height > 64_000_000
+                ):
+                    raise OSError("World image upload has unsupported dimensions or format.")
+                image.verify()
+        except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as error:
+            raise HTTPException(status_code=422, detail="World image upload is not a valid JPEG, PNG, or WebP image.") from error
+        return path.resolve(strict=True)
 
     def lock_for(request_id: str) -> asyncio.Lock:
         return request_locks.setdefault(request_id, asyncio.Lock())
@@ -444,6 +612,75 @@ def create_worlds_router(
                 raise HTTPException(status_code=404, detail="World request was not found.")
             return receipt_view(await reconcile(receipt))
 
+    @router.post("/api/v1/worlds/inputs")
+    async def upload_world_input(request: Request):
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > MAX_WORLD_IMAGE_INPUT_BYTES + (1 << 20):
+                    raise HTTPException(status_code=413, detail="World image exceeds the 32 MiB upload limit.")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Content-Length is invalid.")
+        try:
+            form = await request.form()
+        except Exception as error:
+            raise HTTPException(status_code=415, detail="Send a JPEG, PNG, or WebP image using multipart form data.") from error
+        upload = form.get("file")
+        if upload is None or not callable(getattr(upload, "read", None)):
+            raise HTTPException(status_code=422, detail="An image file is required.")
+        directory = input_root()
+        used = sum(
+            path.stat().st_size
+            for path in directory.iterdir()
+            if path.is_file() and not path.is_symlink() and path.suffix.lower() in {".jpg", ".png", ".webp"}
+        )
+        if used >= MAX_WORLD_IMAGE_INPUT_TOTAL_BYTES:
+            raise HTTPException(status_code=507, detail="World image storage has reached its 512 MiB limit.")
+        upload_id = uuid.uuid4().hex
+        temporary = directory / f".{upload_id}.tmp"
+        size = 0
+        try:
+            with temporary.open("xb") as destination:
+                while True:
+                    chunk = await upload.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_WORLD_IMAGE_INPUT_BYTES or used + size > MAX_WORLD_IMAGE_INPUT_TOTAL_BYTES:
+                        raise HTTPException(status_code=413, detail="World image storage limit was exceeded.")
+                    destination.write(chunk)
+                destination.flush()
+                os.fsync(destination.fileno())
+            from PIL import Image, UnidentifiedImageError
+
+            try:
+                with Image.open(temporary) as image:
+                    image_format = image.format
+                    width, height = image.size
+                    if (
+                        image_format not in {"JPEG", "PNG", "WEBP"}
+                        or width <= 0
+                        or height <= 0
+                        or width > 8192
+                        or height > 8192
+                        or width * height > 64_000_000
+                    ):
+                        raise ValueError("World image format or dimensions are unsupported.")
+                    image.verify()
+            except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as error:
+                raise HTTPException(status_code=422, detail="World image upload is not a valid JPEG, PNG, or WebP image.") from error
+            suffix = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}[image_format]
+            destination = directory / f"{upload_id}{suffix}"
+            os.replace(temporary, destination)
+            return {"upload_id": upload_id, "format": image_format.lower(), "width": width, "height": height}
+        finally:
+            temporary.unlink(missing_ok=True)
+            close = getattr(upload, "close", None)
+            if callable(close):
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
+
     @router.get("/api/v1/worlds")
     async def get_worlds():
         values = await _call(list_worlds)
@@ -478,8 +715,23 @@ def create_worlds_router(
             # For an existing receipt this path is skipped, so a duplicate can
             # still reconcile even if the user's original file was moved.
             source_path = None
+            start_image_path = None
+            reference_image_paths: list[Path] = []
             if fields["operation"] != "create":
+                source_world = await _call(get_world, fields["world_id"])
+                source_public = _world_for_id(source_world, fields["world_id"])
+                source_model_type = source_public.get("model_type", WORLD_MODEL_TYPE)
+                request_model_type = fields.get("model_type", WORLD_MODEL_TYPE)
+                if source_model_type != request_model_type:
+                    raise HTTPException(status_code=409, detail="World model does not match the requested action.")
+                fields["model_type"] = source_model_type
                 source_path = await resolve_source_path(fields["world_id"])
+            elif fields.get("model_type") == IRIS_MODEL_TYPE:
+                start_image_path = resolve_image_input(fields["start_image_id"])
+                reference_image_paths = [
+                    resolve_image_input(upload_id)
+                    for upload_id in fields.get("reference_image_ids", [])
+                ]
 
             receipt: dict[str, Any] = {
                 "version": 1,
@@ -497,6 +749,8 @@ def create_worlds_router(
                 fields,
                 client_submission_id=request_id,
                 custom_guide=str(source_path) if source_path is not None else None,
+                image_start=str(start_image_path) if start_image_path is not None else None,
+                image_refs=[str(path) for path in reference_image_paths],
             )
             try:
                 accepted = await _call(submit_generation, body)
@@ -596,15 +850,18 @@ def create_worlds_router(
             payload = await request.json()
         except Exception:
             payload = None
-        if not isinstance(payload, dict) or payload != {"acknowledge_pixelumm_noncommercial": True}:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Acknowledge PixelUMM's non-commercial terms before downloading: {PIXELUMM_LICENSE_URL}",
-            )
         world = await _call(get_world, safe_id)
         if not isinstance(world, dict):
             raise HTTPException(status_code=404, detail="World was not found.")
-        _world_for_id(world, safe_id)
+        public = _world_for_id(world, safe_id)
+        if public.get("model_type", WORLD_MODEL_TYPE) == WORLD_MODEL_TYPE:
+            if not isinstance(payload, dict) or payload != {"acknowledge_pixelumm_noncommercial": True}:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Acknowledge PixelUMM's non-commercial terms before downloading: {PIXELUMM_LICENSE_URL}",
+                )
+        elif payload not in (None, {}):
+            raise HTTPException(status_code=422, detail="World download does not accept request fields.")
         try:
             value = await _call(save_world, safe_id)
         except (FileNotFoundError, KeyError):
@@ -618,16 +875,19 @@ def create_worlds_router(
         world = await _call(get_world, safe_id)
         if not isinstance(world, dict):
             raise HTTPException(status_code=404, detail="World was not found.")
-        _world_for_id(world, safe_id)
+        public = _world_for_id(world, safe_id)
         try:
             payload = await request.json()
         except Exception:
             payload = None
-        if not isinstance(payload, dict) or payload != {"acknowledge_pixelumm_noncommercial": True}:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Acknowledge PixelUMM's non-commercial terms before recording: {PIXELUMM_LICENSE_URL}",
-            )
+        if public.get("model_type", WORLD_MODEL_TYPE) == WORLD_MODEL_TYPE:
+            if not isinstance(payload, dict) or payload != {"acknowledge_pixelumm_noncommercial": True}:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Acknowledge PixelUMM's non-commercial terms before recording: {PIXELUMM_LICENSE_URL}",
+                )
+        elif payload not in (None, {}):
+            raise HTTPException(status_code=422, detail="World recording does not accept request fields.")
         if world.get("recording_available") is not True:
             raise HTTPException(status_code=409, detail="Recording is unavailable because this world has no saved clip chain.")
         try:

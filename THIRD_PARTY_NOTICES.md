@@ -278,3 +278,16 @@ Source: https://github.com/deepbeepmeep/WanGP/tree/9905f0df941e5ec7b0c80e32555d3
 The optional kernel wheels and H3/FlashVSR+ model assets download separately;
 this source change redistributes none of those weights or wheels. See
 `docs/optional-kernel-pins.md` and `docs/H3-LightX2V-Accelerators.md` for pins.
+
+## Models added in Maestro v4.3.0
+
+WanGP contributions to the new model runtimes retain the
+[WanGP Community License 2.0](app/models/LICENSE.WanGP.txt). Comfy-Org's
+Ideogram FP8 package and the upstream architecture and weights have separate
+terms. [Ideogram 4 notices](app/models/ideogram4/THIRD_PARTY_NOTICES.md)
+
+The Ming port retains the [upstream MIT license](app/models/ming_image/LICENSE.upstream).
+Separate component notices and model terms are included for
+[ABot-World Iris](app/models/abot_world/THIRD_PARTY_NOTICES.md),
+[MAGI-2](app/models/magi2/NOTICE.md) and
+[LingBot-Map 2](app/models/lingbot_map2/LICENSE.txt).

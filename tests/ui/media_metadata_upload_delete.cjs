@@ -21,6 +21,15 @@ const files = {
   legacyLanczos: {name: 'legacy-lanczos.png', workspace: 'Workspace-A', id: 'Workspace-A/legacy-lanczos.png',
     type: 'image', mode: 'image', path: 'C:/test/legacy-lanczos.png', url: '/api/v1/file/legacy-lanczos.png?workspace=Workspace-A',
     size: 200, created_at: fileDate, favorite: false, metadata_ready: true},
+  reviewed: {name: 'mint-poster.png', workspace: 'Workspace-A', id: 'Workspace-A/mint-poster.png',
+    type: 'image', mode: 'image', path: 'C:/test/mint-poster.png', url: '/api/v1/file/mint-poster.png?workspace=Workspace-A',
+    size: 220, created_at: fileDate, favorite: false, metadata_ready: true},
+  untrustedReview: {name: 'untrusted-review.png', workspace: 'Workspace-A', id: 'Workspace-A/untrusted-review.png',
+    type: 'image', mode: 'image', path: 'C:/test/untrusted-review.png', url: '/api/v1/file/untrusted-review.png?workspace=Workspace-A',
+    size: 220, created_at: fileDate, favorite: false, metadata_ready: true},
+  mismatchedReview: {name: 'mismatched-review.png', workspace: 'Workspace-A', id: 'Workspace-A/mismatched-review.png',
+    type: 'image', mode: 'image', path: 'C:/test/mismatched-review.png', url: '/api/v1/file/mismatched-review.png?workspace=Workspace-A',
+    size: 220, created_at: fileDate, favorite: false, metadata_ready: true},
   upload: {name: 'held-upload.mp4', workspace: '__uploads__', id: '__uploads__/held-upload.mp4',
     type: 'video', mode: null, path: 'C:/test/held-upload.mp4', url: '/api/v1/file/held-upload.mp4?workspace=__uploads__',
     size: 300, created_at: uploadedAt, favorite: false, metadata_ready: true},
@@ -36,6 +45,9 @@ const metadata = {
   'legacy-upscale.png': {source: 'sidecar', params: {edit_sub_mode: 'upscale', method: 'flashvsr2pass4'},
     tool: 'upscale', tool_source: 'uploads/original.png'},
   'legacy-lanczos.png': {source: 'sidecar', params: {edit_sub_mode: 'upscale', method: 'lanczos1.5'}, tool: 'upscale'},
+  'mint-poster.png': {source: 'sidecar', params: null, model_details: {image_review: 'mint-poster_critique.txt'}},
+  'untrusted-review.png': {source: 'embedded', params: null, model_details: {image_review: 'untrusted-review_critique.txt'}},
+  'mismatched-review.png': {source: 'sidecar', params: null, model_details: {image_review: '../mismatched-review_critique.txt'}},
   'held-upload.mp4': {source: 'sidecar', params: null,
     timestamp: {value: uploadedAt, kind: 'uploaded'}, media_info: {width: 640, height: 360, size_bytes: 300}},
 };
@@ -88,7 +100,10 @@ const metadata = {
         return route.fulfill({status: 409, json: {detail: 'This upload is in use by a running job.'}});
       }
       if (url.pathname.startsWith('/api/v1/thumbnail/')) return route.fulfill({contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>'});
-      if (url.pathname.startsWith('/api/v1/file/')) return route.fulfill({status: 200, contentType: 'video/mp4', body: ''});
+      if (url.pathname.startsWith('/api/v1/file/')) {
+        return route.fulfill({status: 200,
+          contentType: url.pathname.endsWith('_critique.txt') ? 'text/plain' : 'video/mp4', body: ''});
+      }
       if (url.pathname === '/') return route.fulfill({contentType: 'text/html', body: '<meta name="viewport" content="width=device-width,initial-scale=1"><div id="root" style="height:100vh"></div>'});
       return route.fulfill({json: {}});
     });
@@ -131,6 +146,36 @@ const metadata = {
     await lanczosCard.getByRole('button', {name: 'Show media details'}).click();
     await lanczosCard.getByText('Lanczos 1.5×', {exact: true}).waitFor();
 
+    await page.evaluate(file => window.mount(file, false), files.reviewed);
+    const reviewedCard = page.locator('[data-feed-index="0"]');
+    await reviewedCard.getByRole('button', {name: 'More clip actions'}).click();
+    const reviewedMenu = page.getByRole('menu', {name: 'Clip actions'});
+    const critiqueDownload = reviewedMenu.getByRole('menuitem', {name: 'Download critique', exact: true});
+    await critiqueDownload.waitFor();
+    const critiqueDownloadEvent = page.waitForEvent('download');
+    await critiqueDownload.click();
+    const critiqueDownloadResult = await critiqueDownloadEvent;
+    assert.equal(critiqueDownloadResult.suggestedFilename(), 'mint-poster_critique.txt',
+      'the critique uses its exact backend-returned basename');
+    const critiqueUrl = new URL(critiqueDownloadResult.url());
+    assert.equal(critiqueUrl.pathname, '/api/v1/file/mint-poster_critique.txt');
+    assert.equal(critiqueUrl.searchParams.get('workspace'), 'Workspace-A',
+      'critique uses the workspace-qualified file URL');
+
+    await page.evaluate(file => window.mount(file, false), files.untrustedReview);
+    const untrustedCard = page.locator('[data-feed-index="0"]');
+    await untrustedCard.getByRole('button', {name: 'More clip actions'}).click();
+    const untrustedMenu = page.getByRole('menu', {name: 'Clip actions'});
+    assert.equal(await untrustedMenu.getByRole('menuitem', {name: 'Download critique', exact: true}).count(), 0,
+      'embedded metadata cannot expose a generated critique');
+
+    await page.evaluate(file => window.mount(file, false), files.mismatchedReview);
+    const mismatchedCard = page.locator('[data-feed-index="0"]');
+    await mismatchedCard.getByRole('button', {name: 'More clip actions'}).click();
+    const mismatchedMenu = page.getByRole('menu', {name: 'Clip actions'});
+    assert.equal(await mismatchedMenu.getByRole('menuitem', {name: 'Download critique', exact: true}).count(), 0,
+      'a nonmatching or path-like metadata name cannot be downloaded');
+
     await page.evaluate(file => window.mount(file, true), files.upload);
     const uploadCard = page.locator('[data-feed-index="0"]');
     await uploadCard.getByRole('button', {name: 'More clip actions'}).click();
@@ -149,7 +194,7 @@ const metadata = {
     assert.deepEqual(mutations, [{method: 'DELETE', path: '/api/v1/uploads/held-upload.mp4', query: ''}],
       'upload delete uses the constrained upload endpoint without a workspace query');
     assert.deepEqual(errors, [], 'metadata and delete error display without browser exceptions');
-    console.log('PASS gallery media facts, processing metadata, timestamps, legacy upscale details, and upload delete recovery');
+    console.log('PASS gallery media facts, review download, timestamps, legacy upscale details, and upload delete recovery');
   } finally {
     await browser.close();
   }

@@ -444,7 +444,8 @@ def normalize_h3_window_geometry(inputs: dict, model_def: dict) -> None:
     multi_window = inputs.get("minimax_h3_multi_window") is True
     outpaint = str(inputs.get("video_guide_outpainting") or "").strip()
     joined_timeline = multi_window and (
-        total > window or (bool(outpaint) and not outpaint.startswith("#"))
+        total > window or bool(inputs.get("h3_window_prompts"))
+        or (bool(outpaint) and not outpaint.startswith("#"))
     )
     total = (
         max(_H3_MIN_FRAMES, total) if joined_timeline
@@ -2710,6 +2711,12 @@ class family_handler:
             "minimax_h3_full_checkpoint": full_checkpoint,
             "dwd": dwd_steps,
             "minimax_h3_fused_turbo": fused_turbo,
+            "self_refiner": fused_turbo,
+            "sample_solvers": (
+                [("RES Multistep", "res_multistep"), ("Euler", "euler")]
+                if fused_turbo
+                else None
+            ),
             "minimax_h3_hyperflow_flash": hyperflow_flash,
             "minimax_h3_ptd_refasymopd": ptd_refasymopd,
             "minimax_h3_two_pass_compatible": two_pass_compatible,
@@ -3666,18 +3673,9 @@ class family_handler:
             ui_defaults.update({"resolution": "32x32", "duration_seconds": 15, "video_length": 362,
                                 "sliding_window_size": 362, "audio_prompt_type": "", "multi_prompts_gen_type": 2})
         if (model_def or {}).get("minimax_h3_hyperflow_flash"):
-            ui_defaults.update({
-                "num_inference_steps": 6,
-                "guidance_phases": 1,
-                "guidance_scale": 1.0,
-                "flow_shift": 12.0,
-                "audio_flow_shift": 3.0,
-                "sample_solver": "euler",
-                "minimax_h3_turbo_mode": False,
-                "minimax_h3_turbo_preset": "",
-                "skip_steps_cache_type": "",
-                "override_attention": "sdpa",
-            })
+            from .hyperflow_flash import HYPERFLOW_SAMPLING_DEFAULTS
+
+            ui_defaults.update(HYPERFLOW_SAMPLING_DEFAULTS, override_attention="sdpa")
         if (model_def or {}).get("minimax_h3_fasth3"):
             ui_defaults.update({"num_inference_steps": 8, "flow_shift": 12.0 if (model_def or {}).get("minimax_h3_fasth3_omniref") else 10.0,
                                 "audio_flow_shift": 3.0, "override_attention": "sdpa",
@@ -3726,6 +3724,10 @@ class family_handler:
 
     @staticmethod
     def fix_settings(base_model_type, settings_version, model_def, ui_defaults):
+        if (model_def or {}).get("minimax_h3_hyperflow_flash"):
+            from .hyperflow_flash import apply_flash_sampling_defaults
+
+            apply_flash_sampling_defaults(ui_defaults)
         if base_model_type == "viggle_animate":
             from models.minimax_h3.viggle import normalize_settings
             normalize_settings(ui_defaults, validate_media=False)
@@ -3770,6 +3772,17 @@ class family_handler:
             omni_reference
             and ui_defaults.get("minimax_h3_reference_sequence") is True
         )
+        native_omni_timeline = False
+        if omni_sequence and ui_defaults.get("minimax_h3_sequence_continuity") is not False:
+            try:
+                requested_window = int(ui_defaults.get("sliding_window_size", maximum_frames))
+            except (TypeError, ValueError, OverflowError):
+                requested_window = maximum_frames
+            native_window = normalize_h3_clip_frame_count(
+                requested_window,
+                maximum_frames=maximum_frames,
+            )
+            native_omni_timeline = requested_frames > native_window
         pika_sequence = False
         if pika_flex:
             from .pika_flex import pika_flex_sequence_enabled
@@ -3827,7 +3840,7 @@ class family_handler:
             ui_defaults["minimax_h3_extended_duration"] = False
         elif not omni_reference:
             normalize_h3_window_geometry(ui_defaults, model_def)
-        elif requested_frames <= maximum_frames + 1 and not exact_outpaint_timeline:
+        elif requested_frames <= maximum_frames + 1 and not (native_omni_timeline or exact_outpaint_timeline):
             ui_defaults["video_length"] = min(
                 maximum_frames,
                 max(_H3_MIN_FRAMES, aligned_frames),
@@ -3835,8 +3848,8 @@ class family_handler:
         elif omni_reference and not omni_sequence:
             ui_defaults["video_length"] = maximum_frames
         else:
-            # A long First/Last or enabled Omni Reference Sequence setting is
-            # the joined output duration, not one H3 pass.
+            # Native Ref2VA sequences retain the same output timeline when
+            # the queue merges defaults or the user restores saved settings.
             ui_defaults["video_length"] = max(
                 _H3_MIN_FRAMES,
                 requested_frames,
@@ -4150,6 +4163,61 @@ class family_handler:
             two_pass_settings = normalize_two_pass_settings(custom, model_def)
         except (ValueError, TypeError) as error:
             return str(error)
+
+        if model_def.get("minimax_h3_fused_turbo") is True:
+            try:
+                setting = int(inputs.get("self_refiner_setting", 0) or 0)
+            except (TypeError, ValueError):
+                return "H3 Self Refiner setting must be Disabled, P1, or P2."
+            if setting not in (0, 1, 2):
+                return "H3 Self Refiner setting must be Disabled, P1, or P2."
+            if setting > 0:
+                if inputs.get("audio_only") is True or model_def.get("minimax_h3_audio_only") is True:
+                    return "H3 Fused Self Refiner requires generated video frames."
+                sample_solver = resolve_h3_sample_solver(
+                    inputs.get("sample_solver"), model_def
+                )
+                if sample_solver != "euler":
+                    return "H3 Fused Self Refiner requires the Euler sampler."
+                if inputs.get("skip_steps_cache_type") not in (None, ""):
+                    return "H3 Fused Self Refiner requires No Skipping."
+                try:
+                    uncertainty = float(inputs.get("self_refiner_f_uncertainty", 0.0) or 0.0)
+                    certain_percentage = float(
+                        inputs.get("self_refiner_certain_percentage", 0.999)
+                    )
+                except (TypeError, ValueError):
+                    return "H3 Self Refiner uncertainty settings must be numbers."
+                if not 0.0 <= uncertainty <= 1.0:
+                    return "H3 Self Refiner uncertainty must be between 0 and 1."
+                if not 0.0 <= certain_percentage <= 1.0:
+                    return "H3 Self Refiner certainty percentage must be between 0 and 1."
+                raw_plan = inputs.get("self_refiner_plan")
+                if isinstance(raw_plan, str) and raw_plan.strip().lower() == "default":
+                    plans, plan_error = [[]], ""
+                else:
+                    from shared.utils.self_refiner import normalize_self_refiner_plan
+
+                    plans, plan_error = normalize_self_refiner_plan(
+                        raw_plan, max_plans=1
+                    )
+                if plan_error:
+                    return plan_error
+                if len(plans) > 1 and any(plans[1:]):
+                    return "H3 Fused Self Refiner supports one plan; remove rules after ';'."
+                try:
+                    step_count = int(inputs.get("num_inference_steps", 4))
+                except (TypeError, ValueError):
+                    return "H3 Fused Self Refiner plan requires a valid step count."
+                for rule in plans[0] if plans else ():
+                    try:
+                        start = int(rule.get("start", rule.get("begin")))
+                        end = int(rule.get("end", rule.get("stop")))
+                        passes = int(rule.get("steps", rule.get("anneal", 1)))
+                    except (AttributeError, TypeError, ValueError):
+                        return "H3 Fused Self Refiner plan entries must use start, end, and steps."
+                    if start < 0 or end < start or end >= step_count or passes < 1:
+                        return "H3 Fused Self Refiner plan steps must fit the selected denoising schedule."
 
         hyperflow_flash = model_def.get("minimax_h3_hyperflow_flash") is True
         if hyperflow_flash:
@@ -4549,12 +4617,32 @@ class family_handler:
             )
             inputs["sliding_window_size"] = inputs["video_length"]
         else:
+            try:
+                requested_window = int(inputs.get("sliding_window_size", maximum_frames))
+            except (TypeError, ValueError, OverflowError):
+                requested_window = maximum_frames
+            window_frames = normalize_h3_clip_frame_count(
+                requested_window,
+                maximum_frames=maximum_frames,
+            )
+            # The planner splits a native sequence on its exact output clock.
+            # Only denoising passes land on the H3 lattice. Rounding 230 total
+            # frames to 243 would need a third pass after two 124-frame windows
+            # with 18 shared frames, making the renderer reuse the last prompt.
+            exact_sequence_timeline = (
+                requested_frames > window_frames
+                and inputs.get("minimax_h3_sequence_continuity") is not False
+            )
             exact_outpaint_timeline = (
                 inputs.get("minimax_h3_multi_window") is True
                 and bool(str(inputs.get("video_guide_outpainting") or "").strip())
                 and not str(inputs.get("video_guide_outpainting") or "").strip().startswith("#")
             )
-            if requested_frames <= maximum_frames + 1 and not exact_outpaint_timeline:
+            if (
+                requested_frames <= maximum_frames + 1
+                and not exact_sequence_timeline
+                and not exact_outpaint_timeline
+            ):
                 requested_frames = min(
                     maximum_frames,
                     max(
@@ -4565,28 +4653,7 @@ class family_handler:
             else:
                 requested_frames = max(_H3_MIN_FRAMES, requested_frames)
             inputs["video_length"] = requested_frames
-
-            try:
-                requested_window = int(
-                    inputs.get("sliding_window_size", maximum_frames)
-                )
-            except (TypeError, ValueError):
-                requested_window = maximum_frames
-            inputs["sliding_window_size"] = min(
-                maximum_frames,
-                max(
-                    _H3_MIN_FRAMES,
-                    align_h3_num_frames(max(1, requested_window)),
-                ),
-            )
-            if (
-                not omni_reference
-                and inputs.get("minimax_h3_multi_window") is not True
-            ):
-                inputs["video_length"] = min(
-                    inputs["video_length"],
-                    inputs["sliding_window_size"],
-                )
+            inputs["sliding_window_size"] = window_frames
             inputs["sliding_window_overlap"] = normalize_h3_overlap_frames(
                 inputs.get(
                     "sliding_window_overlap",

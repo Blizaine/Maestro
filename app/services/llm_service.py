@@ -289,6 +289,33 @@ def _build_size_hint(info: dict) -> str:
 # size_hint is built automatically from weights_gb + mmproj_gb + KV-cache
 # estimate at module load (see post-loop below).
 MODEL_REGISTRY = {
+    "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF": {
+        "label": "Inkling 2 Mini Q2_K_XL (Experimental)",
+        "gguf_file": "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf",
+        "mmproj_file": "mmproj-Inkling-2-Mini-BF16.gguf",
+        "hf_revision": "f0da1097633dd7c2f5733e4077cff861be122245",
+        "weights_gb": 9.79, "mmproj_gb": 0.64, "arch": "inkling2-loop",
+        "llama_min_tag": "b12651",
+        "thinking_style": "inkling",
+        "extra_flags": [
+            "-c", "16384", "-np", "1", "-ub", "16", "-fa", "on",
+            "--cache-type-k", "q4_0", "--cache-type-v", "q4_0", "--no-op-offload",
+        ],
+    },
+    "prism-ml/Ternary-Bonsai-2.5-27B-GGUF": {
+        "label": "Bonsai 2.5 27B Q2 (Experimental)",
+        # The upstream runtime supports Q2_0. PTQ1_0/PQ2_0 require PrismML's fork.
+        "gguf_file": "Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+        "mmproj_file": "Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf",
+        "hf_revision": "28a7093cc25bc151cc2b284c5570f12ce343fdcf",
+        "weights_gb": 7.67, "mmproj_gb": 0.93, "arch": "qwen38-27b",
+        "llama_min_tag": "b11556",
+        "thinking_style": "qwen",
+        "extra_flags": [
+            "-c", "16384", "-np", "1", "-fa", "on",
+            "--cache-type-k", "q4_0", "--cache-type-v", "q4_0",
+        ],
+    },
     "ghost-actual/Inkling-2-Mini-Uncensored-GGUF": {
         "label": "Inkling 2 Mini Uncensored (Experimental)",
         "gguf_file": "Inkling-2-Mini-Uncensored-Q4_K_M.gguf",
@@ -663,7 +690,49 @@ _PUBLIC_MODEL_ORDER = [
     "Jiunsong/supergemma4-26b-uncensored-gguf-v2",
     "paperscarecrow/Gemma-4-31B-it-abliterated-gguf",
     "ghost-actual/Inkling-2-Mini-Uncensored-GGUF",
+    "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+    "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
 ]
+
+
+def _openai_compatible_server_url(provider: str, remote_url: str) -> str:
+    """Resolve URLs consistently for model discovery and inference."""
+    url = str(remote_url or "").strip().rstrip("/")
+    if not url:
+        if provider == "openai":
+            return "https://api.openai.com"
+        raise ValueError("Enter a server URL for the Remote LLM provider in Settings.")
+    try:
+        parsed = urlparse(url)
+        valid = (
+            parsed.scheme in {"http", "https"} and parsed.hostname
+            and not (parsed.username or parsed.password or parsed.query or parsed.fragment)
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("Enter a valid HTTP or HTTPS server URL without credentials.")
+    return url.removesuffix("/v1")
+
+
+def provider_base_url(provider: str, settings: dict) -> str:
+    if provider == "openai":
+        return settings.get("llm_openai_base_url", "") or (
+            settings.get("llm_remote_url", "")
+            if "llm_openai_base_url" not in settings and settings.get("llm_provider") == "openai"
+            else ""
+        )
+    return settings.get("llm_remote_url", "") if provider == "remote" else ""
+
+
+def provider_model_id(provider: str, settings: dict) -> str:
+    saved = settings.get("llm_model_ids")
+    saved = saved if isinstance(saved, dict) else {}
+    if provider == settings.get("llm_provider", "local"):
+        model = settings.get("llm_model_id")
+        if model and (provider == "local" or model not in MODEL_REGISTRY or saved.get(provider) == model):
+            return model
+    return saved.get(provider) or (DEFAULT_HF_REPO if provider == "local" else "")
 
 
 def get_available_models(provider: str = "local", remote_url: str = "", api_key: str = "") -> list:
@@ -688,12 +757,12 @@ def get_available_models(provider: str = "local", remote_url: str = "", api_key:
     remote_models: list[dict] = []
 
     # Query remote OpenAI-compatible server (LM Studio, etc.)
-    if provider in ("remote", "openai") and remote_url:
+    if (provider == "remote" and remote_url) or (provider == "openai" and api_key):
         try:
             headers = {}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
-            url = remote_url.rstrip("/")
+            url = _openai_compatible_server_url(provider, remote_url)
             resp = requests.get(f"{url}/v1/models", headers=headers, timeout=10)
             if resp.ok:
                 data = resp.json()
@@ -707,7 +776,7 @@ def get_available_models(provider: str = "local", remote_url: str = "", api_key:
                             "provider": provider,
                         })
         except Exception as e:
-            print(f"[LLM] Failed to query remote models at {remote_url}: {e}")
+            print(f"[LLM] Failed to query {provider} models ({type(e).__name__})")
 
     # Anthropic models (curated list — no /models endpoint)
     if provider == "anthropic" and api_key:
@@ -857,8 +926,8 @@ def _finalize_payload(payload: dict) -> dict:
 
 
 def _server_url() -> str:
-    if _provider in ("remote", "openai") and _remote_url:
-        return _remote_url.rstrip("/")
+    if _provider in ("remote", "openai"):
+        return _openai_compatible_server_url(_provider, _remote_url)
     return f"http://127.0.0.1:{_server_port}"
 
 
@@ -1994,6 +2063,10 @@ def load_model(
 
     # Handle remote/API providers — no subprocess needed
     if provider in ("remote", "openai", "anthropic"):
+        if provider in ("remote", "openai"):
+            remote_url = _openai_compatible_server_url(provider, remote_url)
+        if not str(model_id or "").strip():
+            raise ValueError("Choose a model for the selected LLM provider in Settings.")
         with _lock:
             if (
                 is_loaded()
@@ -3555,18 +3628,21 @@ def enhance_prompt(
         and not is_h3_ref2va
     )
     is_h3_structured = is_h3_context_ir or is_h3_ref2va
+    is_magi2_video = mode == "video" and (model_type or "").lower().startswith("magi2")
     if is_h3_structured:
         # Keep offsets, admission, immutable dialogue and fallback compilation
         # on the same normalized copy; the user's stored source stays intact.
         prompt = normalize_h3_dialogue_tags(prompt)
     is_flux3_image = mode == "image" and (model_type or "").lower().startswith("flux3")
-    from services.enhance_guides import is_minimax_h3_image_model
+    from services.enhance_guides import is_ming_image_design_model, is_minimax_h3_image_model
     is_minimax_h3_image = mode == "image" and is_minimax_h3_image_model(model_type or "")
+    is_ming_image = mode == "image" and is_ming_image_design_model(model_type)
+    is_ideogram4_image = mode == "image" and (model_type or "").lower().startswith("ideogram4")
     from services.enhance_guides import moss_image_enhancement_kind
     moss_enhancement_kind = moss_image_enhancement_kind(model_type or "", mode)
     is_moss_image_edit = moss_enhancement_kind == "edit"
     is_moss_image = moss_enhancement_kind == "layout"
-    if is_moss_image or is_moss_image_edit or is_minimax_h3_image:
+    if is_moss_image or is_moss_image_edit or is_minimax_h3_image or is_ming_image or is_ideogram4_image:
         # These models have native image-writing guides. A dedicated raw
         # enhancer bypasses those guides, so use the shared guided enhancer.
         raw_enhancer_mode = False
@@ -3917,6 +3993,10 @@ def enhance_prompt(
     if is_moss_image:
         from services.moss_image_prompt import enhancement_canvas_context
         user_prompt = f"{enhancement_canvas_context(resolution)}\n\n{user_prompt}"
+    elif is_ming_image and resolution:
+        user_prompt = f"Selected Ming Image canvas: {resolution}.\n\n{user_prompt}"
+    elif is_ideogram4_image and resolution:
+        user_prompt = f"Selected Ideogram 4 canvas: {resolution}.\n\n{user_prompt}"
     if audio_driven:
         user_prompt = (
             f"Duration: {duration_seconds or 'the supplied audio duration'} seconds. "
@@ -3992,10 +4072,15 @@ def enhance_prompt(
                 "source roles requested by the user.\n\n"
                 f"{ordered_map}\n\n{user_prompt}"
             )
-        elif mode == "image":
-            user_prompt = f"I have attached a reference image. Enhance this prompt based on what you see in the image:\n\n{user_prompt}"
         else:
-            user_prompt = f"I have attached a start frame image. Enhance this video prompt to match what you see in the image and describe what should happen:\n\n{user_prompt}"
+            image_context = (
+                f"Use the {len(image_paths)} attached image(s) in the order supplied, "
+                "taking only the roles specified by the brief and any reference notes."
+            )
+            # Audio transcript context is quoted separately below.
+            if reference_context and "SOURCE_AUDIO_TRANSCRIPT_CONTEXT" not in reference_context:
+                image_context += f"\n\nReference notes:\n{reference_context}"
+            user_prompt = f"{image_context}\n\n{user_prompt}"
         print(f"[Enhance] Sending {len(image_paths)} image(s) to vision LLM")
     elif is_h3_ref2va and reference_context:
         user_prompt = f"Ordered Omni-reference label map:\n{reference_context}\n\n{user_prompt}"
@@ -4147,6 +4232,28 @@ def enhance_prompt(
             "centered-pixel boxes. JSON keys and exact text fields are required model syntax. "
             "No reference-image tokens, pixel masks, Markdown fences or explanations."
         )
+    elif is_ideogram4_image:
+        system += (
+            "\n\nIDEOGRAM 4 OUTPUT CONTRACT: Return exactly one complete, valid JSON caption using "
+            "the Ideogram 4 schema from the guide. Include compositional_deconstruction with "
+            "background and elements. Use color_palette arrays even for one color, with uppercase "
+            "#RRGGBB values; omit an optional palette when unsure. Preserve exact visible copy, "
+            "subject identity, requested style, and any user-authored bbox values. Do not use Ming "
+            "canvas_settings/layers or its coordinate format. No prose, Markdown fences, comments, "
+            "or explanations. Lead high_level_description with the actual subject and requested "
+            "visual medium; attach traits like hair, makeup, and accessories to that subject without "
+            "changing its species or identity."
+        )
+    elif is_ming_image:
+        system += (
+            "\n\nReturn only the image prompt. Keep an ordinary brief in prose. For a requested "
+            "or supplied Ming layout, return the complete native JSON with its canvas and layers."
+        )
+    elif is_magi2_video:
+        system += (
+            "\n\nReturn only the native MAGI-2 caption. Its labels, subject and object bindings, "
+            "and timed entries are required parts of the prompt. Keep the complete 10-second timeline."
+        )
     elif speech_writer_active:
         system += (
             "\n\nCRITICAL SPEECH SCRIPT OUTPUT CONTRACT: Output only the complete requested spoken script. "
@@ -4159,7 +4266,12 @@ def enhance_prompt(
             "Preserve the selected model's native language, speaker, voice, and tag conventions exactly."
         )
     else:
-        system += "\n\nCRITICAL: Output ONLY the enhanced prompt text. No headers, no labels, no markdown, no explanation, no \"Enhancement Logic\", no \"Edit Prompt:\". No LoRA filenames or display names; exact creator-declared trainedWords tokens from active-LoRA guidance may appear when relevant. Just the raw prompt text."
+        system += (
+            "\n\nReturn only the enhanced prompt. Keep native tags, labels, and delimiters from "
+            "the selected model's guide. Omit commentary, Markdown, and introductory labels "
+            "such as \"Enhancement Logic\" and \"Edit Prompt:\". Include only relevant creator-declared "
+            "trainedWords tokens from active LoRA guidance, with adapter filenames and display names omitted."
+        )
 
     if needs_h3_dialogue:
         dialogue_requirement = _build_h3_dialogue_requirement(prompt, duration_seconds, planning_style)
@@ -4172,6 +4284,8 @@ def enhance_prompt(
 
     # Scale max tokens for multi-window video prompts
     effective_max_tokens = max_new_tokens
+    if is_magi2_video:
+        effective_max_tokens = max(effective_max_tokens, 1024)
     if mode == "image":
         # A detailed imported brief needs answer space, not thousands of
         # reasoning tokens. Keep small prompts quick and longer rewrites whole.
@@ -4348,6 +4462,89 @@ def enhance_prompt(
                     thinking_budget=0,
                 ))
 
+    if is_ming_image and result:
+        import json
+
+        layout = result.strip()
+        fence = _re.fullmatch(
+            r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", layout, flags=_re.DOTALL | _re.IGNORECASE,
+        )
+        if fence:
+            layout = fence.group(1).strip()
+        if layout.startswith("{") or prompt.lstrip().startswith("{"):
+            try:
+                document = json.loads(layout)
+            except json.JSONDecodeError as error:
+                raise ValueError("Ming Image enhancement returned an invalid JSON layout.") from error
+            if (
+                not isinstance(document, dict)
+                or not isinstance(document.get("canvas_settings"), dict)
+                or not isinstance(document.get("layers"), list)
+            ):
+                raise ValueError("Ming Image layout requires canvas_settings and layers.")
+            # Punctuation inside JSON strings and repeated layer keys are data.
+            return layout
+
+    if is_ideogram4_image:
+        from models.ideogram4.prompting import clean_ideogram4_writer_caption
+
+        try:
+            return clean_ideogram4_writer_caption(str(result or ""), source_prompt=prompt)
+        except ValueError as error:
+            from services.enhancement_diagnostics import record_advisory, record_rejection
+            from services.studio_enhancement import check_cancelled, fidelity_retry_limit
+
+            initial_issue = str(error)
+            record_rejection([initial_issue], stage="ideogram4_initial_validation")
+            repair_limit = min(1, fidelity_retry_limit())
+            if repair_limit:
+                check_cancelled()
+                repaired = repair_text(generate(
+                    prompt=(
+                        user_prompt
+                        + "\n\nPREVIOUS DRAFT TO REPAIR:\n"
+                        + str(result or "")
+                        + "\n\nVALIDATION ISSUE: "
+                        + initial_issue
+                    ),
+                    system_prompt=(
+                        system
+                        + "\n\nFORMAT REPAIR ONLY: Preserve the original brief, exact visible strings, "
+                        "style, subjects, relationships, and described placement. Do not elaborate or "
+                        "rewrite the image. Correct only JSON syntax or native schema. Ideogram bbox "
+                        "must be a flat [y_min, x_min, y_max, x_max] list. Do not mechanically flatten "
+                        "or transpose nested/ambiguous coordinates. Use a bbox only when its intended "
+                        "y-first placement is clear from the description; for example, a wide horizontal "
+                        "headline near the top can use [100, 50, 200, 950]. If a malformed optional bbox "
+                        "is ambiguous, omit that bbox and preserve the placement in desc. Keep any valid "
+                        "bbox from the original user prompt exactly. Use an uppercase #RRGGBB list for "
+                        "each color_palette, including a one-color palette; omit an uncertain optional "
+                        "palette. Restore native key order without changing text or values. Return only "
+                        "the complete corrected JSON."
+                    ),
+                    max_new_tokens=effective_max_tokens,
+                    temperature=min(float(temperature), 0.35),
+                    image_paths=None,
+                    enable_thinking=False,
+                    thinking_budget=0,
+                ))
+                try:
+                    cleaned = clean_ideogram4_writer_caption(str(repaired or ""), source_prompt=prompt)
+                    record_advisory("ideogram4_format_repair", {
+                        "repaired": True,
+                        "initial_issue": initial_issue,
+                    })
+                    return cleaned
+                except ValueError as repair_error:
+                    error = repair_error
+                    record_rejection([str(repair_error)], stage="ideogram4_repair_validation")
+
+            raise ValueError(
+                "Ideogram 4 enhancement did not produce valid native JSON: "
+                f"{error}. Your original prompt is unchanged. Correct the JSON in the prompt "
+                "or rerun Enhance Now."
+            ) from error
+
     # Preserve native structure and complete spoken scripts. Repeated words or
     # whole refrains are legitimate speech: the generic substring-loop heuristic
     # must never discard a story's remainder on a phrase such as "I told myself".
@@ -4359,7 +4556,7 @@ def enhance_prompt(
             result,
             preserve_structure=(
                 is_h3_structured or is_minimax_h3_image or is_flux3_image or is_moss_image
-                or is_moss_image_edit or speech_writer_active
+                or is_moss_image_edit or is_magi2_video or speech_writer_active
             ),
         )
     if is_h3_context_ir and result:
@@ -4382,7 +4579,10 @@ def enhance_prompt(
             result, prompt, reference_context
         )
 
-    if mode in ("video", "avatar") and planning_style in {"creative", "adaptive"} and result and not audio_driven:
+    if (
+        mode in ("video", "avatar") and planning_style in {"creative", "adaptive"}
+        and result and not audio_driven and not is_magi2_video
+    ):
         if planning_style == "adaptive" and is_h3_structured:
             result = _fit_adaptive_dialogue(prompt, result, duration_seconds, generate)
         else:
@@ -5138,8 +5338,43 @@ def _h3_source_speaker_marker_match_for_dialogue(
         prefix = prefix[clip[-1].end():]
     speech_verbs = list(_SPEECH_VERB_RE.finditer(prefix))
     if speech_verbs:
-        before_verb = prefix[:speech_verbs[-1].start()]
+        final_verb = speech_verbs[-1]
+        before_verb = prefix[:final_verb.start()]
         markers = list(re.finditer(r"\(\s*S(\d+)\s*\)", before_verb, re.IGNORECASE))
+        if markers:
+            marker = markers[-1]
+            actor_gap = before_verb[marker.end():]
+            # Prefer a marker attached directly to the subject side of the
+            # speech verb. A later marker can be the addressee in a cue such
+            # as ``(S1) asks (S2) with a focused look``.
+            if re.fullmatch(r"\s*[:,—-]?\s*", actor_gap):
+                return (
+                    prefix_offset + marker.start(),
+                    prefix_offset + marker.end(),
+                    int(marker.group(1)),
+                )
+
+        # A stable ID placed directly after the verbal cue belongs to this
+        # line. Prefer it over IDs in an earlier cast description in the same
+        # shot (for example, Jerry speaks after the cast was listed as S1/S2/S3).
+        after_verb = prefix[final_verb.end():]
+        post_verb_markers = list(re.finditer(r"\(\s*S(\d+)\s*\)", after_verb, re.IGNORECASE))
+        if post_verb_markers:
+            marker = post_verb_markers[-1]
+            before_marker = after_verb[:marker.start()]
+            suffix = after_verb[marker.end():]
+            if (
+                re.fullmatch(r"\s*[:,—-]?\s*", before_marker)
+                and len(suffix.strip()) <= 24
+            ):
+                marker_start = final_verb.end() + marker.start()
+                marker_end = final_verb.end() + marker.end()
+                return (
+                    prefix_offset + marker_start,
+                    prefix_offset + marker_end,
+                    int(marker.group(1)),
+                )
+
         if markers:
             marker = markers[-1]
             return prefix_offset + marker.start(), prefix_offset + marker.end(), int(marker.group(1))

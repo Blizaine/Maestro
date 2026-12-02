@@ -1019,6 +1019,14 @@ class TestDirectorCancellation(unittest.TestCase):
             "video_prompt": "The lead singer performs into a microphone.",
         }]
         record["clip_images"] = ["start.jpg"]
+        record["_clip_video_source_spans"] = [{
+            "source_filename": "old-master.mp4",
+            "start_frame": 0,
+            "end_frame": 120,
+            "frame_count": 120,
+            "fps": 24.0,
+            "frame_rate": "24/1",
+        }]
         self._write_media("start.jpg", b"image")
         self.assertTrue(pipeline._save_pipeline_state(pid))
 
@@ -1053,6 +1061,8 @@ class TestDirectorCancellation(unittest.TestCase):
         self.assertIn("lips relaxed and closed through instrumental gaps", submitted[0]["prompt"])
         self.assertEqual(submitted[0]["audio_prompt_type"], "A")
         self.assertIn("audio_conditioning_guide", submitted[0])
+        saved = pipeline.load_pipeline_state(self.temp_dir.name, pid)
+        self.assertNotIn("video_source_span", saved["clips"][0])
 
     def test_standard_video_uses_each_generated_start_image(self):
         pid = "pipe-video-starts"

@@ -26,6 +26,7 @@ import { isKreaIdentityEdit, normalizeKreaIdentitySettings, type KreaIdentitySet
 import type { EditorAIRoundTripTool, MiniMaxH3VideoAudioRole, SavedOmniCharacter, TtsVoice } from '../types'
 import { applyTtsVoices, ttsAudioModeForCount, ttsCharacterEnhancePrompt, ttsSpeakingVoiceCount, ttsVoiceLimit, ttsVoicePaths } from '../lib/ttsVoices'
 import { vigglePreparationKey, viggleSourceReady, viggleTimeline } from '../lib/viggle'
+import { isKandinskyImageSrMethod, isKandinskyVideoSrMethod, normalizeKandinskyCreativity } from '../lib/kandinskySr'
 import { DEFAULT_AVATAR_SPEAKER_LOCATIONS, isLongCatAvatarModel, isMultiSpeakerAvatarModel, parseAvatarSpeakerRegions } from '../lib/avatarWorkflow'
 import { TITLE_MODEL } from '../editor/editorAnimatedTitles'
 import type { GenerateParams, OutputFile, MediaFilter, AspectRatio, ResolutionPreset, ScailResolutionProfile, GenerationJob, ModelFamily, ModelDef, GenerationMode, StudioVideoWorkflow, StudioVideoCreateRoute, StudioVideoEffectiveCreateRoute, StudioImageWorkflow, ModelOptions, SystemConfig, SettingsTab, OutputMetadata, MultiClip, ServicesConfig, LlmStatus, LlmModelOption, AudioAnalysisResult, PlannedClip, ClipPlan, DirectorClipImage, DirectorImageGenProgress, SpeakerMapping, DirectorSkill, DirectorShotImageGuidance, ShortFilmCharacter, ShortFilmPath, CivitAIModel, CivitAIDownload, PipelineListItem, PipelineClipState, PipelineRepairState, SavedPipelineState, DirectorQueueState, SystemDetectResponse, SystemStats, RecastCharacterMapping, RepaintRegionMapping, H3WindowPlan, MiniMaxH3Reference, AppMode } from '../types'
@@ -160,6 +161,69 @@ let _directorPipelineAttachToken = 0
 let _directorPipelineReconnectAttempted = false
 let _directorPipelinePollToken = 0
 let _jobsReconnectTask: Promise<void> | null = null
+
+const GENERATION_JOB_STATUS_POLL_MS = 2000
+
+function _startGenerationJobStatusPolling(
+  isActive: () => boolean,
+  poll: () => Promise<void>,
+): () => void {
+  let stopped = false
+  let inFlight = false
+  let foregroundPollPending = false
+  let interval: ReturnType<typeof setInterval> | null = null
+
+  const stop = () => {
+    if (stopped) return
+    stopped = true
+    if (interval !== null) clearInterval(interval)
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }
+
+  const run = async () => {
+    if (stopped) return
+    if (!isActive()) {
+      stop()
+      return
+    }
+    if (inFlight) return
+
+    inFlight = true
+    try {
+      await poll()
+    } finally {
+      inFlight = false
+      if (foregroundPollPending) {
+        foregroundPollPending = false
+        if (!stopped && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+          triggerPoll()
+        }
+      }
+    }
+  }
+
+  const triggerPoll = () => {
+    void run().catch(error => console.error('Generation job status poll error:', error))
+  }
+
+  const onVisibilityChange = () => {
+    if (typeof document === 'undefined' || document.visibilityState !== 'visible') return
+    if (inFlight) {
+      foregroundPollPending = true
+      return
+    }
+    triggerPoll()
+  }
+
+  interval = setInterval(triggerPoll, GENERATION_JOB_STATUS_POLL_MS)
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+  }
+  return stop
+}
+
 let _h3WindowOverridesHydrated = false
 let _h3WindowOverrideSaveTask: Promise<void> = Promise.resolve()
 let _studioPreferencesHydrated = false
@@ -167,6 +231,7 @@ let _studioPreferencesSaveTask: Promise<void> = Promise.resolve()
 let _directorMusicClipChanged = false
 let _directorGpuLimitsChanged = false
 let _enhancementDefaultChanged = false
+let _imagePromptEnhancementSequence = 0
 let _kreaIdentitySettingsChanged = false
 const STUDIO_VIDEO_CREATE_ROUTE_KEY = 'maestro_studio_video_create_route_v1'
 
@@ -1130,6 +1195,9 @@ const familyModeMap: Record<string, GenerationMode> = {
   flux2: 'image',
   flux3: 'image',
   moss_image: 'image',
+  ming_image: 'image',
+  sensenova: 'image',
+  ideogram4: 'image',
   minimax_h3_image: 'image',
   fibo2: 'image',
   qwen: 'image',
@@ -5313,6 +5381,9 @@ export const useStore = create<AppState>((set, get) => ({
           delete nextParams.ltx_window_prompts
         }
       }
+      if (key === 'model_type' && s.generationMode === 'image' && value !== s.params.model_type) {
+        delete nextParams._prompt_enhancement
+      }
       if (
         key === 'ltx_multi_window'
         || key === 'ltx_window_prompt_mode'
@@ -7574,8 +7645,13 @@ export const useStore = create<AppState>((set, get) => ({
             media_path: source,
             media_type: s.toolsUpscaleMedia,
             method: s.toolsUpscaleMethod,
-            temporal_upsampling: s.toolsUpscaleMedia === 'video' && s.toolsUpscaleMethod !== 'h3_regenerate_ic'
+            temporal_upsampling: s.toolsUpscaleMedia === 'video'
+              && s.toolsUpscaleMethod !== 'h3_regenerate_ic'
+              && !isKandinskyVideoSrMethod(s.toolsUpscaleMethod)
               ? s.params.temporal_upsampling || '' : '',
+            ...(s.toolsUpscaleMedia === 'image' && isKandinskyImageSrMethod(s.toolsUpscaleMethod)
+              ? { custom_settings: { kandinsky_creativity: normalizeKandinskyCreativity(s.params.custom_settings?.kandinsky_creativity) } }
+              : {}),
             dlss_intensity: Number(s.params.custom_settings?.dlss_intensity ?? 1),
             dlss_depth: String(s.params.custom_settings?.dlss_depth ?? 'half'),
             dlss_motion: String(s.params.custom_settings?.dlss_motion ?? 'original'),
@@ -10145,13 +10221,10 @@ export const useStore = create<AppState>((set, get) => ({
       }))
 
       // Poll for status on this specific job
-      const pollInterval = setInterval(async () => {
-        // Check if this job was removed (stopped)
-        if (!get().jobs.find(j => j.id === job_id)) {
-          clearInterval(pollInterval)
-          return
-        }
-
+      let stopPolling = () => {}
+      stopPolling = _startGenerationJobStatusPolling(
+        () => get().jobs.some(j => j.id === job_id),
+        async () => {
         try {
           const status = await api.fetchJobStatus(job_id)
 
@@ -10193,7 +10266,7 @@ export const useStore = create<AppState>((set, get) => ({
           }
 
           if (status.status === 'completed') {
-            clearInterval(pollInterval)
+            stopPolling()
             // Completed job — remove the placeholder, real output now in gallery
             set(s => {
               const remaining = s.jobs.filter(j => j.id !== job_id || !!j.enhancement || !!j.finishingWarnings?.length)
@@ -10204,7 +10277,7 @@ export const useStore = create<AppState>((set, get) => ({
             })
             get().loadOutputs()
           } else if (status.status === 'failed' || status.status === 'cancelled') {
-            clearInterval(pollInterval)
+            stopPolling()
             // Keep the failed/cancelled job in the queue so its placeholder
             // card stays visible with the error message. User dismisses via
             // the X button on the tile.
@@ -10215,7 +10288,7 @@ export const useStore = create<AppState>((set, get) => ({
         } catch (e) {
           console.error('Status poll error:', e)
         }
-      }, 2000)
+      })
 
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Generation failed'
@@ -10401,7 +10474,11 @@ export const useStore = create<AppState>((set, get) => ({
           const activeJobs = newJobs.filter(job =>
             job.status === 'held' || job.status === 'queued' || job.status === 'running')
           activeJobs.forEach(job => {
-            const pollInterval = setInterval(async () => {
+            let stopPolling = () => {}
+            stopPolling = _startGenerationJobStatusPolling(
+              () => get().jobs.some(j => j.id === job.id
+                && (j.status === 'held' || j.status === 'queued' || j.status === 'running')),
+              async () => {
               try {
                 const status = await api.fetchJobStatus(job.id)
                 set(s => ({
@@ -10428,7 +10505,7 @@ export const useStore = create<AppState>((set, get) => ({
                   }),
                 }))
                 if (status.status === 'completed' || status.status === 'failed' || status.status === 'cancelled') {
-                  clearInterval(pollInterval)
+                  stopPolling()
                   set(s => {
                     const remaining = s.jobs.filter(j => j.id !== job.id || j.status === 'failed' || j.status === 'cancelled' || !!j.enhancement || !!j.finishingWarnings?.length)
                     return {
@@ -10442,7 +10519,7 @@ export const useStore = create<AppState>((set, get) => ({
                 }
               } catch {
                 // Job may have been cleaned up
-                clearInterval(pollInterval)
+                stopPolling()
                 set(s => {
                   const remaining = s.jobs.filter(j => j.id !== job.id || !!j.enhancement)
                   return {
@@ -10453,7 +10530,7 @@ export const useStore = create<AppState>((set, get) => ({
                   }
                 })
               }
-            }, 2000)
+            })
           })
           console.log(`[Queue] Restored ${newJobs.length} job(s), ${activeJobs.length} active`)
         }
@@ -10827,7 +10904,7 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   savePreset: async (name) => {
-    const { params, loraWeights, generationMode } = get()
+    const { params, loraWeights, generationMode, modelOptions } = get()
     try {
       const preset = await api.createPreset({
         name,
@@ -10845,6 +10922,10 @@ export const useStore = create<AppState>((set, get) => ({
           negative_prompt: params.negative_prompt,
           flow_shift: params.flow_shift,
           self_refiner_setting: params.self_refiner_setting,
+          ...(modelOptions?.model_type === params.model_type
+            && modelOptions.minimax_h3_fused_turbo
+            ? { sample_solver: params.sample_solver }
+            : {}),
           stage2_steps: params.stage2_steps,
           ...(isKreaIdentityEdit(params.model_type)
             ? { custom_settings: { ...normalizeKreaIdentitySettings(params.custom_settings) } }
@@ -10858,10 +10939,22 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   loadPreset: (preset) => {
-    const newParams: Partial<GenerateParams> = {
+    const state = get()
+    const newParams: Partial<GenerateParams> & { sample_solver?: string } = {
       activated_loras: preset.activated_loras,
       loras_multipliers: preset.loras_multipliers,
       ...(preset.params as Partial<GenerateParams>),
+    }
+    if (
+      state.modelOptions?.model_type === state.params.model_type
+      && state.modelOptions.minimax_h3_fused_turbo
+      && state.params.model_type === preset.model_type
+    ) {
+      const refinerSetting = Number(newParams.self_refiner_setting ?? 0)
+      newParams.self_refiner_setting = refinerSetting
+      newParams.sample_solver = refinerSetting > 0
+        ? 'euler'
+        : (state.modelOptions.minimax_h3_sampler || 'res_multistep')
     }
     set(s => ({
       params: { ...s.params, ...newParams },
@@ -11019,7 +11112,8 @@ export const useStore = create<AppState>((set, get) => ({
           nextAspectRatio = '16:9'
         }
         const selectedPresetValues = options.resolution_presets?.[nextResolutionPreset]?.values
-        if (nextAspectRatio === '21:9' && !selectedPresetValues?.['21:9']) {
+        if ((options.fixed_resolution_presets || nextAspectRatio === '21:9')
+          && !selectedPresetValues?.[nextAspectRatio]) {
           nextAspectRatio = '16:9'
         }
         paramUpdates.resolution = resolveResolution(
@@ -11542,6 +11636,30 @@ export const useStore = create<AppState>((set, get) => ({
   clearH3WindowPlan: () => set({ h3WindowPlan: null }),
   enhancePrompt: async (ttsMode?: string, requestedStyle: 'faithful' | 'creative' | 'adaptive' = 'adaptive', retryFlaggedWindows = false) => {
     let state = get()
+    const imageEnhancementContext = state.generationMode === 'image' ? {
+      prompt: state.params.prompt,
+      modelType: String(state.params.model_type || ''),
+      generationMode: state.generationMode,
+      workflow: state.studioImageWorkflow,
+      imageMode: state.params.image_mode,
+      imageRefs: state.imageRefs,
+      workflowSourcePath: state.imageWorkflowSourcePath,
+      imageGuide: state.params.image_guide,
+      videoPromptType: state.params.video_prompt_type,
+    } : null
+    const imageEnhancementContextIsCurrent = () => {
+      if (!imageEnhancementContext) return true
+      const current = get()
+      return current.params.prompt === imageEnhancementContext.prompt
+        && String(current.params.model_type || '') === imageEnhancementContext.modelType
+        && current.generationMode === imageEnhancementContext.generationMode
+        && current.studioImageWorkflow === imageEnhancementContext.workflow
+        && current.params.image_mode === imageEnhancementContext.imageMode
+        && current.imageRefs === imageEnhancementContext.imageRefs
+        && current.imageWorkflowSourcePath === imageEnhancementContext.workflowSourcePath
+        && current.params.image_guide === imageEnhancementContext.imageGuide
+        && current.params.video_prompt_type === imageEnhancementContext.videoPromptType
+    }
     const primaryStudioCreate = (
       state.generationMode === 'video'
       && ['frames', 'references', 'avatar'].includes(state.studioVideoWorkflow)
@@ -11551,6 +11669,16 @@ export const useStore = create<AppState>((set, get) => ({
       state.reconcileStudioVideoCreateRoute('Inputs changed')
       state = get()
     }
+    if (!state.params.prompt.trim() || state.isEnhancing) return
+    const imageEnhancementRequest = imageEnhancementContext
+      ? ++_imagePromptEnhancementSequence : null
+    const imageEnhancementRequestIsCurrent = () => imageEnhancementRequest === null
+      || (imageEnhancementRequest === _imagePromptEnhancementSequence && imageEnhancementContextIsCurrent())
+    const finishStaleImageEnhancement = () => {
+      if (imageEnhancementRequest !== null && imageEnhancementRequest === _imagePromptEnhancementSequence) {
+        set({isEnhancing: false})
+      }
+    }
     const selectedModelType = String(state.params.model_type || '')
     if (
       selectedModelType
@@ -11559,6 +11687,7 @@ export const useStore = create<AppState>((set, get) => ({
     ) {
       await state.loadModelOptions(selectedModelType)
       state = get()
+      if (!imageEnhancementRequestIsCurrent()) return
       if (state.modelOptions?.model_type !== selectedModelType) {
         set({ promptEnhanceError: 'The selected model is still loading. Try Prompt Enhance again in a moment.' })
         return
@@ -11615,6 +11744,7 @@ export const useStore = create<AppState>((set, get) => ({
         ))
       } catch { /* backend guard remains authoritative */ }
     }
+    if (!imageEnhancementRequestIsCurrent()) return
     if (generationWorkInFlight) {
       set({
         isEnhancing: false,
@@ -11953,6 +12083,10 @@ export const useStore = create<AppState>((set, get) => ({
         && params._ltx_original_prompt.trim()
       ) ? params._ltx_original_prompt : params.prompt
 
+      if (!imageEnhancementRequestIsCurrent()) {
+        finishStaleImageEnhancement()
+        return
+      }
       const result = await api.llmEnhancePrompt({
         prompt: generationMode === 'audio' && state.audioSubMode === 'speech'
           ? ttsCharacterEnhancePrompt(ltxEnhanceSource, state.ttsVoices,
@@ -11987,6 +12121,10 @@ export const useStore = create<AppState>((set, get) => ({
         ..._sourceAudioTranscriptRequestParams(state),
         planning_style: planningStyle,
       })
+      if (!imageEnhancementRequestIsCurrent()) {
+        finishStaleImageEnhancement()
+        return
+      }
       const preserveH3Source = (
         generationMode === 'video'
         && state.modelOptions?.architecture?.startsWith('minimax_h3') === true
@@ -12043,6 +12181,10 @@ export const useStore = create<AppState>((set, get) => ({
         get()._autoParseSpkeakerNames(result.enhanced, true)
       }
     } catch (e) {
+      if (!imageEnhancementRequestIsCurrent()) {
+        finishStaleImageEnhancement()
+        return
+      }
       console.error('Failed to enhance prompt:', e)
       const message = e instanceof Error ? e.message : 'Prompt enhancement failed'
       const draftHistoryId = _record(e).draft_history_id
@@ -13728,6 +13870,7 @@ export const useStore = create<AppState>((set, get) => ({
   selectModel: (modelType, preserveEditsSince) => {
     const currentMode = get().generationMode
     const previousModelType = String(get().params.model_type || '')
+    const imageModelChanged = currentMode === 'image' && modelType !== previousModelType
     const switchesWithinH3SingularityPair = (
       (previousModelType === 'minimax_h3_singularity' && modelType === 'minimax_h3_ref2va_singularity')
       || (previousModelType === 'minimax_h3_ref2va_singularity' && modelType === 'minimax_h3_singularity')
@@ -13744,6 +13887,7 @@ export const useStore = create<AppState>((set, get) => ({
       params: clearPikaFlexCacheSettings(modelType, {
         ...s.params,
         model_type: modelType,
+        ...(imageModelChanged ? { _prompt_enhancement: undefined } : {}),
         ...((avatarModel || leaveAvatar) ? {
           image_mode: 0, _studio_video_workflow: avatarModel ? 'avatar' as const : 'frames' as const,
         } : {}),
@@ -13772,6 +13916,7 @@ export const useStore = create<AppState>((set, get) => ({
         },
       } : {}),
       h3WindowPlan: null,
+      ...(imageModelChanged ? { promptEnhanceError: null } : {}),
       loraWeights: {},
       availableLoras: [],
     }))

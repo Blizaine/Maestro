@@ -464,6 +464,23 @@ class H3VideoAudioRoleTests(unittest.TestCase):
         self.assertIn("slice_audio_file_from_frame", generate_source)
         self.assertIn("new_audio_tracks = [_h3_output_audio_path]", generate_source)
 
+        validation = next(
+            node for node in generate.body
+            if isinstance(node, ast.If) and ast.unparse(node.test) == "_h3_output_audio_path"
+        )
+        validate_output_audio = compile(ast.Module(body=[validation], type_ignores=[]), str(wgp_path), "exec")
+        settings = {
+            "os": os,
+            "model_def": {"omni_reference": True},
+            "_h3_output_audio_path": str(self.attached),
+            "audio_prompt_type": "AD",
+            "audio_guide": None,
+        }
+        exec(validate_output_audio, settings)
+        settings["audio_guide"] = str(self.video)
+        with self.assertRaisesRegex(ValueError, "cannot be combined with a separate"):
+            exec(validate_output_audio, settings)
+
     def test_video_drive_context_is_recognized_as_an_exact_performance_clock(self):
         relationships = "\n".join(video_drive_prompt_context(
             self._video_ref(video_audio_role="drive", audio_duration_seconds=4.75),

@@ -307,6 +307,7 @@ function useAdvancedActiveSections(): Record<AdvancedSectionKey, string[]> {
   if (String(modelOptions?.architecture || '').startsWith('minimax_h3')) {
     if (params.minimax_h3_turbo_mode && modelOptions?.minimax_h3_turbo) items.performance.push('H3 Turbo')
     if (params.override_attention === 'sol') items.performance.push('H3 Sol Engine')
+    if (params.override_attention === 'sol3') items.performance.push('H3 Sol3')
     if (params.override_attention === 'sage2') items.performance.push('Sage2')
     if (params.override_attention === 'sla') items.performance.push(modelOptions?.minimax_h3_pika_flex && modelOptions.sla_attention_status?.supported !== true ? 'H3 SLA (dense fallback)' : 'H3 SLA')
     if (params.override_attention === 'veda') items.performance.push('H3 Veda')
@@ -515,6 +516,8 @@ export function AdvancedSettings({ compact = false }: { compact?: boolean }) {
     && modelOptions?.minimax_h3_turbo != null
   )
   const isH3 = String(modelOptions?.architecture || '').startsWith('minimax_h3')
+  const isFusedH3SelfRefiner = modelOptions?.minimax_h3_fused_turbo === true
+    && modelOptions?.self_refiner === true
   const showH3Optimizations = isVideo && (isH3 || !!modelOptions?.minimax_h3_runtime_advisory) && Boolean(
     modelOptions?.minimax_h3_runtime_advisory || modelOptions?.minimax_h3_turbo
     || modelOptions?.sol_attention || modelOptions?.sla_attention || modelOptions?.first_block_cache,
@@ -1056,13 +1059,32 @@ export function AdvancedSettings({ compact = false }: { compact?: boolean }) {
                   <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1.5 block">Self Refiner</label>
                   <select
                     value={params.self_refiner_setting ?? 0}
-                    onChange={e => setParam('self_refiner_setting', Number(e.target.value))}
+                    onChange={e => {
+                      const setting = Number(e.target.value)
+                      setParam('self_refiner_setting', setting)
+                      if (isFusedH3SelfRefiner) {
+                        setParam(
+                          'sample_solver',
+                          setting > 0
+                            ? 'euler'
+                            : (modelOptions?.minimax_h3_sampler || 'res_multistep'),
+                        )
+                      }
+                    }}
                     className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
+                    title={isFusedH3SelfRefiner
+                      ? 'For H3 Fused, enabling Self Refiner switches to Euler and requires No Skipping.'
+                      : undefined}
                   >
                     <option value={0}>Disabled</option>
                     <option value={1}>Enabled with P1-Norm</option>
                     <option value={2}>Enabled with P2-Norm</option>
                   </select>
+                  {isFusedH3SelfRefiner && (
+                    <p className="mt-1 text-[10px] text-text-muted">
+                      Enabling this switches H3 Fused to Euler and requires No Skipping.
+                    </p>
+                  )}
                 </div>
               )}
 

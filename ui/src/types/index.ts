@@ -45,6 +45,7 @@ export interface ModelDef {
   description?: string
   selector_help?: string
   lora_compatibility_note?: string
+  hardware_requirements_unmet?: string[]
   family: string
   architecture: string
   is_i2v: boolean
@@ -126,7 +127,7 @@ export interface GenerateParams {
   /** Percentage of denoising steps to run before caching may begin. */
   skip_steps_start_step_perc?: number
   /** Per-generation attention override. Sol and Veda are H3-only experiments. */
-  override_attention?: '' | 'sol' | 'sla' | 'veda' | 'sdpa' | 'sage2'
+  override_attention?: '' | 'sol' | 'sol3' | 'sla' | 'veda' | 'sdpa' | 'sage2'
   guidance_phases?: number
   video_prompt_type?: string
   audio_prompt_type?: string
@@ -958,7 +959,7 @@ export type EditorUpscaleMethod =
   | 'flashvsrplus2pass4'
 
 export interface EditorExportSettings {
-  format?: 'mp4' | 'prores4444'
+  format?: 'mp4' | 'prores422' | 'prores4444'
   quality: 'draft' | 'balanced' | 'high'
   codec: 'h264' | 'h265'
   encoder: 'auto' | 'software' | 'nvidia' | 'intel' | 'apple'
@@ -972,7 +973,7 @@ export interface EditorExportSettings {
 }
 
 export interface EditorExportRecord {
-  format?: 'mp4' | 'prores4444'
+  format?: 'mp4' | 'prores422' | 'prores4444'
   source_item_ids?: string[]
   id: string
   filename: string
@@ -982,7 +983,7 @@ export interface EditorExportRecord {
   width: number
   height: number
   fps: number
-  codec: EditorExportSettings['codec'] | 'prores4444'
+  codec: EditorExportSettings['codec'] | 'prores422' | 'prores4444'
   quality: EditorExportSettings['quality']
   encoder?: EditorExportSettings['encoder']
   spatial_upsampling?: EditorUpscaleMethod
@@ -1056,6 +1057,7 @@ export interface EditorMediaPreview {
 
 export interface EditorExportCapabilities {
   prores4444?: boolean
+  prores422?: boolean
   encoders: {
     software: boolean
     nvidia: boolean
@@ -1238,6 +1240,7 @@ export interface ModelOptions {
     protect_audio: boolean
   } | null
   minimax_h3_fused_turbo?: boolean
+  minimax_h3_sampler?: string
   /** Fixed six-evaluation Pika H3 Flex recipe; continuation follows capability flags. */
   minimax_h3_pika_flex?: boolean
   minimax_h3_fasth3?: boolean
@@ -1354,6 +1357,7 @@ export interface ModelOptions {
   }>> | null
   resolution_preset_order?: ResolutionPreset[] | null
   default_resolution_preset?: ResolutionPreset | null
+  fixed_resolution_presets?: boolean
   supports_auto_aspect?: boolean
   guide_preprocessing: ChoiceConfig | null
   guide_custom_choices: ChoiceConfig | null
@@ -1404,6 +1408,7 @@ export interface ModelOptions {
   frames_minimum: number
   frames_steps: number
   frames_maximum?: number | null
+  video_length_locked?: number | null
   default_num_inference_steps: number | null
   default_guidance_scale: number | null
   hide_resolution_presets: boolean
@@ -1471,6 +1476,8 @@ export interface SystemConfig {
   image_profile: number
   audio_profile: number
   video_output_codec: string
+  background_video_save?: boolean
+  keep_loras_loaded?: boolean
   image_output_codec: string
   enhancer_enabled: number
   prompt_enhancer_quantization: string
@@ -1559,6 +1566,8 @@ export interface OutputProcessingInfo {
 
 export interface OutputMetadata {
   model_details?: {
+    /** Basename of the UTF-8 self-review report generated with this image. */
+    image_review?: string
     speech_generation?: {
       status?: string
       total_chunks?: number
@@ -1659,6 +1668,7 @@ export interface ServicesConfig {
   llm_provider: string
   llm_mtp_acceleration?: boolean
   llm_remote_url: string
+  llm_openai_base_url?: string
   llm_remote_api_key: string
   llm_remote_api_key_set: boolean
   enhance_llm_model_id: string

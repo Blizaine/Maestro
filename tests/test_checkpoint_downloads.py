@@ -14,6 +14,9 @@ from urllib.parse import parse_qs, urlsplit
 
 from app.shared.checkpoint_downloads import (
     CheckpointDownloadError,
+    clear_civitai_resume,
+    civitai_resume_paths,
+    download_resumable_civitai,
     download_named_checkpoint,
     find_named_checkpoint_source,
 )
@@ -46,6 +49,22 @@ class FakeResponse:
 
     def close(self):
         self.closed = True
+
+
+class RangeResponse(FakeResponse):
+    def __init__(self, body=b"", status_code=200, headers=None, *, fail_after=None, url=None):
+        super().__init__(body, status_code)
+        self.headers = headers or {}
+        self.fail_after = fail_after
+        self.url = url or "https://civitai.com/api/download/models/101?fileId=11"
+
+    def iter_content(self, chunk_size: int):
+        if self.fail_after is not None:
+            yield self.body[:self.fail_after]
+            import requests
+            raise requests.ConnectionError("simulated stalled CivitAI stream")
+        for start in range(0, len(self.body), max(1, chunk_size)):
+            yield self.body[start:start + max(1, chunk_size)]
 
 
 def _source(url: str, content: bytes, **overrides) -> dict:
@@ -137,7 +156,7 @@ class TestCheckpointDownloads(unittest.TestCase):
             self.assertEqual(query["token"], ["secret-api-key"])
             headers = get.call_args.kwargs["headers"]
             self.assertEqual(headers["Authorization"], "Bearer secret-api-key")
-            self.assertEqual(headers["Accept-Encoding"], "gzip, deflate")
+            self.assertEqual(headers["Accept-Encoding"], "identity")
             self.assertIn("Chrome/121.0.0.0", headers["User-Agent"])
             self.assertTrue(progress)
             self.assertEqual(progress[-1], (1, len(content), len(content)))
@@ -319,6 +338,237 @@ class TestCheckpointDownloads(unittest.TestCase):
                     with self.assertRaises(CheckpointDownloadError):
                         download_named_checkpoint(source, target)
                     get.assert_not_called()
+
+    def test_interrupted_transfer_resumes_after_a_new_download_attempt(self):
+        import requests
+
+        content = _safetensors_bytes(b"x" * (2 * 1024 * 1024))
+        offset = 1024 * 1024
+        target_identity = {"provider": "civitai", "model_id": 7, "version_id": 8,
+                           "file_id": 9, "filename": "resume.safetensors"}
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "resume.safetensors"
+            requests_seen = []
+
+            def first_get(url, **kwargs):
+                requests_seen.append((url, kwargs))
+                return RangeResponse(
+                    content, headers={"Content-Length": str(len(content)), "ETag": '"stable-v1"',
+                                      "Last-Modified": "Tue, 01 Jan 2030 00:00:00 GMT"},
+                    fail_after=offset,
+                )
+
+            with self.assertRaises(CheckpointDownloadError) as raised:
+                download_resumable_civitai(
+                    "https://civitai.com/api/download/models/101?fileId=11&token=temporary-secret",
+                    target,
+                    identity=target_identity,
+                    expected_size=len(content),
+                    expected_sha256=hashlib.sha256(content).hexdigest(),
+                    request_get=first_get,
+                    max_attempts=1,
+                    retry_delay=0,
+                )
+            self.assertTrue(raised.exception.preserve_partial)
+            partial, sidecar = civitai_resume_paths(target)
+            self.assertEqual(partial.stat().st_size, offset)
+            state = json.loads(sidecar.read_text(encoding="utf-8"))
+            self.assertEqual(state["identity"]["file_id"], 9)
+            self.assertEqual(state["range"], {"start": 0, "end": offset - 1, "total": len(content)})
+            self.assertEqual(state["validators"]["etag"], '"stable-v1"')
+            self.assertNotIn("temporary-secret", sidecar.read_text(encoding="utf-8"))
+
+            remaining = content[offset:]
+
+            def resumed_get(url, **kwargs):
+                requests_seen.append((url, kwargs))
+                return RangeResponse(
+                    remaining,
+                    status_code=206,
+                    headers={
+                        "Content-Length": str(len(remaining)),
+                        "Content-Range": f"bytes {offset}-{len(content) - 1}/{len(content)}",
+                        "ETag": '"stable-v1"',
+                    },
+                )
+
+            stage = download_resumable_civitai(
+                "https://civitai.com/api/download/models/101?fileId=11&token=rotated-secret",
+                target,
+                identity=target_identity,
+                expected_size=len(content),
+                expected_sha256=hashlib.sha256(content).hexdigest(),
+                request_get=resumed_get,
+                retry_delay=0,
+            )
+            self.assertEqual(stage.read_bytes(), content)
+            self.assertEqual(requests_seen[-1][1]["headers"]["Range"], f"bytes={offset}-")
+            self.assertEqual(requests_seen[-1][1]["headers"]["If-Range"], '"stable-v1"')
+            os.replace(stage, target)
+            clear_civitai_resume(target)
+            self.assertEqual(target.read_bytes(), content)
+            self.assertEqual(list(Path(directory).iterdir()), [target])
+
+    def test_ignored_range_restarts_from_zero_without_appending(self):
+        content = _safetensors_bytes(b"x" * (2 * 1024 * 1024))
+        offset = 1024 * 1024
+        identity = {"provider": "civitai", "model_id": 17, "version_id": 18,
+                    "file_id": 19, "filename": "ignored.safetensors"}
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "ignored.safetensors"
+            with self.assertRaises(CheckpointDownloadError):
+                download_resumable_civitai(
+                    "https://civitai.com/api/download/models/18?fileId=19", target,
+                    identity=identity, expected_size=len(content), max_attempts=1,
+                    request_get=lambda *_args, **_kwargs: RangeResponse(
+                        content, headers={"Content-Length": str(len(content)), "ETag": '"v1"'},
+                        fail_after=offset,
+                    ), retry_delay=0,
+                )
+            calls = []
+
+            def ignore_range(_url, **kwargs):
+                calls.append(kwargs)
+                return RangeResponse(content, status_code=200, headers={
+                    "Content-Length": str(len(content)), "ETag": '"v1"',
+                })
+
+            stage = download_resumable_civitai(
+                "https://civitai.com/api/download/models/18?fileId=19", target,
+                identity=identity, expected_size=len(content), request_get=ignore_range,
+                retry_delay=0,
+            )
+            self.assertIn("Range", calls[0]["headers"])
+            self.assertEqual(stage.stat().st_size, len(content))
+            self.assertEqual(stage.read_bytes(), content)
+            clear_civitai_resume(target)
+
+    def test_object_change_discards_old_prefix_before_full_restart(self):
+        old_content = _safetensors_bytes(b"x" * (2 * 1024 * 1024))
+        new_content = _safetensors_bytes(b"y" * (2 * 1024 * 1024))
+        self.assertEqual(len(old_content), len(new_content))
+        offset = 1024 * 1024
+        identity = {"provider": "civitai", "model_id": 27, "version_id": 28,
+                    "file_id": 29, "filename": "changed.safetensors"}
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "changed.safetensors"
+            with self.assertRaises(CheckpointDownloadError):
+                download_resumable_civitai(
+                    "https://civitai.com/api/download/models/28?fileId=29", target,
+                    identity=identity, expected_size=len(old_content), max_attempts=1,
+                    request_get=lambda *_args, **_kwargs: RangeResponse(
+                        old_content, headers={"Content-Length": str(len(old_content)), "ETag": '"old"'},
+                        fail_after=offset,
+                    ), retry_delay=0,
+                )
+            calls = []
+
+            def changed_object(_url, **kwargs):
+                calls.append(kwargs)
+                if len(calls) == 1:
+                    return RangeResponse(
+                        new_content[offset:], status_code=206,
+                        headers={
+                            "Content-Length": str(len(new_content) - offset),
+                            "Content-Range": f"bytes {offset}-{len(new_content) - 1}/{len(new_content)}",
+                            "ETag": '"new"',
+                        },
+                    )
+                return RangeResponse(new_content, headers={
+                    "Content-Length": str(len(new_content)), "ETag": '"new"',
+                })
+
+            stage = download_resumable_civitai(
+                "https://civitai.com/api/download/models/28?fileId=29", target,
+                identity=identity, expected_size=len(new_content),
+                expected_sha256=hashlib.sha256(new_content).hexdigest(),
+                request_get=changed_object, retry_delay=0,
+            )
+            self.assertEqual(len(calls), 2)
+            self.assertIn("Range", calls[0]["headers"])
+            self.assertNotIn("Range", calls[1]["headers"])
+            self.assertEqual(stage.read_bytes(), new_content)
+            clear_civitai_resume(target)
+
+    def test_expired_signed_link_refreshes_same_civitai_file(self):
+        content = _safetensors_bytes()
+        old_url = "https://civitai-delivery-worker-prod.5ac0637cfd0766c97916cefa3764fbdf.r2.cloudflarestorage.com/file?token=expired"
+        new_url = "https://civitai.com/api/download/models/101?fileId=11&token=fresh"
+        calls = []
+        filenames = []
+
+        def get(url, **kwargs):
+            calls.append((url, kwargs))
+            if len(calls) == 1:
+                return RangeResponse(b"expired", status_code=403, url=url, headers={
+                    "Content-Disposition": 'attachment; filename="expired-error.safetensors"',
+                })
+            return RangeResponse(content, headers={
+                "Content-Length": str(len(content)), "ETag": '"v1"',
+                "Content-Disposition": 'attachment; filename="actual.safetensors"',
+            }, url=url)
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "signed.safetensors"
+            stage = download_resumable_civitai(
+                old_url, target,
+                identity={"provider": "civitai", "model_id": 1, "version_id": 101,
+                          "file_id": 11, "filename": target.name},
+                expected_size=len(content), request_get=get,
+                refresh_url=lambda: new_url,
+                response_hook=lambda headers: filenames.append(headers.get("Content-Disposition")),
+                retry_delay=0,
+            )
+            self.assertEqual(calls[0][0], old_url)
+            self.assertEqual(calls[1][0], new_url)
+            self.assertEqual(filenames, ['attachment; filename="actual.safetensors"'])
+            self.assertEqual(stage.read_bytes(), content)
+            self.assertNotIn("expired", civitai_resume_paths(target)[1].read_text(encoding="utf-8"))
+            clear_civitai_resume(target)
+
+    def test_transient_http_error_retries_without_publishing_error_body(self):
+        content = _safetensors_bytes()
+        calls = []
+
+        def get(_url, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return RangeResponse(b"temporary server error", status_code=503,
+                                     headers={"Retry-After": "0"})
+            return RangeResponse(content, headers={
+                "Content-Length": str(len(content)), "ETag": '"stable"',
+            })
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "retry.safetensors"
+            stage = download_resumable_civitai(
+                "https://civitai.com/api/download/models/101?fileId=11", target,
+                identity={"provider": "civitai", "model_id": 1, "version_id": 101,
+                          "file_id": 11, "filename": target.name},
+                expected_size=len(content), request_get=get, retry_delay=0,
+            )
+            self.assertEqual(len(calls), 2)
+            self.assertNotIn("Range", calls[0]["headers"])
+            self.assertNotIn("Range", calls[1]["headers"])
+            self.assertEqual(stage.read_bytes(), content)
+            clear_civitai_resume(target)
+
+    def test_empty_response_is_rejected_and_staging_is_removed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "empty.safetensors"
+            with self.assertRaisesRegex(CheckpointDownloadError, "empty file"):
+                download_resumable_civitai(
+                    "https://civitai.com/api/download/models/101?fileId=11", target,
+                    identity={"provider": "civitai", "model_id": 1, "version_id": 101,
+                              "file_id": 11, "filename": target.name},
+                    request_get=lambda *_args, **_kwargs: RangeResponse(
+                        b"", headers={"Content-Length": "0", "ETag": '"empty"'},
+                    ),
+                    retry_delay=0,
+                )
+            partial, sidecar = civitai_resume_paths(target)
+            self.assertFalse(partial.exists())
+            self.assertFalse(sidecar.exists())
 
     def test_wgp_download_models_uses_named_source_outside_legacy_cleanup(self):
         wgp_path = _ROOT / "app" / "wgp.py"
