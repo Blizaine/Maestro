@@ -75,6 +75,37 @@ def test_ming_image_02_uses_the_pinned_native_assets():
     assert Path(family_handler.get_lora_dir("ming_image_0_1_design_layer", None, str(lora_root))) == lora_root / "ming_image_layer"
 
 
+def test_ming_image_02_resolution_presets_match_native_buckets():
+    from models.ming_image.upstream.bailingmm_utils import process_ratio
+
+    model = _model_default("ming_image_0_2_design")["model"]
+    assert model["resolution_preset_order"] == [
+        "auto", "480p", "540p", "720p", "1080p", "2k"
+    ]
+    assert model["supports_auto_aspect"] is True
+    assert model["auto_resolution_budgets"] == {
+        "auto_1k": 1024 * 1024,
+        "auto_2k": 2048 * 2048,
+    }
+    assert model["auto_resolution_fallbacks"] == {
+        "auto_1k": "1024x1024",
+        "auto_2k": "2048x2048",
+    }
+
+    aspects = ("21:9", "16:9", "9:16", "1:1", "4:3", "3:4")
+    assert set(model["resolution_presets"]) == {"2k"}
+    preset = model["resolution_presets"]["2k"]
+    assert preset["label"] == "2K"
+    assert "1K native pass" in preset["hint"]
+    values = preset["values"]
+    assert values["auto"] == "auto_2k"
+    assert set(values) == {"auto", *aspects}
+    for aspect in aspects:
+        width, height = map(int, values[aspect].split("x"))
+        native_size, _ = process_ratio(height, width, highres=2048)
+        assert native_size == [height, width], (aspect, values[aspect])
+
+
 def test_sensenova_u16_uses_pinned_weights_tokenizer_and_accelerators():
     from models.sensenova_u1.sensenova_u1_handler import family_handler
 

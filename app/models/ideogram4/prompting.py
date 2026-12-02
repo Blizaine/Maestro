@@ -18,6 +18,27 @@ _STYLE_KEYS_ART = ("aesthetics", "lighting", "medium", "art_style", "color_palet
 _COMPOSITION_KEYS = ("background", "elements")
 _OBJECT_KEYS = ("type", "bbox", "desc", "color_palette")
 _TEXT_KEYS = ("type", "bbox", "text", "desc", "color_palette")
+# The local writer generates a caption object directly. The native validator
+# still checks key order, value ranges, and the rules for optional fields.
+IDEOGRAM4_WRITER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "high_level_description": {"type": "string"},
+        "style_description": {"type": "object"},
+        "compositional_deconstruction": {
+            "type": "object",
+            "properties": {
+                "background": {"type": "string"},
+                "elements": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["background", "elements"],
+            "additionalProperties": False,
+        },
+    },
+    "required": ["compositional_deconstruction"],
+    "additionalProperties": False,
+}
+
 _HEX_COLOR = re.compile(r"#[0-9A-F]{6}\Z")
 _HEX_COLOR_ANY_CASE = re.compile(r"#[0-9A-F]{6}\Z", re.IGNORECASE)
 _JSON_FENCE = re.compile(r"\A```(?:json)?[ \t]*\r?\n(.*?)\r?\n```\s*\Z", re.IGNORECASE | re.DOTALL)

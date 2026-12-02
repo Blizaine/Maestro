@@ -5,6 +5,31 @@
         "priority": 1,
         "parent_model_type": "ming_image_0_2_design",
         "resolution_budget": "2432x1824",
+        "resolution_presets": {
+            "2k": {
+                "label": "2K",
+                "hint": "Text-to-image uses native 2K buckets. Single-reference edits use a 1K native pass and resize to the selected output.",
+                "values": {
+                    "auto": "auto_2k",
+                    "21:9": "3104x1344",
+                    "16:9": "2560x1440",
+                    "9:16": "1440x2560",
+                    "1:1": "2048x2048",
+                    "4:3": "2432x1824",
+                    "3:4": "1824x2432"
+                }
+            }
+        },
+        "resolution_preset_order": ["auto", "480p", "540p", "720p", "1080p", "2k"],
+        "supports_auto_aspect": true,
+        "auto_resolution_budgets": {
+            "auto_1k": 1048576,
+            "auto_2k": 4194304
+        },
+        "auto_resolution_fallbacks": {
+            "auto_1k": "1024x1024",
+            "auto_2k": "2048x2048"
+        },
         "cuda_graphs": [
             "transformer"
         ],

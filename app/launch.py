@@ -99,6 +99,13 @@ from services.download_control import (
     find_download_control,
     seal_download,
 )
+from services.civitai_catalog import (
+    ACE_ARCHITECTURES,
+    adapter_architectures,
+    model_base_labels,
+    model_filters,
+    supported_file,
+)
 from services.checkpoint_compatibility import (
     CheckpointCompatibilityError,
     checkpoint_targets_for_base,
@@ -3538,74 +3545,28 @@ def _is_qwen21_identity(*values) -> bool:
     ) for value in values if value)
 
 
-CIVIT_TO_LOCAL_ARCH = {
-    # Wan Video
-    "Wan Video 14B t2v": "t2v",
-    "Wan Video 1.3B t2v": "t2v_1.3B",
-    "Wan Video 14B i2v 480p": "i2v",
-    "Wan Video 14B i2v 720p": "i2v",
-    "Wan Video 2.2 T2V-A14B": "t2v",
-    "Wan Video 2.2 I2V-A14B": "t2v",
-    "Wan Video 2.2 TI2V-5B": "ti2v_2_2",
-    "Wan Video 2.5 T2V": "t2v",
-    "Wan Video 2.5 I2V": "i2v",
-    # Hunyuan
-    "Hunyuan Video": "hunyuan_1_5_t2v",
-    "Hunyuan 1": "hunyuan",
-    # Flux
-    "Flux.1 D": "flux",
-    "Flux.1 S": "flux_schnell",
-    "Flux.1 Krea": "flux",
-    "Flux.1 Kontext": "flux_dev_kontext",
-    "Flux.2 D": "flux2_dev",
-    # Flux 2 Klein — CivitAI splits each variant into distilled
-    # ("Flux.2 Klein 9B") and base ("Flux.2 Klein 9B-base"). Both share
-    # the same hidden_dim (3072 for 9B, 4096 for 4B), so LoRAs trained
-    # against either checkpoint are arch-compatible and route to the
-    # same local directory.
-    "Flux.2 Klein 9B": "flux2_klein_9b",
-    "Flux.2 Klein 9B-base": "flux2_klein_9b",
-    "Flux.2 Klein 4B": "flux2_klein_4b",
-    "Flux.2 Klein 4B-base": "flux2_klein_4b",
-    # CivitAI's exact LoRA-capable Flux 3 labels. Plain "Flux.3" is
-    # checkpoint-only on CivitAI; both Klein variants share the native handler.
-    "Flux.3 Klein": "flux3_klein",
-    "Flux.3 Klein-base": "flux3_klein",
-    # MOSS Base and SFT share the native image-transformer LoRA layout.
-    "MOSS Image": "moss_image",
-    "MOSS Image Base": "moss_image",
-    # LTX — CivitAI splits LTX 1 (LTXV), LTX-2 (LTXV2), and LTX-2.3
-    # (LTXV 2.3) into distinct baseModel values. LTX-2 and LTX-2.3
-    # share the ltx2 architecture on disk; LTX 1 has its own ltxv dir.
-    "LTXV": "ltxv",
-    "LTXV2": "ltx2",
-    "LTXV 2.3": "ltx2",
-    # MiniMax H3 (shared by First/Last, Omni, pruned, and full models)
-    "MiniMax H3": "minimax_h3",
-    # Qwen Image
-    "Qwen": "qwen_image_20B",
-    # CivitAI calls the new 7B Qwen Image 2.1 architecture "Qwen 2".
-    "Qwen 2": "qwen_image_21_7B",
-    # Krea 2
-    "Krea 2": "krea2",
-    "Krea 2 Turbo": "krea2",
-    # Other
-    "ZImageTurbo": "z_image",
-    "Mochi": "mocha",
-    "CogVideoX": "cogvideox",
-}
-
-
 def _civitai_lora_arch(base_model: str) -> str:
-    """Return the canonical local LoRA directory key for a CivitAI base."""
-    mapped = CIVIT_TO_LOCAL_ARCH.get(base_model, "")
-    if mapped:
-        return mapped
-    # Keep pasted URLs working if CivitAI changes punctuation or casing while
-    # retaining the recognizable MiniMax H3 model identity.
-    if _is_minimax_h3_identity(base_model):
-        return "minimax_h3"
-    return ""
+    targets = adapter_architectures(base_model)
+    return targets[0] if len(targets) == 1 else ""
+
+
+def _civitai_adapter_targets(base_model: str) -> list:
+    targets = []
+    for architecture in adapter_architectures(base_model):
+        model_type = (
+            "ming_image_0_2_design"
+            if architecture == "ming_image_0_1_design" and base_model.strip().endswith("0.2")
+            else architecture
+        )
+        definition = wgp.models_def.get(model_type) or {}
+        if not definition.get("loras_disabled"):
+            targets.append({
+                "architecture": architecture,
+                "model_type": model_type,
+                "name": definition.get("name") or architecture,
+            })
+    return targets
+
 
 # Generic placeholder filenames that HF authors commonly use when
 # uploading a single LoRA file. The on-disk name "lora_weights.safetensors"
@@ -3692,52 +3653,7 @@ HF_BASE_TO_LOCAL_DIR = {
 # Each entry has: label (shown in UI), civitai_base (CivitAI API filter),
 # optional search_query (injected into search), and default_dir (target lora directory).
 # Virtual entries (search_query set) let us create sub-filters CivitAI doesn't have.
-CIVITAI_MODEL_FILTERS = [
-    # --- Video ---
-    {"label": "MiniMax H3", "civitai_base": "MiniMax H3", "default_dir": "minimax_h3"},
-    # LTX — CivitAI now exposes three distinct baseModel values:
-    # LTXV (LTX 1), LTXV2 (LTX-2), LTXV 2.3 (LTX-2.3). The previous
-    # search_query workarounds bucketed everything under "LTXV" and
-    # missed every LoRA tagged with the version-specific values.
-    {"label": "LTX (All)", "civitai_base": "LTXV,LTXV2,LTXV 2.3", "default_dir": "ltx2"},
-    {"label": "LTX-2.3", "civitai_base": "LTXV 2.3", "default_dir": "ltx2"},
-    {"label": "LTX-2", "civitai_base": "LTXV2", "default_dir": "ltx2"},
-    {"label": "Wan 14B t2v", "civitai_base": "Wan Video 14B t2v", "default_dir": "wan"},
-    {"label": "Wan 14B i2v 480p", "civitai_base": "Wan Video 14B i2v 480p", "default_dir": "wan_i2v"},
-    {"label": "Wan 14B i2v 720p", "civitai_base": "Wan Video 14B i2v 720p", "default_dir": "wan_i2v"},
-    {"label": "Wan 1.3B t2v", "civitai_base": "Wan Video 1.3B t2v", "default_dir": "wan_1.3B"},
-    {"label": "Wan 2.2 T2V", "civitai_base": "Wan Video 2.2 T2V-A14B", "default_dir": "wan"},
-    {"label": "Wan 2.2 I2V", "civitai_base": "Wan Video 2.2 I2V-A14B", "default_dir": "wan"},
-    {"label": "Wan 2.2 TI2V 5B", "civitai_base": "Wan Video 2.2 TI2V-5B", "default_dir": "wan_5B"},
-    {"label": "Wan 2.5 T2V", "civitai_base": "Wan Video 2.5 T2V", "default_dir": "wan"},
-    {"label": "Wan 2.5 I2V", "civitai_base": "Wan Video 2.5 I2V", "default_dir": "wan_i2v"},
-    {"label": "Hunyuan Video", "civitai_base": "Hunyuan Video", "default_dir": "hunyuan_1_5"},
-    {"label": "CogVideoX", "civitai_base": "CogVideoX", "default_dir": "cogvideox"},
-    {"label": "Mochi", "civitai_base": "Mochi", "default_dir": "mocha"},
-    # --- Image ---
-    {"label": "Flux.1 Dev", "civitai_base": "Flux.1 D", "default_dir": "flux"},
-    {"label": "Flux.1 Schnell", "civitai_base": "Flux.1 S", "default_dir": "flux"},
-    {"label": "Flux.1 Kontext", "civitai_base": "Flux.1 Kontext", "default_dir": "flux_dev_kontext"},
-    # CivitAI separates Flux 2 variants into distinct baseModel values.
-    # Use them directly (matching what civarchive et al do) instead of
-    # the older approach of bucketing everything under "Flux.2 D" and
-    # narrowing with a search query — that missed every LoRA tagged with
-    # the variant-specific values. CivitAI accepts comma-separated
-    # baseModels, so we pass distilled + base variants together to give
-    # one combined list per architecture.
-    {"label": "Flux.2 Dev", "civitai_base": "Flux.2 D", "default_dir": "flux2"},
-    {"label": "Flux.2 Klein 9B", "civitai_base": "Flux.2 Klein 9B,Flux.2 Klein 9B-base", "default_dir": "flux2_klein_9b"},
-    {"label": "Flux.2 Klein 4B", "civitai_base": "Flux.2 Klein 4B,Flux.2 Klein 4B-base", "default_dir": "flux2_klein_4b"},
-    # CivitAI lists Flux.3 Klein and Flux.3 Klein-base separately; combine
-    # both LoRA-capable variants. Plain Flux.3 is checkpoint-only there.
-    {"label": "Flux.3 Klein", "civitai_base": "Flux.3 Klein,Flux.3 Klein-base", "default_dir": "flux3_klein"},
-    {"label": "MOSS Image", "civitai_base": "MOSS Image,MOSS Image Base", "default_dir": "moss_image"},
-    {"label": "Qwen", "civitai_base": "Qwen", "default_dir": "qwen"},
-    {"label": "Qwen Image 2.1", "civitai_base": "Qwen 2", "default_dir": "qwen21"},
-    {"label": "Krea 2", "civitai_base": "Krea 2,Krea 2 Turbo", "default_dir": "krea2"},
-    {"label": "Krea 2 Turbo", "civitai_base": "Krea 2 Turbo", "default_dir": "krea2"},
-    {"label": "ZImageTurbo", "civitai_base": "ZImageTurbo", "default_dir": "z_image"},
-]
+CIVITAI_MODEL_FILTERS = model_filters(checkpoint_targets_for_base)
 
 
 # ── CivitAI Checkpoint import ─────────────────────────────────────────
@@ -3790,13 +3706,10 @@ def _list_checkpoint_architectures(base_model: str) -> list:
                 f"uses architecture {template_architecture!r}."
             )
             continue
-        out.append(
-            target.as_dict(
-                _ckpt_family_for_arch(
-                    target.architecture, target.template_model_type
-                )
-            )
-        )
+        entry = target.as_dict(_ckpt_family_for_arch(target.architecture, target.template_model_type))
+        if target.architecture in {"h3_image", "ideogram4_fp8", "ltx2_25", "ming_image_0_1_design"}:
+            entry["allow_auto_quantize"] = False
+        out.append(entry)
     out.sort(key=lambda entry: (entry["family"], entry["name"]))
     return out
 
@@ -3821,7 +3734,7 @@ def _checkpoint_download_dir() -> str:
 
 def _register_checkpoint_finetune(save_path: str, sidecar_data: dict,
                                   target_architecture: str,
-                                  auto_quantize: bool = False) -> tuple:
+                                  auto_quantize: bool = False, *, target_id: str | None = None) -> tuple:
     """Write app/finetunes/<slug>.json registering the downloaded checkpoint as
     a variant of `target_architecture`. Returns (model_type, finetune_path).
 
@@ -3840,9 +3753,10 @@ def _register_checkpoint_finetune(save_path: str, sidecar_data: dict,
         base_model,
         target_architecture,
         filename=filename,
+        target_id=target_id,
     )
     template_model_type = checkpoint_template_model_type(
-        base_model, target_architecture
+        base_model, target_architecture, target_id=target_id,
     )
     if not template_model_type:
         raise CheckpointCompatibilityError(
@@ -3882,15 +3796,24 @@ def _register_checkpoint_finetune(save_path: str, sidecar_data: dict,
     if desc:
         new_model["description"] = desc[:500]
     new_model["URLs"] = [filename]
+    # Template URLs2 and companion assets stay attached. Only replace the
+    # primary transformer. Its original named source no longer applies.
+    old_primary_names = {os.path.basename(url) for url in tmpl_model.get("URLs", [])}
+    if tmpl_model.get("download_sources"):
+        new_model["download_sources"] = {
+            name: source for name, source in tmpl_model["download_sources"].items()
+            if name not in old_primary_names and name != filename
+        }
     new_model["civitai"] = {
         "modelId": model_id,
         "versionId": version_id,
         "modelType": "Checkpoint",
         "baseModel": base_model,
         "filename": filename,
+        "target_id": compatibility.get("target_id") or target_id or target_architecture,
         "compatibility": compatibility,
     }
-    if auto_quantize:
+    if auto_quantize and target_architecture not in {"h3_image", "ideogram4_fp8", "ltx2_25", "ming_image_0_1_design"}:
         # Load-time int8 quantization via mmgp. Lets one large bf16/fp16
         # checkpoint run at int8 VRAM without a pre-quantized file — see the
         # quantizeTransformer gate in wgp.load_models() (active when the
@@ -4175,6 +4098,10 @@ def _serialize_download_record(record, fallback_id: str = "") -> dict:
         "model_type": None if not model_type else str(model_type),
         "model_types": record.get("model_types") or ([str(model_type)] if model_type else []),
         "source_filename": record.get("source_filename"),
+        "source_model_id": record.get("_model_id"),
+        "source_version_id": record.get("_version_id"),
+        "adapter_architecture": record.get("_adapter_architecture"),
+        "music_style_id": record.get("music_style_id"),
         "message": str(record.get("message") or ""),
         "warnings": [str(warning) for warning in warnings],
     }
@@ -4629,9 +4556,19 @@ def _build_manifest_entry(
 
 
 @api.get("/api/v1/civitai/base-models")
-def civitai_base_models():
-    """Return supported model filters for the browser."""
-    return {"filters": CIVITAI_MODEL_FILTERS}
+def civitai_base_models(model_type: str = ""):
+    """Return the browser filters and the selected native model's base labels."""
+    result = {"filters": CIVITAI_MODEL_FILTERS}
+    definition = wgp.models_def.get(model_type) if model_type else None
+    if definition:
+        result["context"] = {
+            "model_type": model_type,
+            "architecture": definition.get("architecture") or model_type,
+            "name": definition.get("name") or model_type,
+            "lora_bases": model_base_labels(model_type, definition, checkpoint_targets_for_base),
+            "checkpoint_bases": model_base_labels(model_type, definition, checkpoint_targets_for_base, checkpoint=True),
+        }
+    return result
 
 
 @api.get("/api/v1/civitai/checkpoint-architectures")
@@ -4799,11 +4736,23 @@ def _civitai_cache_put(key, payload):
 def civitai_search(
     query: str = "", sort: str = "Highest Rated", period: str = "AllTime",
     nsfw: bool = False, types: str = "LORA", baseModels: str = "",
-    limit: int = 20, cursor: str = "",
+    limit: int = 20, cursor: str = "", compatible_model: str = "",
 ):
-    """Proxy CivitAI model search (TTL-cached)."""
-    # nsfw MUST be part of the key — mature-mode gating changes results.
-    cache_key = ("search", query, sort, period, nsfw, types, baseModels, limit, cursor)
+    """Proxy CivitAI search, optionally scoped to a native model."""
+    compatible_bases = []
+    if compatible_model:
+        definition = wgp.models_def.get(compatible_model) or {}
+        compatible_bases = model_base_labels(
+            compatible_model, definition, checkpoint_targets_for_base, checkpoint=types == "Checkpoint",
+        )
+        if baseModels:
+            requested = {label.strip().casefold() for label in baseModels.split(",")}
+            compatible_bases = [label for label in compatible_bases if label.casefold() in requested]
+        if not compatible_bases:
+            return {"items": [], "metadata": {}}
+        baseModels = ",".join(compatible_bases)
+    # Include both the mature-content gate and the native model scope.
+    cache_key = ("search", query, sort, period, nsfw, types, baseModels, limit, cursor, compatible_model)
     cached = _civitai_cache_get(cache_key)
     if cached is not None:
         return cached
@@ -4848,6 +4797,21 @@ def civitai_search(
                 )
         resp.raise_for_status()
         data = resp.json()
+        if compatible_bases:
+            allowed = {label.casefold() for label in compatible_bases}
+            matches = []
+            for item in data.get("items", []):
+                versions = [
+                    version for version in item.get("modelVersions", [])
+                    if str(version.get("baseModel") or "").strip().casefold() in allowed
+                    and any(
+                        supported_file(file, checkpoint=types == "Checkpoint", base_model=version.get("baseModel") or "")
+                        for file in version.get("files", [])
+                    )
+                ]
+                if versions:
+                    matches.append({**item, "modelVersions": versions})
+            data["items"] = matches
         _fix_civitai_images(data)
         _civitai_cache_put(cache_key, data)
         return data
@@ -4905,8 +4869,8 @@ def civitai_model_detail(model_id: int):
     # Enrich versions with local arch mapping and fix image URLs
     for version in data.get("modelVersions", []):
         base = version.get("baseModel", "")
-        arch = _civitai_lora_arch(base)
-        version["localArch"] = arch
+        version["localArch"] = _civitai_lora_arch(base)
+        version["adapterTargets"] = _civitai_adapter_targets(base)
         for img in version.get("images", []):
             url = img.get("url", "")
             is_vid = img.get("type") == "video" or url.endswith(".mp4") or url.endswith(".webm")
@@ -4961,6 +4925,7 @@ async def civitai_download(request: Request):
     target_dir_name = body.get("target_dir_name", "")  # Direct dir name override (e.g., "flux2_klein_9b")
     kind = (body.get("kind") or "lora").lower()  # "lora" (default) | "checkpoint"
     target_architecture = body.get("target_architecture", "")  # required for checkpoint imports
+    target_id = body.get("target_id") or None
     auto_quantize = bool(body.get("auto_quantize", False))  # checkpoint: load-time int8
     h3_import = None
     from services.civitai_checkpoints import is_h3_base
@@ -4985,10 +4950,19 @@ async def civitai_download(request: Request):
 
     # Trust the version's base-model identity over a stale browser mapping.
     # An explicit directory choice remains authoritative.
-    if kind == "lora" and not target_dir_name:
-        inferred_target_arch = _civitai_lora_arch(base_model)
-        if inferred_target_arch:
-            target_arch = inferred_target_arch
+    if kind == "lora":
+        adapter_targets = adapter_architectures(base_model)
+        if adapter_targets == ACE_ARCHITECTURES:
+            if target_arch not in adapter_targets:
+                raise HTTPException(status_code=400, detail="Choose the ACE-Step version this adapter was trained for.")
+            if os.path.splitext(filename)[1].casefold() not in {".safetensors", ".sft"}:
+                raise HTTPException(status_code=400, detail="ACE-Step import needs a single SafeTensor adapter.")
+        elif adapter_targets == ("yue2",):
+            if target_dir_name or not filename.casefold().endswith(".zip"):
+                raise HTTPException(status_code=400, detail="Select a native YuE2 artist bundle ZIP.")
+            target_arch = "yue2"
+        elif len(adapter_targets) == 1 and not target_dir_name:
+            target_arch = adapter_targets[0]
 
     if not url:
         raise HTTPException(status_code=400, detail="download_url is required")
@@ -5015,11 +4989,14 @@ async def civitai_download(request: Request):
             ensure_allowed_checkpoint_target(base_model, target_architecture)
         except CheckpointCompatibilityError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        available_targets = {
-            entry["architecture"]
-            for entry in _list_checkpoint_architectures(base_model)
-        }
-        if target_architecture not in available_targets:
+        if not checkpoint_template_model_type(base_model, target_architecture, target_id=target_id):
+            raise HTTPException(status_code=400, detail="Choose a verified checkpoint pipeline for this version.")
+        available_targets = _list_checkpoint_architectures(base_model)
+        if not any(
+            entry["architecture"] == target_architecture
+            and (target_id is None or entry.get("target_id", entry["architecture"]) == target_id)
+            for entry in available_targets
+        ):
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -5027,14 +5004,12 @@ async def civitai_download(request: Request):
                     "not available. Update Maestro and try again."
                 ),
             )
-        if os.path.splitext(filename)[1].casefold() not in {".safetensors", ".sft"}:
+        extension = os.path.splitext(filename)[1].casefold()
+        verified_h3_gguf = h3_import and h3_import["profile"].get("file_format") == "gguf" and extension == ".gguf"
+        if extension not in {".safetensors", ".sft"} and not verified_h3_gguf:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    "Checkpoint import currently supports individual "
-                    ".safetensors files only; archives and Diffusers folders "
-                    "cannot be registered as a single model."
-                ),
+                detail="Select an individual SafeTensor checkpoint or a verified MiniMax H3 GGUF file.",
             )
         target_dir = _checkpoint_download_dir()
     else:
@@ -5059,9 +5034,22 @@ async def civitai_download(request: Request):
     os.makedirs(target_dir, exist_ok=True)
 
     download_id = uuid.uuid4().hex[:8]
+    source_filename = filename
+    foreign_transformer = kind == "checkpoint" and target_architecture in {
+        "h3_image", "ideogram4_fp8", "ltx2_25", "ming_image_0_1_design",
+    }
+    if foreign_transformer:
+        # Keep the creator's weights separate from required built-in assets,
+        # even when the upstream filename is identical to a stock model.
+        identity = [str(value) for value in (model_id, version_id, body.get("file_id"))]
+        key = "_".join(identity) if all(value.isascii() and value.isdecimal() and len(value) <= 12 for value in identity) else download_id
+        stem, extension = os.path.splitext(filename)
+        filename = f"civitai_{key}_{_ckpt_slugify(stem)[:96]}{extension}"
     dl = _new_download_record(download_id, filename)
     dl.update({
         "target_dir": target_dir,
+        "source_filename": source_filename,
+        "_keep_download_filename": foreign_transformer,
         # Metadata for sidecar
         "_url": url,
         "_model_id": model_id,
@@ -5083,6 +5071,9 @@ async def civitai_download(request: Request):
         "_published_at": body.get("published_at"),
         "_kind": kind,
         "_target_architecture": target_architecture,
+        "_target_id": target_id,
+        "_adapter_architecture": target_arch if kind == "lora" and not target_dir_name else "",
+        "_selected_ace_architecture": target_arch if kind == "lora" and target_arch in ACE_ARCHITECTURES else "",
         "_auto_quantize": auto_quantize,
         "_h3_import": h3_import,
     })
@@ -5254,6 +5245,8 @@ def _run_civitai_download(download_id: str):
         remote_filename = {"value": None}
 
         def capture_response_filename(response_headers):
+            if dl.get("_keep_download_filename"):
+                return
             cd = response_headers.get("content-disposition", "") or response_headers.get("Content-Disposition", "")
             if "filename=" not in cd:
                 return
@@ -5337,6 +5330,23 @@ def _run_civitai_download(download_id: str):
             _complete_download_record(download_id)
             return
 
+        selected_ace = dl.get("_selected_ace_architecture")
+        if selected_ace:
+            from services.civitai_audio import validate_ace_step_adapter
+
+            dl["message"] = "Checking ACE-Step adapter compatibility..."
+            validate_ace_step_adapter(partial_path, selected_ace)
+        if dl.get("_adapter_architecture") == "yue2":
+            from services.civitai_audio import install_yue2_artist_bundle
+
+            dl["message"] = "Verifying YuE2 artist bundle..."
+            artist = install_yue2_artist_bundle(partial_path, before_install=seal_download)
+            dl["music_style_id"] = artist["id"]
+            dl["message"] = f"Installed YuE2 artist style '{artist['name']}'"
+            clear_civitai_resume(resume_target)
+            _complete_download_record(download_id)
+            return
+
         checkpoint_compatibility = None
         if is_checkpoint:
             dl["message"] = "Verifying checkpoint architecture..."
@@ -5345,6 +5355,7 @@ def _run_civitai_download(download_id: str):
                 dl.get("_base_model", ""),
                 dl.get("_target_architecture", ""),
                 filename=filename,
+                target_id=dl.get("_target_id"),
             )
             dl["_checkpoint_compatibility"] = checkpoint_compatibility
 
@@ -5425,6 +5436,7 @@ def _run_civitai_download(download_id: str):
                 model_type, finetune_path = _register_checkpoint_finetune(
                     save_path, sidecar_data, dl.get("_target_architecture", ""),
                     auto_quantize=dl.get("_auto_quantize", False),
+                    target_id=dl.get("_target_id"),
                 )
                 dl["model_type"] = model_type
                 dl["message"] = f"Registered as model '{model_type}'"
@@ -5610,12 +5622,14 @@ def _import_civitai_lora_by_url(url: str, target_dir_override: str = "") -> JSON
         if not download_url:
             return JSONResponse({"error": "CivitAI file has no downloadUrl"}, status_code=502)
 
-        # Resolve target directory:
-        #  1. explicit override (caller passed target_dir)
-        #  2. CIVIT_TO_LOCAL_ARCH lookup by version's baseModel
-        #  3. fallback to lora_root (no arch subdir)
+        # Honor explicit folders, then route a verified Civitai base label.
         base_model = chosen.get("baseModel", "") or ""
         target_arch = _civitai_lora_arch(base_model)
+        if adapter_architectures(base_model) == ACE_ARCHITECTURES:
+            return JSONResponse(
+                {"error": "Open the ACE-Step listing in Model Browser and choose the adapter's ACE-Step version."},
+                status_code=400,
+            )
 
         lora_root = wgp.server_config.get("loras_root", "loras") if hasattr(wgp, "server_config") else "loras"
         if not os.path.isabs(lora_root):
@@ -10260,13 +10274,14 @@ async def _llm_enhance_prompt_payload(body: dict):
         model_type.lower().startswith("flux3") and generation_mode == "image"
     )
     from services.enhance_guides import (
+        is_ideogram4_image_model,
         is_ming_image_design_model,
         is_minimax_h3_image_model,
         moss_image_enhancement_kind,
     )
     needs_h3_image_guide = generation_mode == "image" and is_minimax_h3_image_model(model_type)
     needs_ming_image_guide = generation_mode == "image" and is_ming_image_design_model(model_type)
-    needs_ideogram4_guide = generation_mode == "image" and model_type.lower().startswith("ideogram4")
+    needs_ideogram4_guide = generation_mode == "image" and is_ideogram4_image_model(model_type)
     moss_enhancement_kind = moss_image_enhancement_kind(model_type, generation_mode)
     needs_moss_image_guide = moss_enhancement_kind == "layout"
     needs_moss_image_edit_guide = moss_enhancement_kind == "edit"

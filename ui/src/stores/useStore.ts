@@ -69,6 +69,8 @@ let _civitDownloadPollTask: Promise<void> | null = null
 let _civitDownloadPollController: AbortController | null = null
 let _civitDownloadPollRequested = false
 const _civitRefreshedCheckpointDownloads = new Set<string>()
+let _civitSearchSeq = 0
+let _civitDetailSeq = 0
 const DIRECTOR_REPAIR_POLL_MS = 2000
 const DIRECTOR_REPAIR_ACTIVE = new Set(['queued', 'running', 'cancelling'])
 const DIRECTOR_PIPELINE_ACTIVE = new Set(['running', 'paused'])
@@ -2187,6 +2189,7 @@ interface AppState {
   clearCivitSelection: () => void
   startCivitAIDownload: (params: Record<string, unknown>) => Promise<void>
   pollCivitAIDownloads: () => void
+  useCivitAIAssetInStudio: (modelType: string, asset?: { adapter?: string; artistId?: string }) => Promise<void>
 
   // Models & families (from API)
   families: ModelFamily[]
@@ -6318,6 +6321,8 @@ export const useStore = create<AppState>((set, get) => ({
   loraBrowserDefaultDir: null,
   setLoraBrowserDefaultDir: (dir) => set({ loraBrowserDefaultDir: dir }),
   setLoraBrowserOpen: (open, arch) => {
+    _civitSearchSeq++
+    _civitDetailSeq++
     if (open) {
       set({ loraBrowserOpen: true, loraBrowserArch: arch || null, civitSearchResults: [], civitSearchCursor: null, civitSelectedModel: null })
       // Adopt downloads started by URL imports, recipes, or another browser
@@ -6338,9 +6343,15 @@ export const useStore = create<AppState>((set, get) => ({
   civitDownloads: [],
 
   searchCivitAI: async (params, append = false) => {
-    set({ civitSearchLoading: true, civitSearchError: null })
+    const seq = ++_civitSearchSeq
+    if (!append) _civitDetailSeq++
+    set({
+      civitSearchLoading: true, civitSearchError: null,
+      ...(append ? {} : { civitSearchResults: [], civitSearchCursor: null, civitSelectedModel: null }),
+    })
     try {
       const result = await api.searchCivitAI(params as Parameters<typeof api.searchCivitAI>[0])
+      if (seq !== _civitSearchSeq) return
       if (append) {
         set(s => ({
           civitSearchResults: [...s.civitSearchResults, ...result.items],
@@ -6356,6 +6367,7 @@ export const useStore = create<AppState>((set, get) => ({
         })
       }
     } catch (e) {
+      if (seq !== _civitSearchSeq) return
       console.error('CivitAI search failed:', e)
       const msg = e instanceof Error ? e.message : 'CivitAI search failed'
       set({ civitSearchLoading: false, civitSearchError: msg })
@@ -6363,15 +6375,65 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   selectCivitAIModel: async (modelId) => {
+    const seq = ++_civitDetailSeq
     try {
       const model = await api.fetchCivitAIModel(modelId)
-      set({ civitSelectedModel: model })
+      if (seq === _civitDetailSeq) set({ civitSelectedModel: model })
     } catch (e) {
       console.error('Failed to fetch model details:', e)
     }
   },
 
-  clearCivitSelection: () => set({ civitSelectedModel: null }),
+  clearCivitSelection: () => {
+    _civitDetailSeq++
+    set({ civitSelectedModel: null })
+  },
+
+  useCivitAIAssetInStudio: async (modelType, asset = {}) => {
+    let model = get().models.find(item => item.model_type === modelType)
+    if (!model) {
+      await get().loadModels({ catalogOnly: true })
+      model = get().models.find(item => item.model_type === modelType)
+    }
+    if (!model) throw new Error('The installed model is still being registered. Try again in a moment.')
+    if (model.nsfw_only && !get().servicesConfig?.nsfw_mode) {
+      throw new Error('This model requires Mature Mode.')
+    }
+    if (asset.adapter) {
+      const { loras } = await api.fetchLoras(modelType)
+      if (!loras.includes(asset.adapter)) {
+        throw new Error('This adapter is unavailable in the selected model’s LoRA library.')
+      }
+    }
+    const mode = getModelMode(modelType, model.family)
+    get().setSidebarMode('studio')
+    if (get().generationMode !== mode) get().setGenerationMode(mode)
+    if (mode === 'audio') get().setAudioSubMode(isMusicModelType(modelType) ? 'music' : 'speech')
+    if (mode === 'video' && (get().params.model_type !== modelType || get().studioVideoWorkflow === 'titles')) {
+      get().setStudioVideoWorkflow(model.omni_reference ? 'references' : 'frames')
+    }
+    const scope = getModelVisibilityScope(get())
+    const current = get()
+    if (!isModelEnabledInScope(modelType, current.enabledModels, current.modelVisibilityOverrides, scope)) {
+      current.setModelsEnabled([modelType], true, scope)
+    }
+    if (get().params.model_type !== modelType) get().selectModel(modelType)
+    if (asset.adapter && !get().params.activated_loras.includes(asset.adapter)) get().toggleLora(asset.adapter)
+    if (asset.artistId) {
+      const custom = get().params.custom_settings || {}
+      const artists = Array.isArray(custom.artist_loras) ? custom.artist_loras : []
+      get().setMusicInstrumental(false)
+      get().setParams({
+        model_mode: 2,
+        custom_settings: {
+          ...custom, instrumental: false, abc: '',
+          artist_loras: [...artists.filter(item => item.id !== asset.artistId), { id: asset.artistId, strength: 1 }],
+        },
+      })
+    }
+    get().setLoraBrowserOpen(false)
+    get().setSidebarOpen(true)
+  },
 
   startCivitAIDownload: async (params) => {
     try {

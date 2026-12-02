@@ -20,7 +20,7 @@ import subprocess
 import time
 from typing import Any, Protocol
 
-from .state import process_alive
+from .state import backend_process_alive
 
 
 _ACTIONS = frozenset({"status", "start", "stop", "restart", "update"})
@@ -469,7 +469,7 @@ class LifecycleManager:
                 "state": "running" if any(script in scripts for script in _ENGINE_SCRIPTS) else "stopped",
                 "launcher_scripts": sorted(script for script in scripts if script in _ENGINE_SCRIPTS),
                 "agent_access_terminal": "agent_access.js" in scripts,
-                "backend_online": bool(backend and backend.get("ready") and process_alive(backend.get("pid"))),
+                "backend_online": bool(backend and backend.get("ready") and backend_process_alive(backend)),
             }
 
         principal_id = _required_text(principal_id, "principal_id", 512)
@@ -656,7 +656,7 @@ class LifecycleManager:
         running_scripts: frozenset[str],
         backend: Mapping[str, Any],
     ) -> None:
-        alive = process_alive(backend.get("pid")) if backend.get("pid") is not None else False
+        alive = backend_process_alive(backend)
         if len(engine_scripts) > 1:
             return  # The caller reports the more specific multiple-launcher error.
         if engine_scripts and not alive:
@@ -676,7 +676,7 @@ class LifecycleManager:
             scripts = _running_scripts(status, project_root)
             if script not in scripts:
                 backend = self._backend_record()
-                if backend.get("pid") is None or not process_alive(backend.get("pid")):
+                if not backend_process_alive(backend):
                     return True
         return False
 

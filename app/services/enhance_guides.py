@@ -170,6 +170,12 @@ def is_minimax_h3_image_model(model_type: str) -> bool:
     return str(model_type or "").strip().lower().startswith("h3_image")
 
 
+def is_ideogram4_image_model(model_type: str) -> bool:
+    if str(model_type or "").strip().lower().startswith("ideogram4"):
+        return True
+    return str(_registered_model_def(model_type).get("architecture") or "").lower().startswith("ideogram4")
+
+
 def is_ming_image_design_model(model_type: str) -> bool:
     return str(model_type or "").strip().lower().startswith(("ming_image_0_1_design", "ming_image_0_2_design"))
 

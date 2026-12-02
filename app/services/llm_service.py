@@ -3634,10 +3634,14 @@ def enhance_prompt(
         # on the same normalized copy; the user's stored source stays intact.
         prompt = normalize_h3_dialogue_tags(prompt)
     is_flux3_image = mode == "image" and (model_type or "").lower().startswith("flux3")
-    from services.enhance_guides import is_ming_image_design_model, is_minimax_h3_image_model
+    from services.enhance_guides import (
+        is_ideogram4_image_model,
+        is_ming_image_design_model,
+        is_minimax_h3_image_model,
+    )
     is_minimax_h3_image = mode == "image" and is_minimax_h3_image_model(model_type or "")
     is_ming_image = mode == "image" and is_ming_image_design_model(model_type)
-    is_ideogram4_image = mode == "image" and (model_type or "").lower().startswith("ideogram4")
+    is_ideogram4_image = mode == "image" and is_ideogram4_image_model(model_type)
     from services.enhance_guides import moss_image_enhancement_kind
     moss_enhancement_kind = moss_image_enhancement_kind(model_type or "", mode)
     is_moss_image_edit = moss_enhancement_kind == "edit"
@@ -4242,7 +4246,9 @@ def enhance_prompt(
             "canvas_settings/layers or its coordinate format. No prose, Markdown fences, comments, "
             "or explanations. Lead high_level_description with the actual subject and requested "
             "visual medium; attach traits like hair, makeup, and accessories to that subject without "
-            "changing its species or identity."
+            "changing its species or identity. Use a short scene summary. Describe each subject, "
+            "setting, and piece of lettering where it belongs. Keep the user's requested details "
+            "and avoid repeating the brief across fields."
         )
     elif is_ming_image:
         system += (
@@ -4282,7 +4288,14 @@ def enhance_prompt(
     if audio_driven:
         system += "\n\n" + performance_audio_guidance(reference_context)
 
-    # Scale max tokens for multi-window video prompts
+    # The Ideogram writer must finish the entire caption, including the
+    # background and element list. A prose-sized budget can cut it off mid-JSON.
+    writer_output_options = {}
+    if is_ideogram4_image:
+        from models.ideogram4.prompting import IDEOGRAM4_WRITER_SCHEMA
+
+        writer_output_options["json_schema"] = IDEOGRAM4_WRITER_SCHEMA
+
     effective_max_tokens = max_new_tokens
     if is_magi2_video:
         effective_max_tokens = max(effective_max_tokens, 1024)
@@ -4296,6 +4309,8 @@ def enhance_prompt(
             effective_max_tokens = max(effective_max_tokens, 4096)
     if window_count and window_count > 1:
         effective_max_tokens = max(max_new_tokens, window_count * 300 + 256)
+    if is_ideogram4_image:
+        effective_max_tokens = max(effective_max_tokens, 2048)
     if is_h3_ref2va:
         effective_max_tokens = max(effective_max_tokens, 1200)
     elif is_h3_context_ir:
@@ -4390,6 +4405,7 @@ def enhance_prompt(
         thinking_budget=prompt_thinking_budget,
         frequency_penalty=0.3,  # prevent repetition loops
         presence_penalty=0.1,   # encourage variety
+        **writer_output_options,
     )
     result = repair_text(result)
     if fish_script_format and result:
@@ -4494,22 +4510,32 @@ def enhance_prompt(
             from services.enhancement_diagnostics import record_advisory, record_rejection
             from services.studio_enhancement import check_cancelled, fidelity_retry_limit
 
-            initial_issue = str(error)
+            truncated = bool(_last_generation_metrics.get("truncated"))
+            final_budget = effective_max_tokens
+            initial_issue = (
+                f"The writer reached its {final_budget}-token limit before finishing the caption"
+                if truncated else str(error)
+            )
             record_rejection([initial_issue], stage="ideogram4_initial_validation")
-            repair_limit = min(1, fidelity_retry_limit())
-            if repair_limit:
+            if fidelity_retry_limit():
                 check_cancelled()
-                repaired = repair_text(generate(
-                    prompt=(
-                        user_prompt
-                        + "\n\nPREVIOUS DRAFT TO REPAIR:\n"
-                        + str(result or "")
-                        + "\n\nVALIDATION ISSUE: "
-                        + initial_issue
-                    ),
-                    system_prompt=(
-                        system
-                        + "\n\nFORMAT REPAIR ONLY: Preserve the original brief, exact visible strings, "
+                if truncated:
+                    # A partial caption can omit parts of the brief and waste
+                    # the next call's context. Redraft with room for valid JSON.
+                    retry_prompt = user_prompt
+                    retry_instruction = (
+                        "\n\nCOMPLETE CAPTION: Write a complete concise JSON caption from the "
+                        "original brief. Distribute the visual details across the native fields "
+                        "without repetition. Keep exact visible wording, style and placement."
+                    )
+                    final_budget = max(effective_max_tokens, 3072)
+                else:
+                    retry_prompt = (
+                        user_prompt + "\n\nPREVIOUS DRAFT TO REPAIR:\n" + str(result or "")
+                        + "\n\nVALIDATION ISSUE: " + initial_issue
+                    )
+                    retry_instruction = (
+                        "\n\nFORMAT REPAIR ONLY: Preserve the original brief, exact visible strings, "
                         "style, subjects, relationships, and described placement. Do not elaborate or "
                         "rewrite the image. Correct only JSON syntax or native schema. Ideogram bbox "
                         "must be a flat [y_min, x_min, y_max, x_max] list. Do not mechanically flatten "
@@ -4521,13 +4547,18 @@ def enhance_prompt(
                         "each color_palette, including a one-color palette; omit an uncertain optional "
                         "palette. Restore native key order without changing text or values. Return only "
                         "the complete corrected JSON."
-                    ),
-                    max_new_tokens=effective_max_tokens,
+                    )
+                repaired = repair_text(generate(
+                    prompt=retry_prompt,
+                    system_prompt=system + retry_instruction,
+                    max_new_tokens=final_budget,
                     temperature=min(float(temperature), 0.35),
                     image_paths=None,
                     enable_thinking=False,
                     thinking_budget=0,
+                    **writer_output_options,
                 ))
+                truncated = bool(_last_generation_metrics.get("truncated"))
                 try:
                     cleaned = clean_ideogram4_writer_caption(str(repaired or ""), source_prompt=prompt)
                     record_advisory("ideogram4_format_repair", {
@@ -4539,10 +4570,13 @@ def enhance_prompt(
                     error = repair_error
                     record_rejection([str(repair_error)], stage="ideogram4_repair_validation")
 
+            detail = (
+                f"the writer reached its {final_budget}-token limit before finishing the caption"
+                if truncated else str(error)
+            )
             raise ValueError(
                 "Ideogram 4 enhancement did not produce valid native JSON: "
-                f"{error}. Your original prompt is unchanged. Correct the JSON in the prompt "
-                "or rerun Enhance Now."
+                f"{detail}. Your original prompt is unchanged. Use Enhance Now to preview a new draft."
             ) from error
 
     # Preserve native structure and complete spoken scripts. Repeated words or

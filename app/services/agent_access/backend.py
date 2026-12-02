@@ -25,7 +25,7 @@ from starlette.requests import Request as StarletteRequest
 from .assets import AssetStore, AssetStoreError
 from .context import principal_context
 from .jobs import JobRegistry, JournalError, SubmissionJournal
-from .state import windows_process_alive
+from .state import backend_process_alive, windows_process_alive
 
 
 _PRIVATE_DIRECTOR_KEYS = frozenset({
@@ -307,15 +307,18 @@ class AgentAccessBackend:
         return tuple(roots)
 
     def recover_previous_session(self) -> dict[str, Any] | None:
-        """Mark old jobs interrupted only after the OS confirms the backend is dead."""
+        """Mark previous jobs interrupted after the registered process has stopped."""
         previous = self.runtime.backend()
         if not previous:
             return None
         pid = previous.get("pid")
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
             raise RuntimeError("Agent Access has an unverifiable backend PID; refusing takeover")
-        if self._pid_checker(pid):
-            raise RuntimeError("Agent Access backend is already registered to a live process; refusing takeover")
+        if backend_process_alive(previous, pid_checker=self._pid_checker):
+            raise RuntimeError(
+                "Agent Access backend is already registered to a live process; refusing takeover. "
+                "Open the running Maestro instance or stop it in Pinokio before starting again."
+            )
         old_session = previous.get("session_id")
         if old_session:
             self.journal.mark_session_interrupted(str(old_session), verified_stopped=True)

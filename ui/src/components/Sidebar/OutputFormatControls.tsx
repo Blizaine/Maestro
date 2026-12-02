@@ -33,9 +33,10 @@ export function OutputFormatControls() {
   const fishAuto = fishSpeech && options?.speech_auto_duration && duration === 0
   const fixedDuration = mode === 'video' && options?.video_length_locked
     ? options.video_length_locked / options.fps : null
-  const resolutionLabel = options?.fixed_resolution_presets
-    ? options.resolution_presets?.[preset]?.label || preset
-    : preset === 'auto' ? 'Auto' : preset
+  const presetLabel = mode === 'image' || options?.fixed_resolution_presets
+    ? options?.resolution_presets?.[preset]?.label
+    : undefined
+  const resolutionLabel = presetLabel ?? (preset === 'auto' ? 'Auto' : preset)
   const durationLabel = fixedDuration != null ? formatDuration(fixedDuration, true)
     : fishSpeech ? fishAuto ? 'Auto' : `Max ${formatDuration(duration, true)}`
     : `${durationMode === 'auto' ? 'Auto · ' : ''}${formatDuration(duration, true)}`

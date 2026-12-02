@@ -75,7 +75,7 @@ class family_handler:
             "flow_shift": True,
             "no_negative_prompt": True,
             "no_background_removal": True,
-            "loras_disabled": True,
+            "loras_disabled": False,
             "skip_prompt_template": True,
             "vae_block_size": 16,
             "resolution_budget": "2048x2048",

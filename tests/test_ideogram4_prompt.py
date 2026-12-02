@@ -191,6 +191,25 @@ class Ideogram4StudioEnhancementTests(unittest.TestCase):
         self.assertEqual(result, NATIVE_CAPTION)
         self.assertIn("IDEOGRAM 4 OUTPUT CONTRACT", generate.call_args.kwargs["system_prompt"])
         self.assertIn("Selected Ideogram 4 canvas: 512x512", generate.call_args.kwargs["prompt"])
+        self.assertGreaterEqual(generate.call_args.kwargs["max_new_tokens"], 2048)
+        schema = generate.call_args.kwargs["json_schema"]
+        self.assertEqual(schema["required"], ["compositional_deconstruction"])
+        composition = schema["properties"]["compositional_deconstruction"]
+        self.assertEqual(composition["required"], ["background", "elements"])
+
+    def test_imported_checkpoint_uses_ideogram_writer_schema(self):
+        registered = SimpleNamespace(get_model_def=lambda _: {"architecture": "ideogram4_fp8"})
+        with (
+            mock.patch.dict(sys.modules, {"wgp": registered}),
+            mock.patch.object(llm_service, "generate", return_value=NATIVE_CAPTION) as generate,
+        ):
+            result = llm_service.enhance_prompt(
+                "A woodcut poster titled 銀河.", mode="image", model_type="civitai_42_woodcut",
+                raw_enhancer_mode=True,
+            )
+        self.assertEqual(result, NATIVE_CAPTION)
+        self.assertIn("IDEOGRAM 4 OUTPUT CONTRACT", generate.call_args.kwargs["system_prompt"])
+        self.assertEqual(generate.call_args.kwargs["json_schema"]["type"], "object")
 
     def test_writer_normalizes_logged_singleton_palettes_and_key_order_without_retry(self):
         with (
@@ -260,6 +279,49 @@ class Ideogram4StudioEnhancementTests(unittest.TestCase):
             mock.ANY,
         )
 
+    def test_truncated_caption_retries_from_the_original_with_more_room(self):
+        source = 'Make a woodcut poster with the title "銀河" and a midnight-blue sky.'
+        partial = '{"high_level_description":"A chopped-off caption'
+        with (
+            mock.patch.object(llm_service, "_last_generation_metrics", {}),
+            mock.patch("services.enhancement_diagnostics.record_rejection") as rejection,
+            mock.patch("services.studio_enhancement.fidelity_retry_limit", return_value=1),
+        ):
+            def writer(**kwargs):
+                if kwargs["max_new_tokens"] == 2048:
+                    llm_service._last_generation_metrics = {"finish_reason": "length", "truncated": True}
+                    return partial
+                llm_service._last_generation_metrics = {"finish_reason": "stop", "truncated": False}
+                return NATIVE_CAPTION
+
+            with mock.patch.object(llm_service, "generate", side_effect=writer) as generate:
+                result = llm_service.enhance_prompt(
+                    source, mode="image", model_type="ideogram4_fp8", max_new_tokens=512,
+                    resolution="2048x1152",
+                )
+        self.assertEqual(result, NATIVE_CAPTION)
+        self.assertEqual(generate.call_count, 2)
+        initial, retry = [call.kwargs for call in generate.call_args_list]
+        self.assertEqual(initial["max_new_tokens"], 2048)
+        self.assertEqual(retry["max_new_tokens"], 3072)
+        self.assertEqual(retry["prompt"], initial["prompt"])
+        self.assertIn(source, retry["prompt"])
+        self.assertNotIn(partial, retry["prompt"])
+        self.assertEqual(retry["json_schema"], initial["json_schema"])
+        rejection.assert_called_once()
+        self.assertIn("2048-token limit", rejection.call_args.args[0][0])
+
+    def test_exhausted_caption_reports_writer_limit(self):
+        with (
+            mock.patch.object(llm_service, "_last_generation_metrics", {"truncated": True}),
+            mock.patch.object(llm_service, "generate", return_value='{"style_description":'),
+            mock.patch("services.studio_enhancement.fidelity_retry_limit", return_value=1),
+        ):
+            with self.assertRaisesRegex(ValueError, "3072-token limit.*Your original prompt is unchanged"):
+                llm_service.enhance_prompt(
+                    "A poster with a blue lighthouse.", mode="image", model_type="ideogram4_fp8",
+                )
+
     def test_double_invalid_draft_fails_actionably_after_one_repair(self):
         malformed = "A polished poster caption."
         with (
@@ -269,7 +331,7 @@ class Ideogram4StudioEnhancementTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(
                 ValueError,
-                "Correct the JSON in the prompt or rerun Enhance Now",
+                "Your original prompt is unchanged. Use Enhance Now to preview a new draft",
             ):
                 llm_service.enhance_prompt(
                     "A woodcut poster titled 銀河.", mode="image", model_type="ideogram4_nf4",

@@ -4,6 +4,13 @@ Every dated update announcement from Maestro's first public release onward, newe
 
 [Back to the README](../README.md#updates) · [Detailed changelog](../CHANGELOG.md)
 
+### v4.3.1 (2026-12-02)
+
+Available on **Main and Dev**. This update expands Ming Image resolutions,
+adds Civitai filters and imports for more image, video, and audio models,
+fixes truncated Ideogram captions, and improves Windows startup recovery.
+[Release notes](RELEASE_NOTES_V4.3.1.md) · [Detailed changes](../CHANGELOG.md#431--2026-12-02)
+
 ### v4.3.0 (2026-12-01)
 
 Available on **Main and Dev**. This release adds Ideogram 4.0 FP8, Ming Image

@@ -3,6 +3,22 @@
 All notable changes to Maestro are documented here. The upstream WanGP
 pipeline's own history lives in [app/docs/CHANGELOG.md](app/docs/CHANGELOG.md).
 
+## [4.3.1] — 2026-12-02
+
+- Expand Ming Image 0.2 Design resolution presets. Use **2K** for the largest supported
+  canvas at the selected aspect ratio and keep one **720p** option.
+- Open the Civitai Model Browser on **All base models**. Group bases by Video,
+  Image, and Audio and offer an optional filter for the selected model.
+- Add native Civitai import targets for compatible MiniMax H3 Image,
+  Ming Image Design, Ideogram 4.0, and LTX-2.5 weights. Add ACE-Step LoRA
+  validation and YuE2 Artist bundle imports.
+- Request structured local-writer output for Ideogram 4.0. Increase the caption
+  budget and retry a truncated draft from the original prompt. Apply the same
+  enhancement guide to compatible imported Ideogram checkpoints.
+- Recover stale Agent Access backend registrations after Windows reuses a
+  process ID. Preserve active backend ownership during startup and lifecycle
+  checks. [Issue #261](https://github.com/Blizaine/Maestro/issues/261)
+
 ## [4.3.0] — 2026-12-01
 
 ### Studio and finishing
