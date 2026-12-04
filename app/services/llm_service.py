@@ -1373,6 +1373,21 @@ def _download_gguf(repo_id: str, filename: str, cache_dir: str, *, revision=None
         return local_path
 
     print(f"[LLM] Downloading {filename} from {repo_id}...")
+    # Hugging Face often caps one connection at ~1 MB/s; fetch large GGUFs
+    # over parallel byte ranges and fall back to the stock path on failure.
+    from services.download_control import DownloadCancelled
+    from services.parallel_download import hf_parallel_download
+    try:
+        downloaded = hf_parallel_download(repo_id, filename, cache_dir, revision=revision)
+    except (DownloadCancelled, KeyboardInterrupt):
+        raise
+    except Exception as e:
+        print(f"[LLM] Parallel download failed ({e}); falling back to standard download")
+        downloaded = None
+    if downloaded:
+        print(f"[LLM] Downloaded to: {downloaded}")
+        return downloaded
+
     from huggingface_hub import hf_hub_download
     downloaded = hf_hub_download(
         repo_id=repo_id,
