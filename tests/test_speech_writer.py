@@ -979,6 +979,16 @@ class LongFormGenerationTests(unittest.TestCase):
 
 
 class EnhancePromptIntegrationTests(unittest.TestCase):
+    def test_bold_terms_inside_prose_are_unwrapped_not_deleted(self):
+        raw = (
+            "**Enhanced Prompt:** A slow, sweeping **dolly shot** begins wide, "
+            "then **pushes in** on the cat.\n**Camera**: handheld."
+        )
+        self.assertEqual(
+            llm_service._clean_enhance_output(raw),
+            "A slow, sweeping dolly shot begins wide, then pushes in on the cat.\nhandheld.",
+        )
+
     def test_speech_repeated_story_phrases_keep_the_complete_ending(self):
         story = (
             "[tense] I heard footsteps outside. I told myself I was imagining it. "

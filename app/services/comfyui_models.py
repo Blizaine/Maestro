@@ -12,6 +12,7 @@ import json
 import os
 import re
 import struct
+import sys
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
@@ -105,8 +106,16 @@ def discover_comfyui_installations(
     included as ``model_paths`` entries.
     """
     anchor = Path(app_root).expanduser()
+    anchor_key = _path_key(_absolute(anchor))
     candidates: list[tuple[Path, str]] = []
     candidates.extend((path, "desktop") for path in _desktop_install_candidates())
+    # Comfy Desktop 2 keeps installs in a user-chosen folder and writes one
+    # generated model-paths YAML per instance; both are listed in its user data.
+    instance_configs: dict[str, list[Path]] = {}
+    for install_path, config_path in _comfy_desktop_instances():
+        candidates.append((install_path, "desktop_instance"))
+        if config_path is not None:
+            instance_configs.setdefault(_path_key(_absolute(install_path)), []).append(config_path)
     for base in (anchor, anchor.parent, anchor.parent.parent):
         candidates.extend(
             [
@@ -126,8 +135,18 @@ def discover_comfyui_installations(
     configs_read = 0
 
     for candidate, source in candidates:
-        install = _identify_install(candidate, allow_outer=source == "configured")
+        install = _identify_install(
+            candidate, allow_outer=source in ("configured", "desktop_instance")
+        )
         if install is None:
+            continue
+        if (
+            source == "discovered"
+            and _path_key(install[0]) == anchor_key
+            and install[2] == "models_directory"
+        ):
+            # Maestro's own app folder has a code ``models`` package; it is
+            # not a ComfyUI install merely because that directory exists.
             continue
 
         install_root, comfy_root, evidence = install
@@ -151,9 +170,12 @@ def discover_comfyui_installations(
         for default_path in _default_model_paths(comfy_root):
             _append_model_path(model_paths, default_path["category"], Path(default_path["path"]))
 
-        for config_path in _candidate_config_files(
-            install_root, comfy_root, anchor, include_desktop=source == "desktop"
-        ):
+        for config_path in [
+            *instance_configs.get(_path_key(_absolute(candidate)), []),
+            *_candidate_config_files(
+                install_root, comfy_root, anchor, include_desktop=source == "desktop"
+            ),
+        ]:
             if configs_read >= MAX_CONFIG_FILES:
                 break
             config_key = _path_key(config_path)
@@ -356,6 +378,69 @@ def _desktop_install_candidates() -> list[Path]:
             ]
         )
     return roots
+
+
+_DESKTOP_INSTANCE_ID = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+MAX_DESKTOP_INSTANCES = 64
+
+
+def _comfy_desktop_data_dirs() -> list[Path]:
+    """Return Comfy Desktop 2 user-data folders (Electron ``userData``)."""
+    dirs: list[Path] = []
+    if os.name == "nt":
+        for var in ("APPDATA", "LOCALAPPDATA"):
+            value = os.environ.get(var)
+            if value:
+                dirs.append(Path(value) / "Comfy Desktop")
+    elif sys.platform == "darwin":
+        dirs.append(Path.home() / "Library" / "Application Support" / "Comfy Desktop")
+    else:
+        config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        dirs.append(Path(config) / "Comfy Desktop")
+    return dirs
+
+
+def _comfy_desktop_instances() -> list[tuple[Path, Path | None]]:
+    """Read Comfy Desktop 2 ``installations.json`` without launching anything.
+
+    Returns (install path, generated model-paths YAML or None) per instance.
+    Malformed, oversized or unreadable files are ignored.
+    """
+    found: list[tuple[Path, Path | None]] = []
+    seen: set[str] = set()
+    for data_dir in _comfy_desktop_data_dirs():
+        listing = data_dir / "installations.json"
+        if not _regular_file(listing):
+            continue
+        try:
+            if listing.stat().st_size > MAX_CONFIG_BYTES:
+                continue
+            entries = json.loads(listing.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if not isinstance(entries, list):
+            continue
+        for entry in entries[:MAX_DESKTOP_INSTANCES]:
+            if not isinstance(entry, Mapping):
+                continue
+            raw_path = entry.get("installPath")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            install = Path(raw_path.strip()).expanduser()
+            if not install.is_absolute():
+                continue
+            key = _path_key(install)
+            if key in seen:
+                continue
+            seen.add(key)
+            config: Path | None = None
+            instance_id = entry.get("id")
+            if isinstance(instance_id, str) and _DESKTOP_INSTANCE_ID.match(instance_id):
+                candidate = data_dir / "instance-model-paths" / f"{instance_id}.yaml"
+                if _regular_file(candidate):
+                    config = candidate
+            found.append((install, config))
+    return found
 
 
 def _candidate_config_files(*roots: Path, include_desktop: bool = False) -> list[Path]:

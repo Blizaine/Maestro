@@ -214,6 +214,51 @@ home:
             self.assertEqual(missing["files"], [])
             self.assertFalse(missing["roots"][0]["available"])
 
+    def test_reads_comfy_desktop2_instances_and_their_model_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            user = Path(temp) / "user"
+            env = _isolated_user_env(user)
+            outer = Path(temp) / "Comfy-Desktop" / "ComfyUI-Installs" / "ComfyUI (1)"
+            _make_install(outer, portable=True)
+            shared = Path(temp) / "ComfyUI-Models"
+            (shared / "checkpoints").mkdir(parents=True)
+            (shared / "loras").mkdir(parents=True)
+            data_dir = user / "desktop-data" / "Comfy Desktop"
+            (data_dir / "instance-model-paths").mkdir(parents=True)
+            (data_dir / "installations.json").write_text(json.dumps([
+                {"id": "inst-1", "installPath": str(outer), "status": "installed"},
+                {"id": "../escape", "installPath": "relative/path"},
+                "not a mapping",
+            ]), encoding="utf-8")
+            (data_dir / "instance-model-paths" / "inst-1.yaml").write_text(
+                f"comfy.desktop_0:\n  base_path: '{shared}'\n  is_default: true\n"
+                "  'checkpoints': 'checkpoints/'\n  'loras': 'loras/'\n",
+                encoding="utf-8",
+            )
+            app_root = Path(temp) / "pinokio" / "api" / "Maestro" / "app"
+            (app_root / "models").mkdir(parents=True)
+
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(comfy, "_comfy_desktop_data_dirs", return_value=[data_dir]):
+                found = comfy.discover_comfyui_installations(app_root)
+
+            install = next(item for item in found if Path(item["path"]) == outer)
+            self.assertEqual(install["source"], "desktop_instance")
+            self.assertEqual(install["evidence"], "portable_comfyui_markers")
+            paths = {(item["category"], Path(item["path"])) for item in install["model_paths"]}
+            self.assertIn(("checkpoints", shared / "checkpoints"), paths)
+            self.assertIn(("loras", shared / "loras"), paths)
+            # Maestro's own code ``models`` package is not a ComfyUI install.
+            self.assertNotIn(app_root, {Path(item["path"]) for item in found})
+
+    def test_malformed_desktop_installations_json_is_ignored(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data_dir = Path(temp) / "Comfy Desktop"
+            data_dir.mkdir()
+            (data_dir / "installations.json").write_text("{broken", encoding="utf-8")
+            with mock.patch.object(comfy, "_comfy_desktop_data_dirs", return_value=[data_dir]):
+                self.assertEqual(comfy._comfy_desktop_instances(), [])
+
     def test_explicit_model_root_is_reported_without_claiming_an_install(self):
         with tempfile.TemporaryDirectory() as temp:
             model_root = Path(temp) / "models" / "checkpoints"

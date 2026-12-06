@@ -9299,7 +9299,15 @@ def _clean_enhance_output(text: str, preserve_structure: bool = False) -> str:
     if preserve_structure:
         text = text.replace('**', '')
     else:
-        text = re.sub(r'\*\*.*?\*\*:?\s*', '', text)
+        # Drop bold label prefixes ("**Prompt:**", "**Camera**:") at line
+        # start, then unwrap remaining bold. Small writers (Gemma) bold the
+        # key terms inside prose ("a slow **dolly** pushes in"); deleting the
+        # whole span silently removed those words from the prompt.
+        text = re.sub(
+            r'^[ \t]*\*\*[^*\n]{1,60}?(?::\*\*|\*\*:)[ \t]*',
+            '', text, flags=re.MULTILINE,
+        )
+        text = text.replace('**', '')
     # Remove markdown headers
     if preserve_structure:
         text = re.sub(r'^\s*#{1,4}\s*', '', text, flags=re.MULTILINE)
