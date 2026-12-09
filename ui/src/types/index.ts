@@ -1986,6 +1986,11 @@ export interface LlmStatus {
   device: string | null
   provider: string
   mtp_acceleration?: boolean
+  runtime?: 'wangp'
+  quantization?: string
+  context_tokens?: number
+  speculative_decoding?: 'off' | 'mtp' | 'dflash2'
+  fast_cpu_experts?: boolean
 }
 
 /** Live hardware telemetry for the sidebar status indicators.
@@ -2014,6 +2019,7 @@ export interface LlmModelOption {
   label: string
   size_hint: string
   supports_mtp?: boolean
+  cuda_only?: boolean
 }
 
 export interface AudioBeat {

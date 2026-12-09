@@ -3,6 +3,7 @@ import { AlertTriangle, Check, FileJson2, Loader2, Play, RefreshCw, Trash2, Uplo
 import { uploadAudio, uploadImage } from '../../api/client'
 import * as api from '../../api/comfyui'
 import { useStore } from '../../stores/useStore'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 
 const OWNED_RUN_KEY = 'maestro.comfyui.owned-run.v1'
 
@@ -672,6 +673,9 @@ function BindingField({ binding, choices = [], value, uploading, onChange, onCle
   const id = 'comfyui-input-' + binding.name.replace(/[^a-zA-Z0-9_-]/g, '-')
   const choicesId = id + '-choices'
   const label = binding.label || binding.name
+  const mediaImportLabel = binding.type === 'video' || binding.type === 'audio'
+    ? label.toLowerCase().includes(binding.type) ? label : `${label} ${binding.type}`
+    : label
   const common = 'w-full rounded-md border border-border bg-bg-primary px-2 py-1.5 text-[10px] text-text-primary outline-none focus:border-accent-blue'
   const isMedia = binding.type === 'image' || binding.type === 'video' || binding.type === 'audio'
   const liveChoices = (binding.options ?? []).concat(choices).filter((option, index, options) => options.indexOf(option) === index)
@@ -687,6 +691,8 @@ function BindingField({ binding, choices = [], value, uploading, onChange, onCle
     <div className="min-w-0">
       {isMedia ? <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         <label htmlFor={id} className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-bg-primary px-2 py-1.5 text-[9px] text-text-secondary hover:text-text-primary">{uploading ? <Loader2 size={10} className="animate-spin" /> : <Upload size={10} />}{uploading ? 'Uploading…' : 'Upload ' + binding.type}<input id={id} type="file" accept={binding.type === 'image' ? 'image/*' : binding.type === 'video' ? 'video/*' : 'audio/*'} disabled={uploading} className="sr-only" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) onFile(file) }} /></label>
+        {(binding.type === 'video' || binding.type === 'audio') && <MediaUrlImportButton label={mediaImportLabel} kind={binding.type}
+          disabled={uploading} onFile={onFile} className="inline-grid size-7 shrink-0 place-items-center rounded-md border border-border bg-bg-primary text-text-secondary hover:border-accent-blue/40 hover:text-accent-blue disabled:opacity-40" />}
         {value !== undefined && <><span className="min-w-0 flex-1 break-all font-mono text-[8px] text-text-muted">{displayValue(value)}</span><button type="button" onClick={onClear} className="text-[8px] text-text-muted underline">Clear</button></>}
       </div> : binding.type === 'boolean' ? <label className="flex min-h-8 items-center gap-1.5 text-[10px] text-text-primary"><input id={id} type="checkbox" checked={Boolean(value)} onChange={event => onChange(event.target.checked)} /> Enabled</label>
         : binding.type === 'choice' ? <select id={id} value={value === undefined ? '' : JSON.stringify(value)} onChange={event => { try { onChange(JSON.parse(event.target.value) as api.ComfyUIScalar) } catch { onClear() } }} className={common}>

@@ -2887,6 +2887,16 @@ def _reference_relationships(
     has_driving_audio = False
     next_subject_no = len(subjects or []) + 1
     registry = registry if isinstance(registry, Mapping) else {}
+    scene_picture_count = sum(
+        str(reference.get("type") or "").strip().lower() == "image"
+        and str(reference.get("image_intent") or "").strip().lower() == "scene"
+        for reference in references or []
+    )
+    has_portraits_and_scene = bool(scene_picture_count) and any(
+        str(reference.get("type") or "").strip().lower() == "image"
+        and str(reference.get("image_intent") or "identity").strip().lower() == "identity"
+        for reference in references or []
+    )
 
     def mapped_subject_index(
         matched_index: int | None,
@@ -2976,15 +2986,37 @@ def _reference_relationships(
                 subject_name = aliases[0] if intent == "identity" and aliases else role
 
             if intent == "scene":
-                source_clause = f"environment and location identity come from {label}"
+                subject_name = (
+                    "the referenced physical setting"
+                    if has_portraits_and_scene else f"the referenced physical setting ({role})"
+                )
+                source_clause = f"fixed layout, architecture, and fixtures come from {label}"
                 explanation = (
-                    f"preserve the architecture, materials, lighting context, and "
+                    f"preserve the fixed layout, architecture, materials, and "
                     f"location identity supplied by {label}, but not incidental characters"
                 )
                 marker = "fully_preserved"
-                detail_bindings.append(
-                    f"<Subject {subject_no}> is the environment established by {label}."
-                )
+                if scene_picture_count == 1:
+                    detail_bindings.insert(
+                        0,
+                        f"Use <Subject {subject_no}>, the same physical location shown in {label}, "
+                        "for the action in this shot unless the script explicitly changes location. "
+                        "Keep the location's fixed layout, architecture, "
+                        "materials, and fixtures consistent wherever visible. Preserve the visible "
+                        "backdrop and distinctive set details from the scene image, including the "
+                        "location's lighting scheme unless the source explicitly changes it. Follow "
+                        "the shot's framing and performance directions within that space.",
+                    )
+                else:
+                    detail_bindings.append(
+                        f"<Subject {subject_no}> is the environment established by {label}."
+                    )
+                if has_portraits_and_scene:
+                    detail_bindings.append(
+                        f"{label} supplies only the physical venue. Use each performer's "
+                        "own identity image for their appearance. Omit incidental people "
+                        "from the scene photo when assigning the cast."
+                    )
             elif intent == "style":
                 source_clause = f"visual style is guided by {label}"
                 explanation = (
@@ -3019,6 +3051,12 @@ def _reference_relationships(
                     "composition, pose, source lighting, or opening-still appearance"
                     f"{uniqueness}"
                 )
+                if has_portraits_and_scene:
+                    explanation += (
+                        " The face, apparent age, build, hair, eyewear, and identifying "
+                        f"features follow {label}, subject to explicit changes requested "
+                        "in the source brief."
+                    )
                 marker = "fully_preserved"
                 detail_bindings.append(
                     f"<Subject {subject_no}> uses facial, bodily, and character "

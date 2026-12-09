@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ScanFace, X, Upload, Loader2, Play } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import * as api from '../../api/client'
 import { characterDisplayName } from '../../lib/characters'
 import type { FaceRefinerOptions, FaceRefinerAnalysis, FaceRefinerAssignment, SavedOmniCharacter } from '../../types'
@@ -205,10 +206,15 @@ export function FaceRefinerDialog({ initialSource, onClose }: { initialSource?: 
       <div className="min-h-0 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 space-y-5">
         {source ? <div className="rounded-xl border border-border bg-bg-secondary p-3 space-y-2">
           {source.url && <video src={source.url} controls playsInline className="max-h-48 w-full rounded-lg bg-black" />}
-          <div className="flex gap-2 items-center"><span className="min-w-0 flex-1 truncate text-xs text-text-secondary">{source.name}</span><button disabled={busy || uploading} className="shrink-0 text-xs text-accent-blue" onClick={() => file.current?.click()}>Change video</button></div>
-        </div> : <button disabled={busy || uploading} onClick={() => file.current?.click()} className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-border p-8 text-sm text-text-secondary hover:border-accent-blue">
-          {uploading ? <Loader2 className="animate-spin" size={20} /> : <Upload size={20} />} Upload a video
-        </button>}
+          <div className="flex gap-2 items-center"><span className="min-w-0 flex-1 truncate text-xs text-text-secondary">{source.name}</span><button disabled={busy || uploading} className="shrink-0 text-xs text-accent-blue" onClick={() => file.current?.click()}>Change video</button>
+            <MediaUrlImportButton label="face refinement video" kind="video" disabled={busy || uploading} onFile={selected => upload(selected)} />
+          </div>
+        </div> : <div className="flex w-full items-stretch gap-2">
+          <button disabled={busy || uploading} onClick={() => file.current?.click()} className="flex min-w-0 flex-1 items-center justify-center gap-2 rounded-xl border border-dashed border-border p-8 text-sm text-text-secondary hover:border-accent-blue">
+            {uploading ? <Loader2 className="animate-spin" size={20} /> : <Upload size={20} />} Upload a video
+          </button>
+          <MediaUrlImportButton label="face refinement video" kind="video" disabled={busy || uploading} onFile={selected => upload(selected)} />
+        </div>}
         <input ref={file} type="file" accept="video/*" hidden onChange={e => { if (e.target.files?.[0]) void upload(e.target.files[0]); e.target.value = '' }} />
         <FaceSettings value={options} onChange={changeOptions} disabled={busy} />
         <div className="space-y-3">

@@ -7,7 +7,9 @@ import { MediaFinishingControls } from './MediaFinishingControls'
 import { dlssSpatialOptions, useDlssAvailability } from '../../lib/mediaFlow'
 import { FaceRefinerButton } from '../Characters/FaceRefiner'
 import { GalleryInput } from '../shared/GalleryInput'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import { flashvsrOptions } from '../../lib/flashvsr'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import {
   isKandinskyImageSrMethod,
   isKandinskySrMethod,
@@ -106,11 +108,16 @@ export function ToolsPanel({
     }
   }, [mediaKind, method, setMethod, tool])
 
-  const handleSourceUpload = async (file: File) => {
+  const handleSourceUpload = async (media: File | WebMediaAsset) => {
     setUploading(true)
     try {
-      const r = await api.uploadImage(file)  // /api/v1/upload handles video too
-      setSource({ path: r.path, name: file.name, url: r.url })
+      if (media instanceof File) {
+        const r = await api.uploadImage(media)  // /api/v1/upload handles video too
+        setSource({ path: r.path, name: media.name, url: r.url })
+      } else {
+        const source = webMediaSource(media)
+        setSource({ path: source.path, name: source.filename, url: source.url })
+      }
     } catch (e) {
       console.error('Source upload failed:', e)
       return false
@@ -123,11 +130,16 @@ export function ToolsPanel({
     if (currentMatchesMedia && current) setSource({ path: current.name, name: current.name, url: current.url })
   }
 
-  const handleVcUpload = async (index: number, file: File) => {
+  const handleVcUpload = async (index: number, media: File | WebMediaAsset) => {
     setVcUploading(index)
     try {
-      const r = await api.uploadAudio(file)
-      setRevoiceRef(index, { filename: file.name, path: r.path })
+      if (media instanceof File) {
+        const r = await api.uploadAudio(media)
+        setRevoiceRef(index, { filename: media.name, path: r.path })
+      } else {
+        const source = webMediaSource(media)
+        setRevoiceRef(index, { filename: source.filename, path: source.path })
+      }
     } catch (e) {
       console.error('Voice ref upload failed:', e)
     } finally {
@@ -183,9 +195,12 @@ export function ToolsPanel({
 
       {/* Source media — upload, or use the matching gallery selection. */}
       <div>
-        <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1.5 block">
-          Source {mediaKind === 'image' ? 'Image' : 'Clip'}
-        </label>
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <label className="text-[11px] text-text-muted uppercase tracking-wider">
+            Source {mediaKind === 'image' ? 'Image' : 'Clip'}
+          </label>
+          {mediaKind === 'video' && <MediaUrlImportButton label="source clip" kind="video" disabled={uploading} onAsset={handleSourceUpload} />}
+        </div>
         {sourcePath ? (
           <div className="bg-bg-tertiary border border-border rounded-lg p-2 space-y-2">
             {sourceUrl && mediaKind === 'video' && (
@@ -347,9 +362,15 @@ export function ToolsPanel({
             const label = revoiceMode === 'two' ? (idx === 0 ? 'Voice A' : 'Voice B') : 'Reference Voice'
             return (
               <div key={idx}>
-                {(!ref || !ref.path) && <GalleryInput kind="audio"
-                  label={`Revoice ${label.toLowerCase()}`} onFile={file => handleVcUpload(idx, file)}
-                  disabledReason={vcUploading === idx ? `Uploading ${label.toLowerCase()}…` : undefined} />}
+                {(!ref || !ref.path) && <>
+                  <GalleryInput kind="audio"
+                    label={`Revoice ${label.toLowerCase()}`} onFile={file => handleVcUpload(idx, file)}
+                    disabledReason={vcUploading === idx ? `Uploading ${label.toLowerCase()}…` : undefined} />
+                  <div className="mb-1.5 flex justify-end">
+                    <MediaUrlImportButton label={`Revoice ${label.toLowerCase()}`} kind="audio"
+                      disabled={vcUploading === idx} onAsset={asset => handleVcUpload(idx, asset)} />
+                  </div>
+                </>}
                 <label className="text-[10px] text-text-muted uppercase tracking-wider mb-1 block">{label}</label>
                 {!ref || !ref.path ? (
                   <div

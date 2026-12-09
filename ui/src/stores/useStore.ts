@@ -1,3 +1,4 @@
+import { webMediaSource, type WebMediaAsset } from '../api/webMedia'
 import { galleryOutput, galleryOutputIsOlder, outputIdentity } from '../lib/galleryIdentity'
 import { announceMaestroEvent } from '../lib/notifications'
 import { create } from 'zustand'
@@ -2546,6 +2547,8 @@ interface AppState {
   /** Whether lyric meaning may influence visual scenes and story. Timing and lip-sync still use lyrics when this is off. */
   directorUseLyricsContext: boolean
   setDirectorUseLyricsContext: (enabled: boolean) => void
+  directorExpectedSingerCount: number | null
+  setDirectorExpectedSingerCount: (count: number | null) => void
   directorMusicClipSeconds: number | null
   setDirectorMusicClipSeconds: (seconds: number | null) => void
   directorEnergyBias: number | null
@@ -2650,7 +2653,8 @@ interface AppState {
   setSidebarMode: (mode: AppMode) => void
   directorSetSpeakerMapping: (speakerId: string, name: string, role: SpeakerMapping['role']) => void
   directorInsertSpeakerMention: (speakerId: string) => void
-  directorUploadAndAnalyze: (file: File) => Promise<void>
+  directorUploadAndAnalyze: (file: File | WebMediaAsset) => Promise<void>
+  directorReanalyzeTrack: () => Promise<void>
   // Music Video: generate-the-track source + song setup
   directorMusicSource: 'upload' | 'generate' | null
   directorMusicModel: string
@@ -2700,7 +2704,7 @@ interface AppState {
   shortFilmSetPath: (path: ShortFilmPath) => void
   shortFilmSetTargetDuration: (duration: number) => void
   shortFilmSetNarrative: (v: boolean) => void
-  shortFilmUploadAndAnalyze: (file: File) => Promise<void>
+  shortFilmUploadAndAnalyze: (file: File | WebMediaAsset) => Promise<void>
   shortFilmSetPacingBias: (bias: number | null) => Promise<void>
   shortFilmPlanPrompts: () => Promise<void>
   shortFilmPlanVideoPrompts: () => Promise<void>
@@ -2984,6 +2988,13 @@ async function _buildDirectorRestorePatch(
       : typeof params.use_lyrics_context === 'boolean'
         ? params.use_lyrics_context
         : pipeline.use_lyrics_context === true,
+    directorExpectedSingerCount: skill === 'music_video'
+      && typeof ui.directorExpectedSingerCount === 'number'
+      && Number.isInteger(ui.directorExpectedSingerCount)
+      && ui.directorExpectedSingerCount >= 1
+      && ui.directorExpectedSingerCount <= 6
+        ? ui.directorExpectedSingerCount
+        : null,
     shortFilmPath,
     directorSceneDescription: String(ui.directorSceneDescription || pipeline.scene_description || ''),
     directorAudioPath: audioPath,
@@ -12277,6 +12288,12 @@ export const useStore = create<AppState>((set, get) => ({
   directorAnalysis: null,
   directorPlannedClips: [],
   directorUseLyricsContext: false,
+  directorExpectedSingerCount: null,
+  setDirectorExpectedSingerCount: (count) => set({
+    directorExpectedSingerCount: count === null
+      || (Number.isInteger(count) && count >= 1 && count <= 6)
+      ? count : null,
+  }),
   directorMusicClipSeconds: null,
   setDirectorMusicClipSeconds: (seconds) => {
     if (seconds !== null && (!Number.isFinite(seconds) || seconds <= 0)) return
@@ -12703,15 +12720,16 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   directorUploadAndAnalyze: async (file) => {
+    const localFile = file instanceof File
     set({
       directorLoading: true,
-      directorLoadingMessage: 'Uploading audio...',
+      directorLoadingMessage: localFile ? 'Uploading audio...' : 'Analyzing audio...',
       directorError: null,
-      directorAudioFile: file,
+      directorAudioFile: localFile ? file : new File([], file.name, { type: 'audio/wav' }),
       directorStep: 'analyze',
     })
     try {
-      const uploaded = await api.uploadAudio(file)
+      const uploaded = localFile ? await api.uploadAudio(file) : webMediaSource(file)
       await get().directorAnalyzeAndPlan(uploaded.path, { transcribe: true })
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Upload failed'
@@ -12720,12 +12738,44 @@ export const useStore = create<AppState>((set, get) => ({
     }
   },
 
+  directorReanalyzeTrack: async () => {
+    const state = get()
+    const activePipeline = Boolean(
+      state.pipelineStatus
+      && !['completed', 'failed', 'cancelled'].includes(state.pipelineStatus.status),
+    )
+    if (
+      state.directorSkill !== 'music_video'
+      || state.directorStep !== 'style'
+      || !state.directorAudioPath
+      || state.directorLoading
+      || state.directorTrackGenerating
+      || state.isGenerating
+      || state.pipelinePolling
+      || state.directorQueue?.running
+      || activePipeline
+    ) return
+
+    const generatedTrack = state.directorMusicSource === 'generate'
+    await get().directorAnalyzeAndPlan(state.directorAudioPath, {
+      transcribe: generatedTrack ? !state.directorSongInstrumental : true,
+      lyricsHint: generatedTrack && !state.directorSongInstrumental
+        ? state.directorSongLyrics.trim() || undefined
+        : undefined,
+    })
+  },
+
   // Shared analyze → section-classify → plan-structure chain. Works for an
   // UPLOADED track or a GENERATED one — both converge here with an audio path
   // on disk and land on the 'structure' step, so everything downstream is
   // identical regardless of where the audio came from.
   directorAnalyzeAndPlan: async (audioPath, opts) => {
+    const previousStep = get().directorStep
     const transcribe = opts?.transcribe !== false
+    const state = get()
+    const expectedSingers = state.directorSkill === 'music_video'
+      ? state.directorExpectedSingerCount
+      : null
     set({
       directorAudioPath: audioPath,
       directorLoading: true,
@@ -12760,6 +12810,7 @@ export const useStore = create<AppState>((set, get) => ({
         audio_path: audioPath,
         transcribe,
         extract_vocals: transcribe,
+        expected_singers: transcribe ? expectedSingers ?? undefined : undefined,
         lyrics_hint: opts?.lyricsHint || undefined,
       })
       stopAnalyzePolling()
@@ -12824,7 +12875,12 @@ export const useStore = create<AppState>((set, get) => ({
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Analysis failed'
       console.error('Director analysis failed:', e)
-      set({ directorLoading: false, directorLoadingMessage: null, directorError: msg, directorStep: 'upload' })
+      set({
+        directorLoading: false,
+        directorLoadingMessage: null,
+        directorError: msg,
+        directorStep: previousStep === 'style' ? 'style' : 'upload',
+      })
       throw e
     } finally {
       stopAnalyzePolling()
@@ -13534,6 +13590,7 @@ export const useStore = create<AppState>((set, get) => ({
       directorAnalysis: null,
       directorPlannedClips: [],
       directorUseLyricsContext: false,
+      directorExpectedSingerCount: null,
       directorEnergyBias: null,
       directorClipPlans: [],
       directorSceneDescription: '',
@@ -13587,11 +13644,12 @@ export const useStore = create<AppState>((set, get) => ({
   shortFilmSetNarrative: (v) => set({ shortFilmNarrative: v }),
 
   shortFilmUploadAndAnalyze: async (file) => {
+    const localFile = file instanceof File
     set({
       directorLoading: true,
-      directorLoadingMessage: 'Uploading audio...',
+      directorLoadingMessage: localFile ? 'Uploading audio...' : 'Analyzing audio...',
       directorError: null,
-      directorAudioFile: file,
+      directorAudioFile: localFile ? file : new File([], file.name, { type: 'audio/wav' }),
       directorStep: 'analyze',
     })
     // Same polling pattern as directorUploadAndAnalyze — see comment
@@ -13613,7 +13671,7 @@ export const useStore = create<AppState>((set, get) => ({
       }
     }
     try {
-      const uploaded = await api.uploadAudio(file)
+      const uploaded = localFile ? await api.uploadAudio(file) : webMediaSource(file)
       set({ directorAudioPath: uploaded.path, directorLoadingMessage: 'Analyzing audio...' })
 
       startAnalyzePolling()
@@ -16758,6 +16816,8 @@ export const useStore = create<AppState>((set, get) => ({
         directorSkill: state.directorSkill,
         directorUseLyricsContext: pipelineType === 'music_video'
           && state.directorUseLyricsContext,
+        directorExpectedSingerCount: pipelineType === 'music_video'
+          ? state.directorExpectedSingerCount : null,
         directorStep: state.directorStep,
         directorSceneDescription: state.directorSceneDescription,
         directorAudioName: exactDriveReference?.filename

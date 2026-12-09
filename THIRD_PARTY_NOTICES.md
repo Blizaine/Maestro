@@ -291,3 +291,18 @@ Separate component notices and model terms are included for
 [ABot-World Iris](app/models/abot_world/THIRD_PARTY_NOTICES.md),
 [MAGI-2](app/models/magi2/NOTICE.md) and
 [LingBot-Map 2](app/models/lingbot_map2/LICENSE.txt).
+
+## Qwen4 local text writers and web media import
+
+The experimental Qwen4 WanGP worker downloads the pinned WanGP runtime under
+its upstream license. Shared model files and the license download from the
+pinned DeepBeepMeep repository. The llama.cpp option downloads Kitani's
+separate GGUF from its model repository.
+[WanGP runtime source](https://github.com/deepbeepmeep/WanGP/tree/58c475d3f6b97bc7d1cc31c12b58a9091423954c) ·
+[WanGP Qwen4 model and license](https://huggingface.co/DeepBeepMeep/Qwen4/tree/ace8c0a63ee529a18ff9043477a0d64ce00ad971) ·
+[Kitani Qwen4 GGUF](https://huggingface.co/kitaniai/Qwen4-35B-A3B-Uncensored-GGUF/tree/4701ec8c1c1ed131546f1d7614e46fdf4d8f3a76)
+
+Web media import fetches the pinned standalone yt-dlp tool from its official
+release. Maestro checks the SHA-256 before first use.
+[yt-dlp source and license](https://github.com/yt-dlp/yt-dlp/blob/2026.11.23/LICENSE) ·
+[yt-dlp release](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23)

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, Download, Loader2, X } from 'lucide-react'
 import * as generationApi from '../../api/client'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 
 const MODEL_TYPE = 'lingbot_map2'
 const SUBMISSION_KEY = 'maestro.worlds.lingbot-submission.v1'
@@ -295,7 +296,10 @@ export function LingBotReconstruction() {
         </ol>}
 
         <label htmlFor="lingbot-video" className="block pt-1 text-[10px] font-medium text-text-secondary">Optional reference video</label>
-        <input id="lingbot-video" aria-label="LingBot reference video" type="file" accept="video/*" disabled={busy} onChange={event => { void addVideo(event.currentTarget.files?.[0]); event.currentTarget.value = '' }} className="block w-full text-[10px] text-text-secondary file:mr-2 file:rounded file:border-0 file:bg-bg-primary file:px-2 file:py-1 file:text-text-primary" />
+        <div className="flex min-w-0 items-center gap-2">
+          <input id="lingbot-video" aria-label="LingBot reference video" type="file" accept="video/*" disabled={busy} onChange={event => { void addVideo(event.currentTarget.files?.[0]); event.currentTarget.value = '' }} className="block min-w-0 w-full flex-1 text-[10px] text-text-secondary file:mr-2 file:rounded file:border-0 file:bg-bg-primary file:px-2 file:py-1 file:text-text-primary" />
+          <MediaUrlImportButton label="LingBot reference video" kind="video" disabled={busy} onFile={file => addVideo(file)} />
+        </div>
         {video && <div className="flex items-center gap-1 text-[10px] text-text-muted">
           <span className="min-w-0 flex-1 truncate" title={video.name}>{video.name}{video.frameCount ? ` · ${video.frameCount} frames` : ''}</span>
           <button type="button" aria-label="Remove LingBot reference video" disabled={busy} onClick={() => setVideo(null)} className="rounded p-1 text-text-secondary hover:text-red-400 disabled:opacity-35"><X size={12} /></button>

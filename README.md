@@ -37,6 +37,21 @@ Runtime upgrades are explicit menu actions. A missing performance-runtime marker
 does not automatically run Update when you open the launcher. If offered,
 **Start with Compatibility Runtime** keeps the existing runtime available.
 
+### v4.4.0
+
+- **Import audio and video from the web.** Paste a supported link, preview and
+  trim it, extract the audio or choose a save resolution. Save short clips as
+  reusable characters straight from the import dialog.
+- **Qwen4 local writing.** Experimental Qwen4 35B A3B options for Director and
+  Studio Prompt Enhancer include Kitani's Uncensored model and WanGP Auto and
+  Low VRAM profiles.
+- **More control over music videos.** Set an optional singer count, keep cast
+  and location references separate, and preserve LTX-2.5 music cuts through
+  review and rendering.
+- **An audio-reactive Gallery.** Audio cards show a live spectrum during playback.
+
+[Release notes](docs/RELEASE_NOTES_V4.4.0.md) · [Detailed changes](CHANGELOG.md#440)
+
 ### v4.3.1 (2026-12-02)
 
 - **Ming Image 0.2 canvas sizes.** Choose higher resolutions, including the largest
@@ -457,6 +472,21 @@ present in your bug report.
 Include the last roughly 50 lines around the failure, plus your GPU, VRAM,
 operating system, mode, and model. Review the excerpt and redact personal
 information before sharing it.
+
+### Windows blocks Pinokio's shared Conda setup
+
+If Pinokio reports a failed `gdk-pixbuf` post-install step and Windows reports
+`gdk-pixbuf-query-loaders.exe` trying to load `gio-2.0-0.dll`, check Event
+Viewer under **Applications and Services Logs → Microsoft → Windows →
+CodeIntegrity → Operational**. Event 3077 with policy
+`VerifiedAndReputableDesktop` identifies a Smart App Control block in Pinokio's
+shared Miniforge runtime. Maestro's **Update** and **Reset** operate on its app
+environment, so this dependency needs a Pinokio or conda-forge fix.
+
+Keep Smart App Control enabled and include the Pinokio version, Conda package
+build and redacted CodeIntegrity event in your report.
+[Pinokio support](https://github.com/pinokiocomputer/pinokio/issues) ·
+[Maestro issue #264](https://github.com/Blizaine/Maestro/issues/264)
 
 ### Windows blocks Python before startup
 

@@ -11006,6 +11006,11 @@ async def analyze_audio(request: Request):
     from services import audio_analysis
     body = await request.json()
 
+    try:
+        expected_singers = audio_analysis.validate_expected_singers(body.get("expected_singers"))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
     audio_path = body.get("audio_path", "")
     if not audio_path:
         raise HTTPException(status_code=400, detail="audio_path is required")
@@ -11045,6 +11050,7 @@ async def analyze_audio(request: Request):
             extract_vocals_for_transcription=body.get("extract_vocals", True),
             # Known written lyrics (generated tracks) → Whisper initial_prompt
             lyrics_hint=body.get("lyrics_hint") or None,
+            expected_singers=expected_singers,
         )
         return result
     except ImportError as e:
@@ -33958,6 +33964,11 @@ async def editor_project_import(request: Request):
                 await upload.close()
             except Exception:
                 pass
+
+
+from services.web_media_routes import create_web_media_router
+
+api.include_router(create_web_media_router(_editor_save_root))
 
 
 @api.post("/api/v1/media/trim")

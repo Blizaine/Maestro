@@ -227,6 +227,8 @@ export function ServicesSettingsPanel() {
   const isRemote = provider === 'remote'
   const isOpenAI = provider === 'openai'
   const isLocal = provider === 'local'
+  const writerUsesCuda = isLocal && llmModels.some(model => model.id === servicesConfig.llm_model_id && model.cuda_only)
+  const enhancerUsesCuda = llmModels.some(model => model.id === servicesConfig.enhance_llm_model_id && model.cuda_only)
   const mtpWriters = llmModels.filter(model => model.supports_mtp
     && (model.id === servicesConfig.llm_model_id || model.id === servicesConfig.enhance_llm_model_id))
   const supportsMtp = mtpWriters.length > 0
@@ -383,7 +385,9 @@ export function ServicesSettingsPanel() {
           </select>
           {isLocal && (
             <p className="text-[10px] text-text-muted mt-1">
-              Larger models produce more creative scene descriptions but use more RAM
+              {writerUsesCuda
+                ? 'Uses a supported NVIDIA GPU and system RAM. First use downloads the model and its runtime.'
+                : 'Larger models produce more creative scene descriptions but use more RAM'}
             </p>
           )}
         </div>
@@ -393,8 +397,8 @@ export function ServicesSettingsPanel() {
           modelId={servicesConfig.llm_model_id}
         />}
 
-        {/* Device selector (local only) */}
-        {isLocal && (
+        {/* Device selector for local writers with a CPU runtime */}
+        {isLocal && !writerUsesCuda && (
           <div>
             <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1.5 block">
               LLM Device
@@ -433,8 +437,10 @@ export function ServicesSettingsPanel() {
             </label>
             {llmStatus?.loaded && llmStatus.provider === 'local' && (
               <p className="pl-7 text-[10px] text-text-muted" data-testid="llm-mtp-active-state">
-                Loaded writer: MTP {llmStatus.mtp_acceleration ? 'on' : 'off'}.
-                {supportsMtp && (llmStatus.mtp_acceleration === true) !== mtpEnabled ? ' This preference applies when a compatible writer next loads.' : ''}
+                {llmStatus.runtime === 'wangp'
+                  ? `Loaded writer: ${llmStatus.quantization} · ${Math.round((llmStatus.context_tokens ?? 0) / 1024)}K context · ${llmStatus.speculative_decoding === 'dflash2' ? 'DFlash2' : llmStatus.mtp_acceleration ? 'MTP' : 'No drafts'}${llmStatus.fast_cpu_experts ? ' · Fast CPU experts' : ''}`
+                  : `Loaded writer: MTP ${llmStatus.mtp_acceleration ? 'on' : 'off'}.`}
+                {llmStatus.runtime !== 'wangp' && supportsMtp && (llmStatus.mtp_acceleration === true) !== mtpEnabled ? ' This preference applies when a compatible writer next loads.' : ''}
               </p>
             )}
           </div>
@@ -510,14 +516,16 @@ export function ServicesSettingsPanel() {
             ))}
           </select>
           <p className="text-[10px] text-text-muted mt-1">
-            {servicesConfig.enhance_llm_model_id
-              ? 'Separate LLM for Studio enhancement — lighter/faster than Director.'
+            {enhancerUsesCuda
+              ? 'Uses a supported NVIDIA GPU and system RAM.'
+              : servicesConfig.enhance_llm_model_id
+                ? 'Separate LLM for Studio enhancement.'
               : 'Using the Director LLM for enhancement (may be slower but more capable).'
             }
           </p>
         </div>
 
-        {servicesConfig.enhance_llm_model_id && (
+        {servicesConfig.enhance_llm_model_id && !enhancerUsesCuda && (
           <div>
             <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1.5 block">
               Enhance LLM Device

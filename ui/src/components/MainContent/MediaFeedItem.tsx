@@ -2,7 +2,7 @@ import { outputIdentity } from '../../lib/galleryIdentity'
 import { directorGalleryGroupKey } from '../../lib/directorGalleryGroups'
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import { Play, Pencil, RefreshCw, Copy, Trash2, Check, Combine, Loader2, Heart, ArrowLeftToLine, Download, FolderInput, Scissors, FastForward, BookMarked, Info, ChevronDown, ChevronUp, MoreHorizontal, ScanFace, Maximize2, Columns2 } from 'lucide-react'
+import { Pencil, RefreshCw, Copy, Trash2, Check, Combine, Loader2, Heart, ArrowLeftToLine, Download, FolderInput, Scissors, FastForward, BookMarked, Info, ChevronDown, ChevronUp, MoreHorizontal, ScanFace, Maximize2, Columns2 } from 'lucide-react'
 import { SaveRecipeDialog } from '../Recipes/SaveRecipeDialog'
 import { FaceRefinerDialog } from '../Characters/FaceRefiner'
 import { MediaTrimDialog } from '../shared/MediaTrimDialog'
@@ -22,6 +22,7 @@ import { useMediaDuration } from '../../lib/mediaDuration'
 import { getMediaTimestamp } from '../../lib/mediaTimestamp'
 import { MediaMetadataDetails } from './MediaMetadataDetails'
 import { MediaDurationBadge } from './MediaDurationBadge'
+import { GalleryAudioPlayer } from './GalleryAudioPlayer'
 
 interface Props {
   file: OutputFile
@@ -917,21 +918,7 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
             onLoadedMetadata={videoFit.onLoadedMetadata}
           />
         ) : file.type === 'audio' ? (
-          <div className="flex flex-col items-center gap-4">
-            <div className="w-16 h-16 rounded-2xl bg-bg-active flex items-center justify-center">
-              <Play size={24} className="text-text-muted" />
-            </div>
-            <p className="text-xs text-text-muted mb-2">{file.name}</p>
-            <audio
-              ref={audioRef}
-              key={file.url}
-              src={file.url}
-              controls
-              className="w-64"
-              data-gallery-media="true"
-              onPlay={handlePlaybackStart}
-            />
-          </div>
+          <GalleryAudioPlayer key={file.url} audioRef={audioRef} name={file.name} src={file.url} onPlay={handlePlaybackStart} />
         ) : onOpenViewer ? (
           <button type="button" className="h-full w-full cursor-zoom-in focus-visible:outline-2 focus-visible:outline-accent-blue"
             aria-label={`Enlarge ${file.name}`} title="Click to enlarge"

@@ -1,9 +1,4 @@
-"""Local LLM service using Qwen3.5-0.8B via llama-server subprocess.
-
-Launches llama-server (from pre-built llama.cpp binaries) as a subprocess
-and communicates via its OpenAI-compatible HTTP API.
-Runs on CPU by default to avoid VRAM conflicts with WanGP.
-"""
+"""Manage local writer subprocesses and remote providers through their chat APIs."""
 
 import os
 import gc
@@ -17,6 +12,7 @@ from contextlib import contextmanager
 from typing import Optional
 from urllib.parse import urlparse
 
+from services import qwen4_wangp
 from services.text_integrity import repair_text
 from promptbench.trace import traced, record_payload, record_metrics, record_response
 from services.dialogue_timing import (
@@ -40,6 +36,7 @@ _device: str = ""
 _server_port: int = 0
 _vision_available: bool = False
 _mtp_acceleration: bool = False
+_runtime_details: dict = {}
 
 # Rolling tail of llama-server's stdout/stderr, drained by a background
 # thread once the server is up. Two jobs: (1) keep the OS pipe from
@@ -163,6 +160,9 @@ LLM_ARCHITECTURES = {
     # K/V cache estimated here. The recurrent state has a separate, much
     # smaller allocation managed by llama.cpp.
     "qwen38-27b": {"layers": 16, "kv_heads": 4,  "head_dim": 256, "sliding_window": None, "global_layer_ratio": 1.0},
+    # Qwen4 has ten sparse-attention layers. The estimate excludes separate
+    # indexer buffers, recurrent state, and GPU workspace.
+    "qwen4-35b": {"layers": 10, "kv_heads": 2, "head_dim": 256, "sliding_window": None, "global_layer_ratio": 1.0},
     # Gemma 3/4: 5:1 local:global attention pattern, local window 4096.
     # Most layers' KV is bounded by the window regardless of total ctx.
     "gemma4-2b":  {"layers": 26, "kv_heads": 4,  "head_dim": 256, "sliding_window": 4096, "global_layer_ratio": 1/6},
@@ -289,6 +289,40 @@ def _build_size_hint(info: dict) -> str:
 # size_hint is built automatically from weights_gb + mmproj_gb + KV-cache
 # estimate at module load (see post-loop below).
 MODEL_REGISTRY = {
+    "kitaniai/Qwen4-35B-A3B-Uncensored-GGUF": {
+        "label": "Qwen4 35B A3B Uncensored (Text, Experimental)",
+        "gguf_file": "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+        "hf_revision": "4701ec8c1c1ed131546f1d7614e46fdf4d8f3a76",
+        "mmproj_file": None,
+        # 33.60 GiB on disk, including a CPU n-gram table (13.11 GiB)
+        # and an optional prediction head (0.52 GiB).
+        "weights_gb": 19.96, "arch": "qwen4-35b",
+        "llama_min_tag": "b12973",
+        "llama_runtime_subdir": "qwen4",
+        "thinking_style": "qwen",
+        "enable_thinking_by_default": False,
+        "default_reasoning_effort": "low",
+        "default_thinking_budget": 1024,
+        "reasoning_efforts": ("low", "high", "xhigh"),
+        "reasoning_effort_aliases": {"medium": "high"},
+        "enable_thinking_for_prompt_enhancement": True,
+        "prompt_enhancement_thinking_budget": 1024,
+        "sampling_defaults_thinking": {
+            "temperature": 1.0, "top_p": 0.95, "top_k": 20,
+            "min_p": 0.0, "repeat_penalty": 1.0,
+            "frequency_penalty": 0.0, "presence_penalty": 0.0,
+        },
+        "sampling_defaults_nonthinking": {
+            "temperature": 0.7, "top_p": 0.80, "top_k": 20,
+            "min_p": 0.0, "repeat_penalty": 1.0,
+        },
+        "extra_flags": [
+            "-c", "32768", "-np", "1", "-b", "1024", "-ub", "256",
+            "-fa", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+            "--lazy-mode", "off", "-ngl", "auto", "--fit-target", "1536",
+            "--min-p", "0.0",
+        ],
+    },
     "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF": {
         "label": "Inkling 2 Mini Q2_K_XL (Experimental)",
         "gguf_file": "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf",
@@ -668,6 +702,31 @@ MODEL_REGISTRY = {
     },
 }
 
+# Both local Qwen4 runtimes use the same writing and bounded reasoning defaults.
+# The WanGP entries provision split weights and use their own 64K worker.
+_qwen4_writer_options = {
+    key: value
+    for key, value in MODEL_REGISTRY["kitaniai/Qwen4-35B-A3B-Uncensored-GGUF"].items()
+    if key.startswith(("thinking_", "enable_thinking", "default_reasoning", "default_thinking",
+                       "reasoning_effort", "prompt_enhancement_thinking", "sampling_defaults"))
+}
+MODEL_REGISTRY.update({
+    qwen4_wangp.AUTO_ID: {
+        **_qwen4_writer_options,
+        "label": "Qwen4 35B A3B — WanGP Auto (Experimental)",
+        "size_hint": "NVIDIA 8 GB+",
+        "supports_mtp": True,
+        "cuda_only": True,
+    },
+    qwen4_wangp.LOW_VRAM_ID: {
+        **_qwen4_writer_options,
+        "label": "Qwen4 35B A3B — WanGP Low VRAM (Experimental)",
+        "size_hint": "NVIDIA 8 GB+ · IQ2_XS",
+        "cuda_only": True,
+    },
+})
+
+
 # Build size_hint strings once at module load. Re-runs if you `import importlib;
 # importlib.reload(llm_service)` after editing the registry.
 for _repo_id, _info in MODEL_REGISTRY.items():
@@ -684,6 +743,9 @@ for _repo_id, _info in MODEL_REGISTRY.items():
 _PUBLIC_MODEL_ORDER = [
     "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF",
     "Kujira/Underdog-Saluki-27B-1.0-MTP-Abliterated-GGUF",
+    "kitaniai/Qwen4-35B-A3B-Uncensored-GGUF",
+    qwen4_wangp.AUTO_ID,
+    qwen4_wangp.LOW_VRAM_ID,
     "Youssofal/Qwen3.6-27B-Abliterated-Heretic-Uncensored-GGUF",
     "Nesuwka/gemma-4-E2B-it-heretic-ara-Q4_K_M-GGUF",
     "Abhiray/gemma-4-E4B-it-heretic-GGUF",                         # default (Recommended)
@@ -749,6 +811,7 @@ def get_available_models(provider: str = "local", remote_url: str = "", api_key:
             "size_hint": MODEL_REGISTRY[repo_id]["size_hint"],
             "provider": "local",
             "supports_mtp": MODEL_REGISTRY[repo_id].get("supports_mtp") is True,
+            "cuda_only": MODEL_REGISTRY[repo_id].get("cuda_only") is True,
         }
         for repo_id in _PUBLIC_MODEL_ORDER
         if repo_id in MODEL_REGISTRY
@@ -786,6 +849,10 @@ def get_available_models(provider: str = "local", remote_url: str = "", api_key:
         ])
 
     return local_models + remote_models
+
+
+def local_model_device(model_id: str, device: str) -> str:
+    return "cuda" if MODEL_REGISTRY.get(model_id, {}).get("cuda_only") else device
 
 
 def _find_free_port() -> int:
@@ -1166,13 +1233,11 @@ def _prepare_thinking(system_prompt: str, enable_thinking: Optional[bool], think
         if not stripped.startswith("<|think|>"):
             system_prompt = "<|think|>\n" + system_prompt
     elif style == "qwen":
-        # Qwen3.8's template thinks by default, but make that contract
-        # explicit for registered models so a llama.cpp template-default
-        # change cannot silently downgrade Director planning quality.
+        # Use the writer profile unless a caller requests a thinking budget.
+        if enable_thinking is None and "enable_thinking_by_default" in entry:
+            enable_thinking = entry["enable_thinking_by_default"] or thinking_budget > 0
         if enable_thinking is False:
             return system_prompt, False, 0
-        if entry.get("enable_thinking_by_default", False):
-            enable_thinking = True
         if thinking_budget <= 0:
             try:
                 thinking_budget = max(0, int(entry.get("default_thinking_budget", 0)))
@@ -1223,10 +1288,12 @@ def _apply_reasoning_controls(
         resolved_effort = str(
             reasoning_effort or entry.get("default_reasoning_effort") or ""
         ).strip().lower() or None
-        if resolved_effort and resolved_effort not in _QWEN_REASONING_EFFORTS:
+        resolved_effort = entry.get("reasoning_effort_aliases", {}).get(resolved_effort, resolved_effort)
+        allowed_efforts = entry.get("reasoning_efforts", _QWEN_REASONING_EFFORTS)
+        if resolved_effort and resolved_effort not in allowed_efforts:
             raise ValueError(
                 "Unsupported Qwen reasoning effort "
-                f"{resolved_effort!r}; expected low, medium, or xhigh."
+                f"{resolved_effort!r}; expected one of {', '.join(sorted(allowed_efforts))}."
             )
         if resolved_effort:
             # llama.cpp accepts the OpenAI-style top-level field, while the
@@ -1362,6 +1429,7 @@ def get_status() -> dict:
         "device": _device if loaded else None,
         "provider": _provider,
         "mtp_acceleration": bool(loaded and _mtp_acceleration),
+        **(_runtime_details if loaded and _provider == "local" else {}),
     }
 
 
@@ -1947,7 +2015,7 @@ def _ensure_llama_server(bin_dir: str, device: str = "cpu", *, minimum_tag=None)
     print(f"[LLM] llama-server installed to {exe_path}")
 
 
-def _get_server_exe(device: str = "cpu", *, minimum_tag=None) -> str:
+def _get_server_exe(device: str = "cpu", *, minimum_tag=None, runtime_subdir=None) -> str:
     """Find the llama-server executable, downloading it on first use if missing.
 
     Lazy-download pattern matches the model-weights flow: nothing is
@@ -1956,6 +2024,8 @@ def _get_server_exe(device: str = "cpu", *, minimum_tag=None) -> str:
     subsequent loads are instant.
     """
     bin_dir = os.path.abspath(os.environ.get("MAESTRO_LLAMA_BIN", DEFAULT_BIN_DIR))
+    if runtime_subdir:
+        bin_dir = os.path.join(bin_dir, runtime_subdir)
     runtime_options = {"minimum_tag": minimum_tag} if minimum_tag else {}
     _ensure_llama_server(bin_dir, device=device, **runtime_options)
     if os.name == "nt":
@@ -2058,7 +2128,7 @@ def load_model(
         mtp_acceleration: Enable native MTP only for a local registry model
             whose exact weights are marked as MTP-capable.
     """
-    global _process, _model_id, _device, _server_port, _vision_available, _mtp_acceleration
+    global _model_id, _device, _server_port, _vision_available, _mtp_acceleration, _runtime_details
     global _provider, _remote_url, _api_key
 
     # Handle remote/API providers — no subprocess needed
@@ -2096,7 +2166,8 @@ def load_model(
 
     repo_id = model_id or DEFAULT_HF_REPO
     registry_entry = MODEL_REGISTRY.get(repo_id, {})
-    mtp_active = (
+    device = local_model_device(repo_id, device)
+    mtp_requested = (
         provider == "local"
         and mtp_acceleration is True
         and registry_entry.get("supports_mtp") is True
@@ -2110,24 +2181,45 @@ def load_model(
             is_loaded()
             and _model_id == repo_id
             and _device == device
-            and _mtp_acceleration == mtp_active
+            and _runtime_details.get("mtp_requested", _mtp_acceleration) == mtp_requested
             and not force_reload
         ):
             return
 
-        if is_loaded():
-            _unload_inner()
-        else:
-            # Clear stale state after a server crash before starting a new one.
-            _mtp_acceleration = False
-
+        _unload_inner()
         print(f"[LLM] Loading model: {repo_id} on {device}")
+
+        if repo_id in qwen4_wangp.MODEL_IDS:
+            port = _find_free_port()
+            launch = qwen4_wangp.prepare(repo_id, get_model_dir(), port, prefer_mtp=mtp_requested)
+            _server_port = port
+            _launch_local_server(
+                launch.command, launch.env, label="WanGP Qwen4 worker",
+                cwd=launch.cwd, load_timeout=540,
+            )
+            profile = launch.profile
+            _model_id = repo_id
+            _device = device
+            _mtp_acceleration = profile.draft == "mtp"
+            _runtime_details = {
+                "runtime": "wangp",
+                "mtp_requested": mtp_requested,
+                "quantization": profile.quantization,
+                "context_tokens": qwen4_wangp.CONTEXT_TOKENS,
+                "speculative_decoding": profile.draft,
+                "fast_cpu_experts": profile.fast_cpu_experts,
+                "lm_kernels": profile.lm_parts,
+            }
+            print(f"[LLM] WanGP Qwen4 model loaded: {repo_id} on {device}, port {port}")
+            return
 
         # Detect CPU-only/missing CUDA runtimes before downloading large weights.
         minimum_tag = registry_entry.get("llama_min_tag")
         runtime_options = {"minimum_tag": minimum_tag} if minimum_tag else {}
+        if runtime_subdir := registry_entry.get("llama_runtime_subdir"):
+            runtime_options["runtime_subdir"] = runtime_subdir
         server_exe = _get_server_exe(device=device, **runtime_options)
-        if mtp_active:
+        if mtp_requested:
             _check_mtp_runtime_capability(server_exe)
         cuda_devices = []
         if device == "cuda":
@@ -2157,13 +2249,14 @@ def load_model(
 
         # Try to download mmproj for vision support (optional — not all models have it)
         mmproj_path = None
-        try:
-            mmproj_path, mmproj_repo = _resolve_mmproj(
-                repo_id, registry_entry, cache_dir
-            )
-            print(f"[LLM] Vision support: mmproj loaded from {mmproj_repo}")
-        except Exception as e:
-            print(f"[LLM] No mmproj available (vision disabled): {e}")
+        if registry_entry.get("mmproj_file", DEFAULT_MMPROJ_FILE) is not None:
+            try:
+                mmproj_path, mmproj_repo = _resolve_mmproj(
+                    repo_id, registry_entry, cache_dir
+                )
+                print(f"[LLM] Vision support: mmproj loaded from {mmproj_repo}")
+            except Exception as e:
+                print(f"[LLM] No mmproj available (vision disabled): {e}")
 
         _vision_available = mmproj_path is not None or registry_entry.get("native_vision", False)
 
@@ -2221,64 +2314,60 @@ def load_model(
         else:
             cmd += ["--n-gpu-layers", "0", "--device", "none", "--no-mmproj-offload"]
 
-        if mtp_active:
+        if mtp_requested:
             cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]
 
-        print(f"[LLM] Starting llama-server on port {_server_port}")
+        file_size_gb = os.path.getsize(gguf_path) / 1e9
+        _launch_local_server(
+            cmd, _llama_server_env(server_exe), label="llama-server",
+            load_timeout=max(60, int(file_size_gb * 15)),
+        )
+        _model_id = repo_id
+        _device = device
+        _mtp_acceleration = mtp_requested
+        print(f"[LLM] Model loaded: {repo_id} ({file_size_gb:.2f} GB) on {device}, port {_server_port}")
+
+
+def _launch_local_server(cmd, env, *, label, load_timeout, cwd=None):
+    """Supervise either local server and keep the startup diagnostics."""
+    global _process
+    print(f"[LLM] Starting {label} on port {_server_port}")
+    try:
         _process = subprocess.Popen(
             cmd,
-            env=_llama_server_env(server_exe),
+            env=env,
+            cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
-        # Loading emits enough diagnostics to fill the pipe too. Drain from
-        # process start, so device/offload diagnostics survive loading failures.
         _start_log_reader(_process)
-
-        # Wait for server to be ready (poll /health)
-        # Scale timeout with model size — large models need more time to load
-        file_size_gb = os.path.getsize(gguf_path) / 1e9
-        load_timeout = max(60, int(file_size_gb * 15))  # ~15s per GB, min 60s
-        ready = False
-        for i in range(load_timeout):
+        for _ in range(load_timeout):
             if _process.poll() is not None:
-                # Process exited — read output for error details
-                exit_code = _process.returncode
                 if _log_reader:
                     _log_reader.join(timeout=1)
                 output = _server_log_tail(30)
-                _process = None
-                _model_id = ""
-                _mtp_acceleration = False
-                raise RuntimeError(f"llama-server exited with code {exit_code}:\n{output[-2000:]}")
+                raise RuntimeError(f"{label} exited with code {_process.returncode}:\n{output[-2000:]}")
             try:
-                resp = requests.get(f"{_server_url()}/health", timeout=1)
-                if resp.status_code == 200:
-                    data = resp.json() if resp.text else {}
-                    status = data.get("status", "ok")
-                    if status == "ok":
-                        ready = True
-                        break
-                    elif status == "loading model":
-                        pass  # still loading
+                response = requests.get(f"{_server_url()}/health", timeout=1)
+                if response.status_code == 200:
+                    data = response.json() if response.text else {}
+                    if data.get("status", "ok") in {"ok", "ready"}:
+                        return
+                elif label == "WanGP Qwen4 worker" and response.status_code == 503:
+                    data = response.json()
+                    if data.get("status") == "error":
+                        raise RuntimeError(f"{label} could not load: {data.get('error') or _server_log_tail(15)}")
             except (requests.ConnectionError, requests.Timeout):
                 pass
             time.sleep(1)
-
-        if not ready:
-            server_output = _server_log_tail(30)
-            _unload_inner()
-            raise RuntimeError(
-                f"llama-server did not become ready within {load_timeout}s (model: {file_size_gb:.1f}GB)\n"
-                f"Server output:\n{server_output}"
-            )
-
-        _model_id = repo_id
-        _device = device
-        _mtp_acceleration = mtp_active
-        file_size = os.path.getsize(gguf_path) / 1e6
-        print(f"[LLM] Model loaded: {repo_id} ({file_size:.0f}MB) on {device}, port {_server_port}")
+        raise RuntimeError(
+            f"{label} did not become ready within {load_timeout}s.\n"
+            f"Server output:\n{_server_log_tail(30)}"
+        )
+    except BaseException:
+        _unload_inner()
+        raise
 
 
 def _cancel_idle_timer():
@@ -2512,7 +2601,7 @@ def _diagnose_llm_image_request_failure(
 
 
 def _unload_inner():
-    global _process, _model_id, _device, _server_port, _vision_available, _mtp_acceleration
+    global _process, _model_id, _device, _server_port, _vision_available, _mtp_acceleration, _runtime_details
     _cancel_idle_timer()
     if _process is not None:
         try:
@@ -2529,6 +2618,7 @@ def _unload_inner():
     _server_port = 0
     _vision_available = False
     _mtp_acceleration = False
+    _runtime_details = {}
     gc.collect()
 
 
@@ -2735,8 +2825,8 @@ def generate(
             the content budget.
         enable_thinking: If False, disables Qwen3.5's thinking mode via the
             --jinja chat template. If None, uses model default (thinking on).
-        reasoning_effort: Optional Qwen3.8 reasoning tier. When omitted,
-            registered Qwen3.8 creative calls use ``xhigh``.
+        reasoning_effort: Optional reasoning tier. Registered writers can
+            specify an effort for creative calls that omit this parameter.
         json_schema: Optional JSON Schema dict. Local llama-server uses its
             grammar extension. Remote/OpenAI providers receive strict JSON
             Schema only when ``remote_json_schema`` is explicitly enabled.
@@ -3163,6 +3253,14 @@ def generate_streaming(
                 break
             try:
                 chunk = _json_mod.loads(data_str)
+            except _json_mod.JSONDecodeError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            if _runtime_details.get("runtime") == "wangp" and isinstance(chunk.get("error"), dict):
+                message = chunk["error"].get("message", "Unknown worker error")
+                raise RuntimeError(f"WanGP Qwen4 generation failed: {message}")
+            try:
                 if isinstance(chunk.get("usage"), dict):
                     final_usage = chunk["usage"]
                 if isinstance(chunk.get("timings"), dict):

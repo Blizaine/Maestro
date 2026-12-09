@@ -4,6 +4,7 @@ import * as api from '../../api/client'
 import { MediaFinishingControls } from './MediaFinishingControls'
 import { dlssSpatialOptions, trackMediaFlowJobs, useDlssAvailability } from '../../lib/mediaFlow'
 import { relayvsrOptions } from '../../lib/flashvsr'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import {
   isKandinskyImageSrMethod,
   isKandinskySrMethod,
@@ -28,13 +29,13 @@ export function MediaFlowPanel({ image = false }: { image?: boolean }) {
   const kandinskyVideoMethod = isKandinskyVideoSrMethod(spatial)
   const kandinskyMethod = isKandinskySrMethod(spatial)
   const kandinskyCreativity = normalizeKandinskyCreativity(options.kandinsky_creativity)
-  const addFiles = async (selectedFiles: FileList | null) => {
-    if (!selectedFiles) return
+  const addFiles = async (selectedFiles: File[]) => {
+    if (!selectedFiles.length) return
     setBusy(true)
     setMessage('')
     try {
       if (files.length + selectedFiles.length > 256) throw new Error('A batch can contain up to 256 files.')
-      for (const file of Array.from(selectedFiles)) {
+      for (const file of selectedFiles) {
         const result = await api.uploadImage(file)
         setFiles(previous => [...previous, { path: result.path, name: file.name }])
       }
@@ -64,8 +65,11 @@ export function MediaFlowPanel({ image = false }: { image?: boolean }) {
     <summary className="cursor-pointer text-text-primary font-medium">Media Flow — batch processing</summary>
     <div className="space-y-3 mt-3">
       <p className="text-text-muted">Process a collection with the same settings. Each result is saved as a new file; video audio is retained.</p>
-      <input type="file" multiple accept={image ? 'image/*' : 'video/*'} disabled={busy}
-        onChange={event => { void addFiles(event.target.files); event.target.value = '' }} className="w-full text-xs" />
+      <div className="flex min-w-0 items-center gap-2">
+        <input type="file" multiple accept={image ? 'image/*' : 'video/*'} disabled={busy}
+          onChange={event => { void addFiles(Array.from(event.target.files || [])); event.target.value = '' }} className="min-w-0 w-full flex-1 text-xs" />
+        {!image && <MediaUrlImportButton label="Media Flow video" kind="video" disabled={busy} onFile={file => addFiles([file])} />}
+      </div>
       {!image && <button className="text-accent-blue disabled:opacity-40" disabled={!current || current.type !== 'video' || busy}
         onClick={() => { if (current) setFiles(previous => [...previous, { path: current.name, name: current.name }]) }}>Add selected gallery video</button>}
       {files.length > 0 && <div className="max-h-40 overflow-y-auto space-y-1">

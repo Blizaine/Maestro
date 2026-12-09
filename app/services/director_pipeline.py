@@ -1339,19 +1339,24 @@ def _director_effective_max_frames(
     return int(value)
 
 
-def prepare_director_timeline(params: dict, clip_plans: list, planned_clips: list):
+def prepare_director_timeline(
+    params: dict, clip_plans: list, planned_clips: list, *, repair_review_only: bool = False,
+):
     """Share native shot boundaries between analysis, review, and rendering.
 
     Seconds remain authoritative when the source analysis used another FPS.
     Reviewed native shots are returned unchanged; overlong sections are split,
     never clamped to one window (which used to shorten the entire song).
     """
+    from services.director_music_timing import music_cut_frame_bounds, restore_legacy_music_cuts
+
     video_model = str(params.get("video_model") or "")
     getter = getattr(_wgp, "get_model_def", None)
     model_def = (getter(video_model) if video_model and callable(getter) else {}) or {}
     strategy = video_strategy(model_def)
+    pipeline_type = params.get("pipeline_type") or params.get("skill_type") or "music_video"
     ltx_max = _music_video_max_shot_frames(
-        params, model_def, pipeline_type=params.get("pipeline_type", "music_video"),
+        params, model_def, pipeline_type=pipeline_type,
     )
     if not planned_clips or (strategy not in {BOUNDED_START_END, OMNI_REFERENCE} and ltx_max is None):
         return clip_plans, planned_clips
@@ -1360,21 +1365,46 @@ def prepare_director_timeline(params: dict, clip_plans: list, planned_clips: lis
     step = int(model_def.get("frames_steps") or 1)
     maximum = ltx_max if ltx_max is not None else _director_effective_max_frames(params, model_def)
     maximum = minimum + max(0, (maximum - minimum) // step) * step
-    already_native = len(clip_plans) == len(planned_clips)
-    for clip in planned_clips:
+    exact_music = pipeline_type == "music_video" and all(
+        isinstance(clip, dict) and clip.get("music_timing_version") == 1
+        for clip in planned_clips
+    )
+    restored = restore_legacy_music_cuts(planned_clips, fps=fps) if exact_music else planned_clips
+    repaired_review = restored is not planned_clips
+    if repair_review_only and not repaired_review:
+        return clip_plans, planned_clips
+    planned_clips = restored
+
+    already_native = len(clip_plans) == len(planned_clips) and not repaired_review
+    for index, clip in enumerate(planned_clips):
         duration = float(clip.get("duration_sec") or (clip.get("end", 0) - clip.get("start", 0)))
         frames = round(duration * fps)
+        native = clip.get("duration_frames")
+        if exact_music:
+            start, end = music_cut_frame_bounds(
+                clip, fps=fps, last_clip=index == len(planned_clips) - 1,
+            )
+            timing_matches = (
+                0 < end - start == frames == clip.get("output_frames")
+                and type(native) is int
+                and frames <= native
+                and math.isclose(float(clip["start"]) * fps, start, abs_tol=1e-4)
+                and math.isclose(float(clip["end"]) * fps, end, abs_tol=1e-4)
+            )
+        else:
+            timing_matches = native == frames
+            native = frames
         already_native = already_native and (
-            minimum <= frames <= maximum and (frames - minimum) % step == 0
+            timing_matches
+            and minimum <= native <= maximum and (native - minimum) % step == 0
             and abs(duration * fps - frames) < 0.01
-            and clip.get("duration_frames") == frames
         )
     if already_native:
         return clip_plans, planned_clips
     return adapt_bounded_timeline(
         clip_plans, planned_clips, fps=fps, minimum_frames=minimum,
         maximum_frames=maximum, frame_step=step,
-        cover_source_duration=params.get("pipeline_type") == "music_video",
+        cover_source_duration=pipeline_type == "music_video",
     )
 
 
@@ -7679,7 +7709,7 @@ def _run_pipeline(pid: str, resume: bool = False):
         # independent shots. Convert the plan before prompt polish and image
         # generation so every downstream artifact (start images, exact audio
         # slices, repair metadata, and generated clips) shares one timeline.
-        if not resume_plans:
+        if not resume_plans or pipeline_type == "music_video":
             video_model = params.get("video_model") or "ltx2_22B_distilled_1_1"
             try:
                 selected_video_def = _wgp.get_model_def(video_model) or {}
@@ -7706,7 +7736,14 @@ def _run_pipeline(pid: str, resume: bool = False):
                 frame_step = int(selected_video_def.get("frames_steps") or 17)
                 original_count = len(clip_plans)
                 original_plans = clip_plans
-                clip_plans, planned_clips = prepare_director_timeline(params, clip_plans, planned_clips)
+                clip_plans, planned_clips = prepare_director_timeline(
+                    params, clip_plans, planned_clips, repair_review_only=bool(resume_plans),
+                )
+                if resume_plans and len(clip_plans) != original_count:
+                    raise ValueError(
+                        "The recovered music cuts need additional shots at this model's clip limit. "
+                        "Re-plan the project in Director before rendering."
+                    )
                 if clip_plans is not original_plans and prepared_plans:
                     # Keep reviewed source images attached when a model/cap
                     # change divides their original scenes into native shots.
@@ -7718,11 +7755,12 @@ def _run_pipeline(pid: str, resume: bool = False):
                         ]
                 params["_director_video_strategy"] = selected_strategy
                 params["planned_clips"] = planned_clips
-                print(
-                    f"[Pipeline {pid}] Adapted {original_count} planned scene(s) "
-                    f"to {len(clip_plans)} native {video_model} shot(s) "
-                    f"({minimum_frames}-{maximum_frames} frames, step {frame_step})."
-                )
+                if not resume_plans or clip_plans is not original_plans:
+                    print(
+                        f"[Pipeline {pid}] Adapted {original_count} planned scene(s) "
+                        f"to {len(clip_plans)} native {video_model} shot(s) "
+                        f"({minimum_frames}-{maximum_frames} frames, step {frame_step})."
+                    )
 
         # Store planned clips for persistence
         title_card_specs = _director_title_cards_for_pipeline(
@@ -8326,6 +8364,8 @@ def _ensure_llm_loaded(params: dict):
     desired_device = params.get("llm_device") or services_cfg.get("llm_device", "cpu")
     desired_provider = params.get("llm_provider") or services_cfg.get("llm_provider", "local")
     desired_model = params.get("llm_model_id") or llm_service.provider_model_id(desired_provider, services_cfg)
+    if desired_provider == "local":
+        desired_device = llm_service.local_model_device(desired_model, desired_device)
     desired_remote_url = llm_service.provider_base_url(desired_provider, services_cfg)
     desired_api_key = llm_service.provider_api_key(
         desired_provider,
@@ -8696,6 +8736,9 @@ def _run_planning_v2(pid: str, params: dict, pipeline_type: str):
             "bpm": params.get("bpm", 120),
             "audio_vocals_path": params.get("audio_vocals_path"),
             "use_lyrics_context": params.get("use_lyrics_context") is True,
+            "minimax_h3_references": (
+                params.get("minimax_h3_references") if selected_video_strategy == OMNI_REFERENCE else None
+            ),
         })
 
     # Inject LoRA guides + model dialect guides into the planner only for

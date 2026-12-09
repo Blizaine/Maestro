@@ -1,8 +1,16 @@
 # Maestro update history
 
-Every dated update announcement from Maestro's first public release onward, newest first. The README shows the ten most recent entries; this page keeps the complete history. Older entries describe behavior at the time of release.
+Every public release announcement from Maestro's first public release onward, newest first. The README shows recent entries; this page keeps the complete history. Older entries describe behavior at the time of release.
 
 [Back to the README](../README.md#updates) · [Detailed changelog](../CHANGELOG.md)
+
+### v4.4.0
+
+Available on **Main and Dev**. Import and trim media from public links, save
+video clips as character references, and see a live spectrum during Gallery
+audio playback. Try experimental Qwen4 35B A3B local writers, choose a singer
+count for music-video analysis and keep soundtrack cuts aligned in LTX-2.5.
+[Release notes](RELEASE_NOTES_V4.4.0.md) · [Detailed changes](../CHANGELOG.md#440)
 
 ### v4.3.1 (2026-12-02)
 

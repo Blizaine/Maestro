@@ -2570,6 +2570,8 @@ export async function analyzeAudio(params: {
   audio_path: string
   transcribe?: boolean
   extract_vocals?: boolean
+  /** Expected number of singers for Music Video diarization. */
+  expected_singers?: number
   /** Known written lyrics (generated tracks) — seeds Whisper so the
    *  transcription snaps to the real words instead of mishearing
    *  sung vocals. Omit for uploads/unknown tracks. */
