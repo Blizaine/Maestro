@@ -7957,6 +7957,16 @@ def _comfy_workspace_dir(workspace):
 
 
 def _comfy_link_folders(paths):
+    from shared.utils.files_locator import is_external_root
+    # A ComfyUI install whose extra model paths point back at Maestro
+    # (e.g. app/ckpts or app/loras) shows those folders in discovery.
+    # Maestro already searches them, so skip them instead of rejecting
+    # the whole selection.
+    paths = [
+        p for p in paths
+        if not (isinstance(p, str) and p.strip()
+                and not is_external_root(p.strip().strip('"').strip("'").strip()))
+    ]
     current = _get_linked_model_folders()
     merged = list(dict.fromkeys([*current, *paths]))
     prepared = _validate_linked_model_folders(merged)
