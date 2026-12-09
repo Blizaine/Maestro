@@ -8,10 +8,13 @@ import {
 } from '../../api/webMedia'
 import { useStore } from '../../stores/useStore'
 import { useEditorDialog } from '../../editor/useEditorDialog'
+import type { SavedOmniCharacter } from '../../types'
+import { VideoTrimFilmstrip } from './VideoTrimFilmstrip'
 
 export type WebMediaAction = {
   label: string
   apply: (asset: WebMediaAsset) => void | boolean | Promise<void | boolean>
+  applyCharacter?: (character: SavedOmniCharacter) => void | boolean | Promise<void | boolean>
 }
 
 const DEFAULT_RANGE = 5
@@ -67,6 +70,8 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
   const [tiktokPreview, setTikTokPreview] = useState<WebMediaTikTokPreview | null>(null)
   const [sourceIn, setSourceIn] = useState(0)
   const [sourceOut, setSourceOut] = useState(0)
+  const [playhead, setPlayhead] = useState(0)
+  const [filmstripView, setFilmstripView] = useState<readonly [number, number]>()
   const [mode, setMode] = useState<WebMediaImportMode>('video_audio')
   const [resolution, setResolution] = useState<WebMediaResolution>('source')
   const [saveCharacter, setSaveCharacter] = useState(false)
@@ -161,6 +166,8 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
     setTikTokPreview(null)
     setSourceIn(0)
     setSourceOut(0)
+    setPlayhead(0)
+    setFilmstripView(undefined)
     setError('')
     setPreviewError('')
     setPreviewMessage('')
@@ -178,6 +185,8 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
     setTikTokPreview(null)
     setSourceIn(0)
     setSourceOut(0)
+    setPlayhead(0)
+    setFilmstripView(undefined)
     setError('')
     setPreviewError('')
     setPreviewMessage('')
@@ -214,6 +223,7 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
     const isLink = typeof source === 'string'
     setInspecting(isLink ? 'link' : 'file')
     setInspection(null)
+    setFilmstripView(undefined)
     if (isLink) setTikTokPreview(null)
     setError('')
     setPreviewError('')
@@ -246,6 +256,7 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
       const nextIn = Math.max(0, Math.min(requestedStart, Math.max(0, result.duration - Math.min(0.05, result.duration))))
       setSourceIn(nextIn)
       setSourceOut(Math.min(result.duration, nextIn + DEFAULT_RANGE))
+      setPlayhead(nextIn)
       setMode(defaultMode.value)
       setResolution('source')
       setPreviewMessage(`${PROVIDERS[result.provider]} · ${result.title}`)
@@ -263,14 +274,14 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
 
   function seekPreview(time: number) {
     const safeTime = Math.max(0, Math.min(time, duration))
-    if (mediaElement.current) mediaElement.current.currentTime = safeTime
-    if (splitAudioElement.current) splitAudioElement.current.currentTime = safeTime
+    setPlayhead(safeTime)
+    for (const element of [mediaElement.current, splitAudioElement.current]) {
+      if (element && Number.isFinite(element.duration)) element.currentTime = Math.min(safeTime, element.duration)
+    }
   }
 
   function loadPreviewPosition(element: HTMLMediaElement) {
-    if (Number.isFinite(element.duration) && Number.isFinite(sourceIn)) {
-      element.currentTime = Math.max(0, Math.min(sourceIn, element.duration))
-    }
+    if (Number.isFinite(element.duration)) element.currentTime = Math.min(playhead, element.duration)
   }
 
   function pausePreview() {
@@ -282,6 +293,7 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
 
   function jumpToLinkTimestamp() {
     const requested = inspection?.start_time ?? 0
+    if (filmstripView && (requested < filmstripView[0] || requested > filmstripView[1])) setFilmstripView(undefined)
     seekPreview(requested)
     setPreviewMessage(`Preview position · ${formatSeconds(requested)}`)
   }
@@ -289,11 +301,14 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
   function makeQuickRange(seconds: number) {
     if (!duration) return
     const element = mediaElement.current
-    const playhead = element && element.readyState > 0 ? element.currentTime : sourceIn
+    const fallbackPosition = isVideoPreview ? playhead : sourceIn
+    const position = element && element.readyState > 0 ? element.currentTime : fallbackPosition
     const length = Math.min(seconds, duration)
-    const nextIn = Math.max(0, Math.min(playhead, duration - length))
+    const nextIn = Math.max(0, Math.min(position, duration - length))
+    pausePreview()
     setSourceIn(nextIn)
     setSourceOut(Math.min(duration, nextIn + length))
+    if (filmstripView && (nextIn < filmstripView[0] || nextIn + length > filmstripView[1])) setFilmstripView(undefined)
     seekPreview(nextIn)
   }
 
@@ -301,7 +316,22 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
     pausePreview()
     setSourceIn(0)
     setSourceOut(duration)
+    setFilmstripView(undefined)
     seekPreview(0)
+  }
+
+  function changeTrimEdge(edge: 'in' | 'out', time: number) {
+    if (edge === 'in') setSourceIn(time)
+    else setSourceOut(time)
+    if (isVideoPreview && Number.isFinite(time)) {
+      pausePreview()
+      seekPreview(time)
+    }
+  }
+
+  function changeExactTime(edge: 'in' | 'out', time: number) {
+    setFilmstripView(undefined)
+    changeTrimEdge(edge, time)
   }
 
   async function previewSelectedRange() {
@@ -320,16 +350,20 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
         mediaElement.current.play(),
         ...(splitAudioPreview && splitAudioElement.current ? [splitAudioElement.current.play()] : []),
       ])
-      setPreviewMessage(`Playing selection · ${formatSeconds(sourceIn)} to ${formatSeconds(sourceOut)}`)
+      if (previewSelection.current) setPreviewMessage(`Playing selection · ${formatSeconds(sourceIn)} to ${formatSeconds(sourceOut)}`)
     } catch {
+      if (!previewSelection.current) return
       pausePreview()
       setPreviewError('The preview could not start. Check that the preview link is still available.')
     }
   }
 
-  function stopPreviewAtOutPoint() {
-    if (!previewSelection.current || !mediaElement.current) return
-    if (mediaElement.current.currentTime < sourceOut) return
+  function updatePlayhead(event: React.SyntheticEvent<HTMLMediaElement>) {
+    const time = event.currentTarget.currentTime
+    if (!previewSelection.current || time < sourceOut) {
+      setPlayhead(Math.min(time, duration))
+      return
+    }
     pausePreview()
     seekPreview(sourceOut)
     setPreviewMessage('Selection preview finished.')
@@ -372,9 +406,10 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
       })
       if (!mounted.current) return
       void useStore.getState().refreshOutputs()
+      let character: SavedOmniCharacter | undefined
       if (saveAsCharacter) {
         try {
-          await saveWebMediaCharacter(inspection.id, {
+          character = await saveWebMediaCharacter(inspection.id, {
             clip_id: asset.id,
             name: characterName.trim(),
             use_video_voice: selectedMode === 'video_audio' && useClipVoice,
@@ -386,7 +421,11 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
         }
       }
       if (!mounted.current) return
-      if (await selectedAction.apply(asset) === false) {
+      if (character && selectedAction.applyCharacter) {
+        if (await selectedAction.applyCharacter(character) === false) {
+          throw new Error(`${character.name} was saved to Characters. Check the available reference slots, then add it from Characters.`)
+        }
+      } else if (await selectedAction.apply(asset) === false) {
         throw new Error(`The clip was saved to ${workspace}, but could not be added to ${destination || 'the selected input'}.`)
       }
       releaseSession()
@@ -400,6 +439,44 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
   }
 
   const canImport = Boolean(inspection && rangeValid && selectedMode && workspace && characterReady && !importing)
+  const zoomPadding = Math.max(0.5, (sourceOut - sourceIn) * 0.25)
+  const zoomedSelection = [Math.max(0, sourceIn - zoomPadding), Math.min(duration, sourceOut + zoomPadding)] as const
+  const canZoom = rangeValid && (zoomedSelection[0] > 0 || zoomedSelection[1] < duration)
+  function toggleFilmstripZoom() {
+    if (filmstripView) {
+      setFilmstripView(undefined)
+    } else if (canZoom) {
+      setFilmstripView(zoomedSelection)
+      if (playhead < zoomedSelection[0] || playhead > zoomedSelection[1]) {
+        pausePreview()
+        seekPreview(sourceIn)
+      }
+    }
+  }
+  const quickRanges = (
+    <div className="flex flex-wrap gap-1.5">
+      <button type="button" onClick={() => makeQuickRange(3)} disabled={!duration || importing}
+        className={rangeButtonClass}>3s from playhead</button>
+      <button type="button" onClick={() => makeQuickRange(5)} disabled={!duration || importing}
+        className={rangeButtonClass}>5s from playhead</button>
+      <button type="button" onClick={selectFullClip} disabled={!duration || importing}
+        className={rangeButtonClass}>Full clip</button>
+    </div>
+  )
+  const exactTimes = (
+    <div className="grid gap-2 sm:grid-cols-2">
+      <label className="space-y-1 text-[10px] font-medium text-text-secondary">In · seconds
+        <input aria-label="Selection in seconds" type="number" min="0" max={sourceOut - minimumRange} step="0.001" value={sourceIn}
+          onChange={event => changeExactTime('in', Number(event.target.value))} disabled={importing}
+          className="h-10 w-full rounded-lg border border-border bg-bg-secondary px-3 text-base text-text-primary outline-none focus:border-accent-blue/60 disabled:opacity-50 sm:text-[13px]" />
+      </label>
+      <label className="space-y-1 text-[10px] font-medium text-text-secondary">Out · seconds
+        <input aria-label="Selection out seconds" type="number" min={sourceIn + minimumRange} max={duration} step="0.001" value={sourceOut}
+          onChange={event => changeExactTime('out', Number(event.target.value))} disabled={importing}
+          className="h-10 w-full rounded-lg border border-border bg-bg-secondary px-3 text-base text-text-primary outline-none focus:border-accent-blue/60 disabled:opacity-50 sm:text-[13px]" />
+      </label>
+    </div>
+  )
   return createPortal(
     <div
       ref={dialogRef}
@@ -529,8 +606,9 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
                       playsInline
                       preload="metadata"
                       muted={selectedMode === 'video_only'}
+                      aria-label="Source video preview"
                       onLoadedMetadata={event => loadPreviewPosition(event.currentTarget)}
-                      onTimeUpdate={stopPreviewAtOutPoint}
+                      onTimeUpdate={updatePlayhead}
                       onPlay={() => {
                         if (!splitAudioPreview || !splitAudioElement.current) return
                         splitAudioElement.current.currentTime = videoElement.current?.currentTime || 0
@@ -548,7 +626,7 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
                       controls
                       preload="metadata"
                       onLoadedMetadata={event => loadPreviewPosition(event.currentTarget)}
-                      onTimeUpdate={stopPreviewAtOutPoint}
+                      onTimeUpdate={updatePlayhead}
                       onPause={pausePreview}
                       onError={() => setPreviewError('The supplied audio preview could not be loaded.')}
                       className="my-10 w-full max-w-xl"
@@ -576,18 +654,17 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
                     <h3 className="text-[12px] font-semibold text-text-primary">Selection</h3>
                     {isVideoPreview && <p className="mt-0.5 text-[10px] text-text-muted">3–5 seconds is preferred for character references.</p>}
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    <button type="button" onClick={() => makeQuickRange(3)} disabled={!duration || importing}
-                      className={rangeButtonClass}>3s from playhead</button>
-                    <button type="button" onClick={() => makeQuickRange(5)} disabled={!duration || importing}
-                      className={rangeButtonClass}>5s from playhead</button>
-                    <button type="button" onClick={selectFullClip} disabled={!duration || importing}
-                      className={rangeButtonClass}>Full clip</button>
-                  </div>
+                  {!isVideoPreview && quickRanges}
                 </div>
 
                 <div className="mt-4 space-y-3">
-                  <div ref={rangeTrack} className="relative mx-2 h-11 touch-none" aria-label="Selection range">
+                  {isVideoPreview ? (
+                    <VideoTrimFilmstrip videoUrl={inspection.preview_url ?? undefined} duration={duration}
+                      startTime={sourceIn} endTime={sourceOut} minimumRange={minimumRange} disabled={importing}
+                      visibleRange={filmstripView} playhead={playhead}
+                      onStartChange={time => changeTrimEdge('in', time)} onEndChange={time => changeTrimEdge('out', time)}
+                      onPlayheadChange={time => { pausePreview(); seekPreview(time) }} />
+                  ) : <div ref={rangeTrack} className="relative mx-2 h-11 touch-none" aria-label="Selection range">
                     <div className="absolute inset-x-0 top-1/2 h-1 -translate-y-1/2 rounded-full bg-border" />
                     <div className="absolute top-1/2 h-1 -translate-y-1/2 rounded-full bg-accent-blue" style={{ left: `${inPercent}%`, width: `${Math.max(0, outPercent - inPercent)}%` }} />
                     {([
@@ -618,20 +695,24 @@ export function MediaUrlImportDialog({ onClose, workspace, kind, destination, ac
                         className="absolute top-1/2 grid h-8 w-8 -translate-x-1/2 -translate-y-1/2 touch-none place-items-center rounded-full border-2 border-bg-primary bg-text-primary shadow-md outline-none focus-visible:ring-2 focus-visible:ring-accent-blue disabled:opacity-40"
                       ><span className="h-2 w-2 rounded-full bg-accent-blue" /></button>
                     ))}
-                  </div>
+                  </div>}
 
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    <label className="space-y-1 text-[10px] font-medium text-text-secondary">In · seconds
-                      <input aria-label="Selection in seconds" type="number" min="0" max={sourceOut - minimumRange} step="0.001" value={sourceIn}
-                        onChange={event => setSourceIn(Number(event.target.value))} disabled={importing}
-                        className="h-10 w-full rounded-lg border border-border bg-bg-secondary px-3 text-base text-text-primary outline-none focus:border-accent-blue/60 disabled:opacity-50 sm:text-[13px]" />
-                    </label>
-                    <label className="space-y-1 text-[10px] font-medium text-text-secondary">Out · seconds
-                      <input aria-label="Selection out seconds" type="number" min={sourceIn + minimumRange} max={duration} step="0.001" value={sourceOut}
-                        onChange={event => setSourceOut(Number(event.target.value))} disabled={importing}
-                        className="h-10 w-full rounded-lg border border-border bg-bg-secondary px-3 text-base text-text-primary outline-none focus:border-accent-blue/60 disabled:opacity-50 sm:text-[13px]" />
-                    </label>
-                  </div>
+                  {isVideoPreview ? (
+                    <div className="space-y-1">
+                      {quickRanges}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[10px] text-text-muted">Scrub the filmstrip. Drag the handles to trim.</p>
+                        <button type="button" className={rangeButtonClass}
+                          disabled={importing || (!filmstripView && !canZoom)} onClick={toggleFilmstripZoom}>
+                          {filmstripView ? 'Show full timeline' : 'Zoom to selection'}
+                        </button>
+                      </div>
+                      <details>
+                        <summary className="w-fit cursor-pointer py-2 text-[11px] font-medium text-text-secondary hover:text-text-primary">Exact times</summary>
+                        {exactTimes}
+                      </details>
+                    </div>
+                  ) : exactTimes}
                   {!rangeValid && <p role="alert" className="text-[10px] text-red-300">Choose an in and out time inside the source, with at least 0.05 seconds selected (or the full source if it is shorter).</p>}
                 </div>
               </div>

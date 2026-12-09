@@ -347,8 +347,11 @@ export function OmniReferenceSection({
     finally { setUploading(false) }
   }
 
-  const addCharacter = (character: SavedOmniCharacter) => {
-    const current = currentReferences()
+  const addCharacter = (character: SavedOmniCharacter, replaceId?: string) => {
+    const current = [...currentReferences()]
+    const insertAt = replaceId == null ? current.length : current.findIndex(reference => reference.id === replaceId)
+    if (insertAt < 0) return false
+    if (replaceId != null) current.splice(insertAt, 1)
     const currentCharacterReferences = current.filter(
       reference => reference.library_character_id === character.id && reference.image_intent !== 'object',
     )
@@ -386,8 +389,9 @@ export function OmniReferenceSection({
         has_audio: true,
       })
     }
-    if (additions.length === 0) return
-    const counts = referenceCounts([...current, ...additions])
+    if (additions.length === 0) return true
+    current.splice(insertAt, 0, ...additions)
+    const counts = referenceCounts(current)
     if (
       counts.total > limits.total
       || counts.image > limits.image
@@ -395,10 +399,11 @@ export function OmniReferenceSection({
       || counts.audio > limits.audio
     ) {
       setError(`Adding ${characterDisplayName(character.name)} would exceed this model's Omni reference limits.`)
-      return
+      return false
     }
     setError('')
-    update([...current, ...additions])
+    update(current)
+    return true
   }
 
   const saveCharacter = async () => {
@@ -725,7 +730,8 @@ export function OmniReferenceSection({
         </label>
         {reference.type !== 'image' && <MediaUrlImportButton kind={reference.type}
           label={labels[index] + ' replacement'} disabled={disabled || uploading}
-          onAsset={asset => replaceReference(reference, asset)} />}
+          onAsset={asset => replaceReference(reference, asset)}
+          onCharacter={character => addCharacter(character, reference.id)} />}
         {reference.type === 'video' && <>
           <label className="inline-flex min-h-8 cursor-pointer items-center hover:text-text-primary focus-within:underline">
             {reference.audio_path ? 'Replace audio' : 'Attach audio'}
@@ -845,7 +851,7 @@ export function OmniReferenceSection({
                     />
                   </label>
                   <MediaUrlImportButton kind="video" label="character reference video"
-                    disabled={disabled || savingCharacter} onFile={setCharacterVisual} />
+                    disabled={disabled || savingCharacter} onFile={setCharacterVisual} onCharacter={addCharacter} />
                 </div>
                 <div className="flex items-center gap-1.5">
                   <label className="min-w-0 flex-1 rounded border border-dashed border-border px-2 py-1.5 text-[9px] text-text-secondary cursor-pointer hover:border-border-light">
@@ -944,7 +950,7 @@ export function OmniReferenceSection({
             {canAddMore && rowIndex === referenceRows.length - 1 && <MediaAddTile disabled={disabled} busy={uploading} hint="Image, video or audio" onFiles={files => void addFiles(files)}
               urlImport={(canImportAudio || canImportVideo) && <MediaUrlImportButton label="reference"
                 kind={canImportAudio && canImportVideo ? 'any' : canImportAudio ? 'audio' : 'video'}
-                disabled={disabled || uploading} onAsset={asset => addFiles([asset])} />} />}
+                disabled={disabled || uploading} onAsset={asset => addFiles([asset])} onCharacter={addCharacter} />} />}
             {editedItem && <div id={editorId} role="group" aria-label={`${itemTitle(editedItem)} reference settings`}
               onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeEditor() } }}
               className="relative col-span-3 min-w-0 rounded-xl border border-accent-blue/40 bg-bg-tertiary p-2.5">

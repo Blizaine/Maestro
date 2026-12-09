@@ -14,6 +14,7 @@ type Props = {
   workspace?: string
   actionLabel?: string
   secondaryAction?: WebMediaAction
+  onCharacter?: WebMediaAction['applyCharacter']
 } & (
   | { onFile: FileReceiver; onAsset?: never }
   | { onAsset: WebMediaAction['apply']; onFile?: never }
@@ -21,7 +22,7 @@ type Props = {
 
 /** Place beside native uploads so each URL opens with the correct destination. */
 export function MediaUrlImportButton({
-  label, kind = 'any', className, disabled, workspace, actionLabel = 'Use clip', secondaryAction, onFile, onAsset,
+  label, kind = 'any', className, disabled, workspace, actionLabel = 'Use clip', secondaryAction, onFile, onAsset, onCharacter,
 }: Props) {
   const [destinationWorkspace, setDestinationWorkspace] = useState<string | null>(null)
   const title = label ? 'Import ' + label + ' from URL' : 'Import from URL'
@@ -36,7 +37,7 @@ export function MediaUrlImportButton({
       <Link2 size={15} aria-hidden="true" />
     </button>
     {destinationWorkspace && <MediaUrlImportDialog workspace={destinationWorkspace} kind={kind} destination={label}
-      action={{ label: actionLabel, apply: async asset => {
+      action={{ label: actionLabel, applyCharacter: onCharacter, apply: async asset => {
         if (onFile) return onFile(await webMediaFile(asset))
         return onAsset?.(asset)
       } }}

@@ -247,6 +247,12 @@ jobs:
           node tests/ui/pika_flex_duration.cjs
           node tests/ui/workflow_menu_position.cjs
           node tests/ui/studio_explicit_aspect.cjs
+      - name: Install FFmpeg for web media fixtures
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
       - name: Web media import UI regressions
         env:
           MAESTRO_PLAYWRIGHT: ${{ github.workspace }}/ui/node_modules/playwright
