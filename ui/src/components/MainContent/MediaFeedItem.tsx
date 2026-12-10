@@ -2,11 +2,12 @@ import { outputIdentity } from '../../lib/galleryIdentity'
 import { directorGalleryGroupKey } from '../../lib/directorGalleryGroups'
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import { Pencil, RefreshCw, Copy, Trash2, Check, Combine, Loader2, Heart, ArrowLeftToLine, Download, FolderInput, Scissors, FastForward, BookMarked, Info, ChevronDown, ChevronUp, MoreHorizontal, ScanFace, Maximize2, Columns2 } from 'lucide-react'
+import { Pencil, RefreshCw, Copy, Trash2, Check, Combine, Loader2, Heart, ArrowLeftToLine, Download, FolderInput, Scissors, FastForward, BookMarked, Info, ChevronDown, ChevronUp, MoreHorizontal, ScanFace, Maximize2, Columns2, WandSparkles } from 'lucide-react'
 import { SaveRecipeDialog } from '../Recipes/SaveRecipeDialog'
 import { FaceRefinerDialog } from '../Characters/FaceRefiner'
 import { MediaTrimDialog } from '../shared/MediaTrimDialog'
 import { useStore } from '../../stores/useStore'
+import { readStudioImageEditReceipt, useStudioImageEdit } from '../../stores/useStudioImageEdit'
 import { isKreaIdentityEdit, normalizeKreaIdentitySettings } from '../../lib/kreaIdentityControls'
 import { getUploadUrl, fetchOutputMetadata, getFileUrl, moveOutput, uploadImage } from '../../api/client'
 import { requestOpenComfyUIWorkflow, type ComfyUIScalar } from '../../api/comfyui'
@@ -1110,6 +1111,23 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
                   onClick={() => { setShowActionMenu(false); onOpenViewer(file, {compare: true}) }}
                   className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-text-secondary hover:bg-bg-hover hover:text-text-primary">
                   <Columns2 size={14} className="text-accent-blue" /><span>Compare images</span>
+                </button>
+              )}
+              {file.type === 'image' && (
+                <button type="button" role="menuitem" onClick={async () => {
+                  setShowActionMenu(false)
+                  const asset = { id: file.url, url: file.url, label: file.name }
+                  const edit = useStudioImageEdit.getState()
+                  const studio = useStore.getState()
+                  const editMeta = meta ?? await fetchOutputMetadata(file.name, file.workspace ?? studio.activeWorkspace).catch(() => null)
+                  const receipt = readStudioImageEditReceipt((editMeta?.params as Record<string, unknown> | undefined)?._studio_image_edit)
+                  studio.setSidebarMode('studio')
+                  studio.setStudioImageWorkflow('image_edit')
+                  studio.setSidebarOpen(false)
+                  if (receipt) edit.reopen(receipt, asset)
+                  else edit.begin(asset)
+                }} className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-text-secondary hover:bg-bg-hover hover:text-text-primary">
+                  <WandSparkles size={14} className="text-accent-blue" /><span>Edit Image</span>
                 </button>
               )}
               {file.type === 'video' && (

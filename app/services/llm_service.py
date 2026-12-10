@@ -3733,6 +3733,7 @@ def enhance_prompt(
         prompt = normalize_h3_dialogue_tags(prompt)
     is_flux3_image = mode == "image" and (model_type or "").lower().startswith("flux3")
     from services.enhance_guides import (
+        is_ideogram46_image_model,
         is_ideogram4_image_model,
         is_ming_image_design_model,
         is_minimax_h3_image_model,
@@ -3740,11 +3741,19 @@ def enhance_prompt(
     is_minimax_h3_image = mode == "image" and is_minimax_h3_image_model(model_type or "")
     is_ming_image = mode == "image" and is_ming_image_design_model(model_type)
     is_ideogram4_image = mode == "image" and is_ideogram4_image_model(model_type)
+    ideogram46_mode = ("edit" if image_paths else "generate") if (
+        mode == "image" and is_ideogram46_image_model(model_type)
+    ) else None
+    if ideogram46_mode and prompt.lstrip().startswith(("{", "```")):
+        from models.ideogram46.runtime import clean_prompt
+
+        # Explicit layouts and instructions already express the author's intent.
+        return clean_prompt(prompt, mode=ideogram46_mode)
     from services.enhance_guides import moss_image_enhancement_kind
     moss_enhancement_kind = moss_image_enhancement_kind(model_type or "", mode)
     is_moss_image_edit = moss_enhancement_kind == "edit"
     is_moss_image = moss_enhancement_kind == "layout"
-    if is_moss_image or is_moss_image_edit or is_minimax_h3_image or is_ming_image or is_ideogram4_image:
+    if is_moss_image or is_moss_image_edit or is_minimax_h3_image or is_ming_image or is_ideogram4_image or ideogram46_mode:
         # These models have native image-writing guides. A dedicated raw
         # enhancer bypasses those guides, so use the shared guided enhancer.
         raw_enhancer_mode = False
@@ -4099,6 +4108,8 @@ def enhance_prompt(
         user_prompt = f"Selected Ming Image canvas: {resolution}.\n\n{user_prompt}"
     elif is_ideogram4_image and resolution:
         user_prompt = f"Selected Ideogram 4 canvas: {resolution}.\n\n{user_prompt}"
+    elif ideogram46_mode == "generate" and resolution:
+        user_prompt = f"Selected Ideogram 4.6 canvas: {resolution}.\n\n{user_prompt}"
     if audio_driven:
         user_prompt = (
             f"Duration: {duration_seconds or 'the supplied audio duration'} seconds. "
@@ -4407,7 +4418,7 @@ def enhance_prompt(
             effective_max_tokens = max(effective_max_tokens, 4096)
     if window_count and window_count > 1:
         effective_max_tokens = max(max_new_tokens, window_count * 300 + 256)
-    if is_ideogram4_image:
+    if is_ideogram4_image or ideogram46_mode:
         effective_max_tokens = max(effective_max_tokens, 2048)
     if is_h3_ref2va:
         effective_max_tokens = max(effective_max_tokens, 1200)
@@ -4599,6 +4610,22 @@ def enhance_prompt(
             # Punctuation inside JSON strings and repeated layer keys are data.
             return layout
 
+    if ideogram46_mode:
+        from models.ideogram46.runtime import clean_prompt
+        from services.enhancement_diagnostics import record_advisory
+
+        candidate = str(result or "").strip()
+        fence = _re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", candidate, flags=_re.DOTALL | _re.IGNORECASE)
+        if fence:
+            candidate = fence.group(1).strip()
+        try:
+            if not candidate.startswith("{"):
+                raise ValueError("The writer returned prose instead of an Ideogram 4.6 caption.")
+            return clean_prompt(candidate, mode=ideogram46_mode)
+        except ValueError as error:
+            record_advisory("ideogram46_plain_prompt_fallback", {"message": str(error)})
+            return prompt
+
     if is_ideogram4_image:
         from models.ideogram4.prompting import clean_ideogram4_writer_caption
 
@@ -4701,6 +4728,7 @@ def enhance_prompt(
             require_existing_tags=not adaptive_scripted_dialogue,
         )
     if is_h3_ref2va and result:
+        result = _discard_repeated_h3_ref2va_draft(result)
         # Reference ownership is data, not prose. Preserve the LLM's creative
         # timeline while replacing its fallible numbering with the exact UI
         # inventory and correcting explicit dialogue to the mapped speaker.
@@ -4830,6 +4858,8 @@ def enhance_prompt(
             )
             retry = repair_text(retry)
             retry = _clean_enhance_output(retry, preserve_structure=True) if retry else ""
+            if is_h3_ref2va and retry:
+                retry = _discard_repeated_h3_ref2va_draft(retry)
             if planning_style == "adaptive" and retry and not audio_driven:
                 retry = _fit_adaptive_dialogue(prompt, retry, duration_seconds, generate)
             if is_h3_context_ir and retry:
@@ -5593,7 +5623,14 @@ def _extract_h3_source_dialogue_entries(
     first from stealing a line spoken first by another character.
     """
     import re
-    from models.minimax_h3.speakers import is_h3_spoken_quote
+    from models.minimax_h3.speakers import (
+        _ref2va_alias_values,
+        _resolve_ref2va_dialogue_owner_name,
+        build_ref2va_speaker_aliases,
+        is_ambiguous_ref2va_speaker,
+        is_h3_spoken_quote,
+        resolve_ref2va_dialogue_owners,
+    )
     from services.h3_authored_brief import production_note_spans
     from services.h3_story_ledger import _screenplay_dialogue_spans
 
@@ -5678,19 +5715,12 @@ def _extract_h3_source_dialogue_entries(
         subject for subject in manifest
         if int(subject["index"]) not in scene_subjects
     ]
+    valid_subjects = {int(subject["index"]) for subject in speaker_manifest}
+    subject_aliases = build_ref2va_speaker_aliases(
+        (int(subject["index"]), subject["name"]) for subject in speaker_manifest
+    )
     cast_speakers = _h3_explicit_cast_speakers(source)
     if cast_speakers:
-        from models.minimax_h3.speakers import (
-            _ref2va_alias_values,
-            _resolve_ref2va_dialogue_owner_name,
-            resolve_ref2va_dialogue_owners,
-        )
-
-        valid_subjects = {int(subject["index"]) for subject in speaker_manifest}
-        subject_aliases: dict[str, set[int]] = {}
-        for subject in speaker_manifest:
-            for alias in _ref2va_alias_values({"character_name": subject["name"]}):
-                subject_aliases.setdefault(alias, set()).add(int(subject["index"]))
         cast_by_normalized_name = {
             _h3_ref2va_normalized_name(name): name
             for name in cast_speakers.values()
@@ -5733,23 +5763,21 @@ def _extract_h3_source_dialogue_entries(
             if owner:
                 owner_aliases = _ref2va_alias_values({"character_name": owner})
                 candidates = {
-                    next(iter(subject_aliases[alias]))
+                    subject_aliases[alias]
                     for alias in owner_aliases
-                    if alias in subject_aliases and len(subject_aliases[alias]) == 1
+                    if subject_aliases.get(alias) is not None
                 }
                 if len(candidates) == 1:
                     subject = next(iter(candidates))
-            if subject is None and not owner and valid_subjects:
+            if subject is None and valid_subjects and (
+                not owner or is_ambiguous_ref2va_speaker(owner, subject_aliases)
+            ):
                 # Keep the established strict ambiguity behavior for dialogue
                 # without a source-cast attribution.
                 owners = resolve_ref2va_dialogue_owners(
                     source,
                     [(int(entry["start"]), int(entry["end"]), entry["words"])],
-                    {
-                        alias: next(iter(subjects))
-                        for alias, subjects in subject_aliases.items()
-                        if len(subjects) == 1
-                    },
+                    subject_aliases,
                     valid_subjects,
                 )
                 subject, owner = owners[0]
@@ -5767,24 +5795,10 @@ def _extract_h3_source_dialogue_entries(
             )
             previous_end = max(previous_end, int(entry["end"]))
     elif speaker_manifest:
-        from models.minimax_h3.speakers import (
-            _ref2va_alias_values,
-            resolve_ref2va_dialogue_owners,
-        )
-
-        valid_subjects = {int(subject["index"]) for subject in speaker_manifest}
-        alias_candidates: dict[str, set[int]] = {}
-        for subject in speaker_manifest:
-            for alias in _ref2va_alias_values({"character_name": subject["name"]}):
-                alias_candidates.setdefault(alias, set()).add(int(subject["index"]))
-        aliases = {
-            alias: next(iter(subjects))
-            for alias, subjects in alias_candidates.items() if len(subjects) == 1
-        }
         owners = resolve_ref2va_dialogue_owners(
             source,
             [(int(entry["start"]), int(entry["end"]), entry["words"]) for entry in spans],
-            aliases,
+            subject_aliases,
             valid_subjects,
         )
         vocal_speakers: dict[tuple, int] = {}
@@ -5796,7 +5810,6 @@ def _extract_h3_source_dialogue_entries(
             key = ("subject", subject) if subject is not None else ("name", owner.casefold())
             entry["speaker_id"] = vocal_speakers.setdefault(key, len(vocal_speakers) + 1)
     else:
-        from models.minimax_h3.speakers import _resolve_ref2va_dialogue_owner_name
         vocal_speakers: dict[tuple, int] = {}
         previous_end = 0
         for index, entry in enumerate(spans, start=1):
@@ -8391,9 +8404,13 @@ def _canonicalize_h3_ref2va_dialogue_speakers(
         speaker_id = entry.get("speaker_id")
         if not speaker_id:
             continue
-        words_pattern = _h3_dialogue_words_pattern(entry["words"])
+        source_words = entry["words"]
+        spoken_words = source_words.rstrip(".!?") or source_words
+        # Writers often normalize curly apostrophes or supply end punctuation.
+        # Recognize that presentation change, then restore the literal quote.
+        words_pattern = re.sub(r"['’‘]", "['’‘]", _h3_dialogue_words_pattern(spoken_words))
         match = re.compile(
-            rf"<d>\s*\[[^\]]+\]\s*{words_pattern}\s*</d>",
+            rf"(?P<opening><d>\s*\[[^\]]+\]\s*){words_pattern}[.!?]*\s*</d>",
             flags=re.DOTALL | re.IGNORECASE,
         ).search(text, cursor)
         if not match:
@@ -8424,8 +8441,9 @@ def _canonicalize_h3_ref2va_dialogue_speakers(
                 r"(?:referenced\s+from|from|of)\s+<Audio\s+\d+>",
                 lambda _match: voice, prefix, flags=re.I,
             )
-        text = text[:prefix_start] + prefix + text[match.start():]
-        cursor = prefix_start + len(prefix) + match.end() - match.start()
+        block = f"{match.group('opening')}{source_words}</d>"
+        text = text[:prefix_start] + prefix + block + text[match.end():]
+        cursor = prefix_start + len(prefix) + len(block)
     if _extract_h3_dialogue_blocks(text) and not re.search(
         r"(?i)no other (?:subject|character).{0,80}(?:repeat|echo|mouth|paraphrase)",
         text,
@@ -8714,6 +8732,25 @@ def _h3_voice_binding_contract_satisfied(
 ) -> bool:
     """Compatibility wrapper for the full immutable Omni reference contract."""
     return _h3_ref2va_reference_contract_satisfied(result, reference_context)
+
+
+def _discard_repeated_h3_ref2va_draft(text: str) -> str:
+    """Keep a complete native draft if the writer starts replaying it."""
+    import re
+
+    starts = [match.start() for match in re.finditer(
+        r"(?mi)^[ \t]*subject_definitions[ \t]*:", text,
+    )]
+    if len(starts) < 2:
+        return text
+
+    first, repeated = starts[:2]
+    first_draft = text[:repeated].rstrip()
+    draft_body = first_draft[first:]
+    repeated_body = text[repeated:].rstrip()
+    if draft_body.startswith(repeated_body) and _has_complete_h3_ref2va_structure(first_draft):
+        return first_draft
+    return text
 
 
 def _has_complete_h3_ref2va_structure(text: str) -> bool:

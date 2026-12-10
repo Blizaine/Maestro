@@ -33,6 +33,7 @@ import { VideoWorkflowSelector } from './VideoWorkflowSelector'
 import { ComfyUIEngineControl } from './ComfyUIEngineControl'
 import { ImageWorkflowSelector } from './ImageWorkflowSelector'
 import { ImageWorkflowControls } from './ImageWorkflowControls'
+import { StudioImageEditInputs } from './StudioImageEditInputs'
 import { ControlVideoSection } from './ControlVideoSection'
 import { SidebarHeader } from './SidebarHeader'
 import { CharacterToolbarContext, PromptDock, SidebarLayoutContext } from './SidebarPanels'
@@ -339,8 +340,8 @@ export function Sidebar({ onOpenWorlds, embedded = false }: { onOpenWorlds?: () 
         {isBlend && <BlendControls />}
 
         {/* Image workflows expose only the inputs their native pipeline uses. */}
-        {isImage && <ImageWorkflowControls />}
-        {isImage && (imageWorkflow === 'generate' || !!modelOptions?.image_ref_inpaint) && <ImageRefSection />}
+        {isImage && (imageWorkflow === 'image_edit' ? <StudioImageEditInputs /> : <ImageWorkflowControls />)}
+        {isImage && imageWorkflow !== 'image_edit' && (imageWorkflow === 'generate' || !!modelOptions?.image_ref_inpaint) && <ImageRefSection />}
 
         {/* Video/Image mode: audio controls (soundtrack, control video, etc.).
             In Frames mode (video, image_mode 0) the unified InputsPanel routes

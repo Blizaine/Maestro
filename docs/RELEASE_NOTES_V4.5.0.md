@@ -1,0 +1,58 @@
+# Maestro v4.5.0
+
+Available on **Main and Dev**. Choose **Update** in Maestro's Pinokio launcher.
+
+## Ideogram 4.6 Dev FP8
+
+Generate images locally or edit a source image with text instructions. Choose
+1K, 2K, or 4K presets and use up to ten ordered image references. Use **Layout**
+to position and resize text and object regions and build an editable structured
+caption.
+
+Grant access to the gated model on Hugging Face, then connect that account in
+**Pinokio Settings → Logins → Hugging Face**. Maestro uses the saved sign-in
+and downloads the pinned bundle when you first select **Generate** or
+**Apply Edit**. A manual download is also available in Models settings. The
+weights are covered by Ideogram's non-commercial model agreement.
+[Model access and terms](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-fp8)
+
+## Studio Image Edit
+
+Open an image from the Gallery with **Edit Image**. The sidecar toggles the
+canvas, and the phone layout keeps the drawing tools and **Clear mask** in one
+bottom toolbar.
+
+- Tap a detail to select it. Tap it again to remove it, or tap another detail
+  to add to the mask. Double-tap for an enclosing subject when SAM 3.1 finds one.
+- Drag with Object Select to brush into the mask. Add or exclude points to
+  refine an outline, or use the brush, rectangle and eraser directly.
+- Use **Describe edit** to open the prompt on mobile. The finished image
+  appears on the canvas. Drag the **Before/After** divider, return to your
+  mask, or use the result as the source for another edit.
+- Match the source canvas and preserve pixels outside a region mask when
+  applying a local edit.
+
+## H3 References prompt enhancement
+
+Maestro preserves the original spoken lines, speaker ownership and audio
+settings through enhancement. Names shared by multiple characters require an
+unambiguous cue. Incomplete drafts can recover from the source prompt while
+keeping the original dialogue and reference assignments.
+
+## Features carried forward from v4.4.0
+
+- Import direct media URLs and eligible public YouTube, X, Vimeo and Instagram
+  Reel links into supported media inputs. Preview and trim clips with a filmstrip,
+  choose the saved resolution, extract audio or import the full clip.
+- Save short video trims as characters with optional voice references. The
+  v4.4.0 follow-up can apply a saved character directly to a supported reference
+  slot, including replacing the existing reference in place.
+- Play Gallery audio with a spectrum that moves with playback.
+- Use the experimental Qwen4 35B A3B local writers in Studio and Director.
+  Options include Kitani's GGUF and WanGP Auto and Low VRAM profiles.
+- Give Director a singer count when you know it. The Music Video workflow
+  uses character portraits for identity and scene references for location,
+  preserves authored actions in shot plans, and keeps LTX-2.5 soundtrack cuts
+  aligned through review and rendering.
+
+[v4.4.0 release notes](RELEASE_NOTES_V4.4.0.md) · [Full changelog](../CHANGELOG.md#450--2026-12-09) · [Update history](UPDATE_HISTORY.md)

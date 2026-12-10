@@ -493,6 +493,7 @@ export function AdvancedSettings({ compact = false }: { compact?: boolean }) {
   const audioSubMode = useStore(s => s.audioSubMode)
   const isAudio = generationMode === 'audio'
   const isImage = generationMode === 'image'
+  const isImageEdit = useStore(s => s.generationMode === 'image' && s.studioImageWorkflow === 'image_edit')
   const isSfx = isAudio && audioSubMode === 'sfx'
   const isAudioOnly = modelOptions?.audio_only || isSfx
   const isVideo = generationMode === 'video'
@@ -526,7 +527,7 @@ export function AdvancedSettings({ compact = false }: { compact?: boolean }) {
   const showCacheTuning = !!modelOptions?.first_block_cache && params.skip_steps_cache_type === 'first_block'
   const hasPerformance = showH3Optimizations || showReferenceDetail || showCacheTuning
     || !!modelOptions?.minimax_h3_text_encoder_choices?.length || !!modelOptions?.ltx25_video_vae_choices?.length
-  const hasFinishing = !isAudio && (!isScailEdit || (isH3 && !modelOptions?.audio_only))
+  const hasFinishing = !isImageEdit && !isAudio && (!isScailEdit || (isH3 && !modelOptions?.audio_only))
   const isYue2 = params.model_type === 'yue2'
   const isKreaImageEdit = isImage && isKreaIdentityEdit({
     model_type: params.model_type,

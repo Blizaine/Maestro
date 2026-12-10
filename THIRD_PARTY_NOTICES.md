@@ -306,3 +306,13 @@ Web media import fetches the pinned standalone yt-dlp tool from its official
 release. Maestro checks the SHA-256 before first use.
 [yt-dlp source and license](https://github.com/yt-dlp/yt-dlp/blob/2026.11.23/LICENSE) ·
 [yt-dlp release](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23)
+
+## Ideogram 4.6 Dev FP8
+
+The [Ideogram 4.6 runtime provenance](app/models/ideogram46/UPSTREAM_SOURCE.md)
+records the pinned upstream source and Maestro adaptations. The vendored code
+retains its [Apache 2.0 license](app/models/ideogram46/vendor/LICENSE.md).
+The separate [official FP8 weights](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-fp8)
+require publisher approval and follow the
+[Ideogram 4.6 Non-Commercial Model Agreement](https://ideogram.ai/legal/non-commercial-model-agreement/).
+Maestro downloads those weights when an approved account first uses or installs the model.

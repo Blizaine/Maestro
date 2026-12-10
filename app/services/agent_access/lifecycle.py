@@ -28,7 +28,7 @@ _ENGINE_SCRIPTS = ("start.js", "start_sol.js", "start_classic.js")
 _STARTABLE_SCRIPTS = frozenset((*_ENGINE_SCRIPTS, "update.js", "agent_access.js"))
 _MAINTENANCE_SCRIPTS = frozenset({
     "install.js", "update.js", "reset.js", "sol_install.js", "sam_install.js",
-    "torch.js", "huggingface_login.js",
+    "torch.js",
 })
 _KNOWN_AUXILIARY_SCRIPTS = _MAINTENANCE_SCRIPTS | {"agent_access.js"}
 _ALLOWED_APP_NAMES = frozenset({"maestro", "maestro-dev", "maestro-main", "maestro.git", "maestro.git-dev", "maestro.git-main"})

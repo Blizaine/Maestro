@@ -66,6 +66,7 @@ export interface ModelDef {
   supports_image_edit?: boolean
   /** Uses concise natural-language edit instructions with ordered references. */
   supports_instruction_image_edit?: boolean
+  supports_image_edit_workspace?: boolean
   requires_image_reference?: boolean
   supports_image_inpaint?: boolean
   supports_image_outpaint?: boolean
@@ -1106,6 +1107,7 @@ export type StudioVideoCreateRoute = 'auto' | StudioVideoEffectiveCreateRoute
 /** User-facing Studio Image workflow. */
 export type StudioImageWorkflow =
   | 'generate'
+  | 'image_edit'
   | 'inpaint'
   | 'outpaint'
   | 'upscale'

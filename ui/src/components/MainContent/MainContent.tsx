@@ -1,16 +1,19 @@
 import { outputIdentity } from '../../lib/galleryIdentity'
 import { isDirectorRenderChild } from '../../lib/directorJobs'
 import { useRef, useCallback, useState, useEffect, useLayoutEffect, useMemo, type JSX } from 'react'
+import { flushSync } from 'react-dom'
 import { Film, Play, Square, FolderOpen, Plus, Check, Loader2, X, BookMarked, Upload, Trash2, ChevronDown, ChevronUp, Maximize2, PanelRightOpen, PanelRightClose } from 'lucide-react'
 import { TabFilter } from './TabFilter'
 import { ThumbnailGallery } from './ThumbnailGallery'
 import { MediaFeedItem } from './MediaFeedItem'
+import { ImageEditWorkspace } from './ImageEditWorkspace'
 import { GalleryViewer, type GalleryImageChoice } from './GalleryViewer'
 import { GenerationPreview } from './GenerationPreview'
 import { JobSettingsDetails } from './JobSettingsDetails'
 import { GlobalQueuePopover } from '../GlobalQueuePopover'
 import { ComfyUIWorkflowDialogHost } from '../Sidebar/ComfyUIWorkflowDialog'
 import { useStore } from '../../stores/useStore'
+import { activeImageEditSession, useStudioImageEdit } from '../../stores/useStudioImageEdit'
 import { useIsMobileSidecar } from '../../lib/useIsMobile'
 import { captureGallerySourceImages } from '../../lib/galleryInputs'
 import { createGalleryViewerSurface } from '../../lib/galleryFullscreen'
@@ -647,6 +650,14 @@ export function MainContent() {
   const directorJob = directorChildren.find(job => job.status === 'running') ?? directorChildren[0] ?? null
   const isEnhancing = useStore(s => s.isEnhancing)
   const generationMode = useStore(s => s.generationMode)
+  const isImageEdit = useStore(s => s.generationMode === 'image' && s.studioImageWorkflow === 'image_edit')
+  const imageEdit = useStudioImageEdit(activeImageEditSession)
+  const editMask = useStudioImageEdit(s => s.mask)
+  const showingEditGallery = useStudioImageEdit(s => s.showGallery)
+  const editSource = imageEdit?.versions.find(asset => asset.id === imageEdit.sourceId)
+  const editCanvasOpen = isImageEdit && !!editSource && !showingEditGallery
+  const editResult = editSource && imageEdit?.versions.filter(asset => asset.parentId === editSource.id).at(-1)
+  const editJob = jobs.find(job => job.id === imageEdit?.lastJobId)
   const stopGeneration = useStore(s => s.stopGeneration)
   const dismissJob = useStore(s => s.dismissJob)
   const activeIndex = useStore(s => s.selectedOutput)
@@ -1087,17 +1098,17 @@ export function MainContent() {
   return (
     <main className="flex-1 flex flex-col min-h-0 min-w-0 h-full overflow-hidden">
       <ComfyUIWorkflowDialogHost />
-      {/* Top bar */}
-      <div className="px-2 md:px-6 py-2 md:py-3 border-b border-border flex items-center justify-between gap-2">
-        <TabFilter />
+      {/* The compact edit canvas has its own toolbar. */}
+      <div hidden={isMobile && editCanvasOpen} className="px-2 md:px-6 py-2 md:py-3 border-b border-border flex items-center justify-between gap-2">
+        {editCanvasOpen ? <div className="px-1 text-sm font-medium text-text-primary">Image Edit</div> : <TabFilter />}
         <div className="flex items-center gap-2 shrink-0">
-          <div className="hidden text-xs text-text-muted xl:block">
+          {!editCanvasOpen && <div className="hidden text-xs text-text-muted xl:block">
             {outputsTotal > rootOutputsLoaded
               ? `${rootOutputsLoaded} / ${outputsTotal} outputs`
               : `${outputsTotal} ${outputsTotal === 1 ? 'output' : 'outputs'}`}
             {outputs.length > rootOutputsLoaded && ` · ${outputs.length - rootOutputsLoaded} expanded`}
-          </div>
-          <button type="button" aria-label="Open full-screen gallery" title="Open full-screen gallery"
+          </div>}
+          {!editCanvasOpen && <button type="button" aria-label="Open full-screen gallery" title="Open full-screen gallery"
             disabled={!outputs.some(file => file.type !== 'audio')}
             onClick={() => {
               const selected = outputs[activeIndex]
@@ -1106,10 +1117,10 @@ export function MainContent() {
             }}
             className="rounded-lg p-1.5 text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:opacity-35">
             <Maximize2 size={16} />
-          </button>
+          </button>}
           <WorkspaceSelector />
           {!isMobile && <GlobalQueuePopover />}
-          {(outputs.length > 0 || outputsLoading) && (
+          {!editCanvasOpen && (outputs.length > 0 || outputsLoading) && (
             <button
               type="button"
               aria-label={thumbnailsOpen ? 'Hide thumbnails' : 'Show thumbnails'}
@@ -1129,11 +1140,49 @@ export function MainContent() {
 
       {/* Content area: feed + thumbnails */}
       <div data-testid="gallery-content" className="flex-1 min-h-0 flex flex-row gap-0 overflow-hidden relative">
+        {isImageEdit && (
+          <div id="studio-image-edit-canvas" hidden={!editCanvasOpen}
+            className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto">
+            {editSource && <>
+              {editJob && ['queued', 'running', 'failed', 'cancelled'].includes(editJob.status) && (
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2 text-xs text-text-secondary" role="status">
+                  <span>{editJob.error || editJob.phase || editJob.message || (editJob.status === 'queued' ? 'Edit queued' : 'Applying edit…')}</span>
+                  <button type="button" className="text-accent-blue hover:underline"
+                    onClick={() => useStudioImageEdit.getState().setShowGallery(true)}>View job in Gallery</button>
+                </div>
+              )}
+              <ImageEditWorkspace
+                key={editSource.id}
+                source={editSource}
+                result={editResult}
+                versions={imageEdit?.versions.map(asset => ({ ...asset, isBase: asset.id === editSource.id })) ?? []}
+                compact={isMobile && editCanvasOpen}
+                onShowGallery={() => useStudioImageEdit.getState().setShowGallery(true)}
+                onDescribeEdit={() => {
+                  flushSync(() => useStore.getState().setSidebarOpen(true))
+                  document.querySelector<HTMLTextAreaElement>('aside.maestro-sidebar textarea.studio-prompt-textarea')?.focus()
+                }}
+                onChooseVersion={id => useStudioImageEdit.getState().useVersion(id)}
+                onUseResult={() => { if (editResult) useStudioImageEdit.getState().useVersion(editResult.id) }}
+                onMaskPendingChange={pending => {
+                  const edit = useStudioImageEdit.getState()
+                  if (activeImageEditSession(edit)?.sourceId === editSource.id) edit.setMaskPending(pending)
+                }}
+                onMaskChange={mask => {
+                  const edit = useStudioImageEdit.getState()
+                  if (activeImageEditSession(edit)?.sourceId === editSource.id) edit.setMask(mask)
+                }}
+                maskFile={editMask instanceof File ? editMask : undefined}
+                maskUrl={editMask instanceof File ? undefined : editMask?.url}
+              />
+            </>}
+          </div>
+        )}
         {/* Scrollable media feed */}
         <div
           ref={feedRef}
           data-testid="gallery-feed"
-          className="flex-1 min-w-0 overflow-y-auto p-3 md:p-4"
+          className={`flex-1 min-w-0 overflow-y-auto p-3 md:p-4${editCanvasOpen ? ' hidden' : ''}`}
           style={{ overflowAnchor: 'none' }}
           onScroll={handleFeedScroll}
           onWheelCapture={releaseNavigationTarget}
@@ -1226,12 +1275,12 @@ export function MainContent() {
         </div>
 
         {/* Thumbnail sidebar */}
-        <ThumbnailGallery
+        {!editCanvasOpen && <ThumbnailGallery
           activeIndex={activeIndex}
           onThumbnailClick={handleThumbnailClick}
           open={thumbnailsOpen}
           onClose={() => setThumbnailsOpen(false)}
-        />
+        />}
       </div>
       {viewerSession && (
         <GalleryViewer key={viewerSession.id}

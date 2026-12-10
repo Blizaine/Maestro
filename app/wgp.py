@@ -1429,7 +1429,7 @@ def validate_settings(state, model_type, single_prompt, inputs):
         "video_guide": video_guide,
         "image_guide": image_guide,
         "video_mask": video_mask,
-        "image_mask": image_mask,
+        "image_mask": inputs["image_mask"] if model_def.get("ideogram46") and image_refs else image_mask,
         "custom_guide": custom_guide,
         "video_source": video_source,
         "frames_positions": frames_positions,
@@ -2256,6 +2256,7 @@ family_handlers.extend([
     "models.abot_world.iris_handler",
     "models.lingbot_map2.lingbot_handler",
     "models.ideogram4.ideogram4_handler",
+    "models.ideogram46.ideogram46_handler",
     "models.magi2.magi2_handler",
     "models.ming_image.ming_handler",
     "models.sensenova_u1.sensenova_u1_handler",
@@ -4701,6 +4702,12 @@ def load_models(model_type, override_profile = -1, output_type="video", preview_
         apply_int8_kernel_setting(server_config.get("int8_kernels", "triton"))
     base_model_type = get_base_model_type(model_type)
     model_def = get_runtime_model_def(model_type, model_kwargs)
+    if model_def.get("ideogram46"):
+        from models.ideogram46.bundle import download_bundle
+
+        # Download the pinned sharded bundle on first use. The Settings
+        # download action shares this helper and its lock.
+        download_bundle()
     save_quantized = args.save_quantized and model_def != None
     model_filename = get_model_filename(model_type=model_type, quantization= "" if save_quantized else transformer_quantization, dtype_policy = transformer_dtype_policy) 
     if "URLs2" in model_def:
@@ -8533,6 +8540,18 @@ def generate_video(
         batch_size = 1
     temp_filenames_list = []
 
+    ideogram46_region_mask = None
+    if model_def.get("ideogram46"):
+        ideogram46_region_mask = image_mask
+        image_mask = None
+        if image_refs:
+            image_output_codec = "png"
+        if ideogram46_region_mask is not None or (image_refs and (custom_settings or {}).get("ideogram46_match_source")):
+            # Finishing runs after the model composites the protected source.
+            # Keep the source canvas and its preserved pixels exact.
+            spatial_upsampling = temporal_upsampling = ""
+            film_grain_intensity = 0
+
     if image_guide is not None and isinstance(image_guide, Image.Image):
         video_guide = image_guide
         image_guide = None
@@ -8699,19 +8718,24 @@ def generate_video(
         _needs_download = False
         try:
             _model_def = get_model_def(model_type)
-            _save_quantized = args.save_quantized and _model_def is not None
-            _primary_filename = get_model_filename(
-                model_type=model_type,
-                quantization="" if _save_quantized else transformer_quantization,
-                dtype_policy=transformer_dtype_policy,
-            )
-            if _primary_filename and len(_primary_filename) > 0:
-                _local = get_compatible_local_model_filename(
-                    _primary_filename,
-                    model_type,
-                    file_type=0,
+            if _model_def and _model_def.get("ideogram46"):
+                from models.ideogram46.bundle import is_bundle_ready
+
+                _needs_download = not is_bundle_ready()
+            else:
+                _save_quantized = args.save_quantized and _model_def is not None
+                _primary_filename = get_model_filename(
+                    model_type=model_type,
+                    quantization="" if _save_quantized else transformer_quantization,
+                    dtype_policy=transformer_dtype_policy,
                 )
-                _needs_download = (_local is None)
+                if _primary_filename and len(_primary_filename) > 0:
+                    _local = get_compatible_local_model_filename(
+                        _primary_filename,
+                        model_type,
+                        file_type=0,
+                    )
+                    _needs_download = (_local is None)
         except Exception:
             pass  # never let a UX-only check block generation
         if _needs_download:
@@ -10622,6 +10646,8 @@ def generate_video(
                     face_arc_embeds = face_arc_embeds,
                     custom_settings=custom_settings_for_model,
                     **world_generate_kwargs,
+                    **({"ideogram46_region_mask": ideogram46_region_mask}
+                       if model_def.get("ideogram46") else {}),
                     **({"minimax_h3_extended_duration": minimax_h3_extended_duration}
                        if str(model_def.get("architecture") or "").startswith("minimax_h3") else {}),
                     **({"minimax_h3_experimental_loras": minimax_h3_experimental_loras}

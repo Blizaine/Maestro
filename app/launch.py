@@ -199,8 +199,8 @@ for _checkpoint_change in _checkpoint_quarantine_changes:
 # that path but only catches FileNotFoundError — if the path exists in an
 # unreadable state (e.g. a directory placeholder before any login), the
 # read raises PermissionError and crashes the very first model download,
-# even though ALL of Maestro's default models live on PUBLIC repos that
-# need no auth. Neutralize a broken token path so downloads fall back to
+# even for public models that can download anonymously. Neutralize a
+# broken token path so those downloads fall back to
 # anonymous; a real token (user ran Pinokio's hf.login) stays untouched,
 # so gated models + higher HF rate limits keep working.
 _hf_token_path = os.environ.get("HF_TOKEN_PATH")
@@ -1057,6 +1057,10 @@ def _check_model_downloaded(model_type: str) -> bool:
         model_def = wgp.get_model_def(model_type)
         if model_def is None:
             return False
+        if model_def.get("ideogram46"):
+            from models.ideogram46.bundle import is_bundle_ready
+
+            return is_bundle_ready()
         groups = _model_weight_groups(model_type)
         if not groups:
             return False
@@ -1186,6 +1190,7 @@ def list_models():
             # native capabilities instead of name/architecture heuristics.
             "supports_image_edit": bool(md.get("image_ref_choices")),
             "supports_instruction_image_edit": bool(md.get("instruction_image_edit") or md.get("moss_edit")),
+            "supports_image_edit_workspace": bool(md.get("ideogram46")),
             "requires_image_reference": _requires_image_reference(md),
             "supports_image_inpaint": bool(md.get("inpaint_support", False)),
             "supports_image_outpaint": bool(
@@ -1286,7 +1291,7 @@ def _normalize_studio_preferences(values, current=None):
             "film_grain", "animate", "avatar",
         },
         "studio_image_workflow": {
-            "generate", "inpaint", "outpaint", "upscale",
+            "generate", "image_edit", "inpaint", "outpaint", "upscale",
         },
         "audio_sub_mode": {"speech", "music", "sfx", "mixer", "revoice"},
     }
@@ -1464,7 +1469,7 @@ def _normalize_model_visibility_overrides(values):
         "video:frames", "video:references", "video:avatar", "video:extend",
         "video:blend", "video:animate", "video:retake", "video:prompt_edit",
         "video:outpaint", "video:repaint", "video:recast", "video:inpaint",
-        "image:generate", "image:inpaint", "image:outpaint",
+        "image:generate", "image:image_edit", "image:inpaint", "image:outpaint",
         "audio:speech", "audio:music", "audio:sfx",
     }
     normalized = {}
@@ -1692,8 +1697,13 @@ def delete_model(model_type: str):
     # this entry owns — a finetune's delete removes its modules but leaves a
     # shared base transformer for the base model's own delete button.
     filenames = []
-    for group in _model_weight_groups(model_type, owned_only=True):
-        filenames.extend(_variant_group_filenames(group, model_type=model_type))
+    if md.get("ideogram46"):
+        from models.ideogram46.bundle import bundle_asset_paths
+
+        filenames = [str(path) for path in bundle_asset_paths()]
+    else:
+        for group in _model_weight_groups(model_type, owned_only=True):
+            filenames.extend(_variant_group_filenames(group, model_type=model_type))
     deleted = []
     skipped_linked = []
     errors = []
@@ -1735,6 +1745,11 @@ def _download_model_files(model_type: str):
     (wgp.py:4041-4143) — keep the two in sync.
     """
     model_def = wgp.get_model_def(model_type)
+    if model_def.get("ideogram46"):
+        from models.ideogram46.bundle import download_bundle
+
+        download_bundle()
+        return
     quantization = wgp.transformer_quantization
     dtype_policy = wgp.transformer_dtype_policy
     transformer_dtype = wgp.get_transformer_dtype(model_type, dtype_policy)
@@ -10274,6 +10289,7 @@ async def _llm_enhance_prompt_payload(body: dict):
         model_type.lower().startswith("flux3") and generation_mode == "image"
     )
     from services.enhance_guides import (
+        is_ideogram46_image_model,
         is_ideogram4_image_model,
         is_ming_image_design_model,
         is_minimax_h3_image_model,
@@ -10282,6 +10298,7 @@ async def _llm_enhance_prompt_payload(body: dict):
     needs_h3_image_guide = generation_mode == "image" and is_minimax_h3_image_model(model_type)
     needs_ming_image_guide = generation_mode == "image" and is_ming_image_design_model(model_type)
     needs_ideogram4_guide = generation_mode == "image" and is_ideogram4_image_model(model_type)
+    needs_ideogram46_guide = generation_mode == "image" and is_ideogram46_image_model(model_type)
     moss_enhancement_kind = moss_image_enhancement_kind(model_type, generation_mode)
     needs_moss_image_guide = moss_enhancement_kind == "layout"
     needs_moss_image_edit_guide = moss_enhancement_kind == "edit"
@@ -10314,6 +10331,7 @@ async def _llm_enhance_prompt_payload(body: dict):
         and not needs_h3_image_guide
         and not needs_ming_image_guide
         and not needs_ideogram4_guide
+        and not needs_ideogram46_guide
         and not needs_moss_image_guide
         and not needs_moss_image_edit_guide
         and not needs_speech_writer
@@ -10348,6 +10366,8 @@ async def _llm_enhance_prompt_payload(body: dict):
             print("[Enhance] Ming Image preserves its native structured layout through Maestro's writer")
         elif needs_ideogram4_guide:
             print("[Enhance] Ideogram 4 uses a validated JSON layout through Maestro's writer")
+        elif needs_ideogram46_guide:
+            print("[Enhance] Ideogram 4.6 uses its native edit and layout captions")
         elif needs_moss_image_guide:
             print("[Enhance] MOSS Image uses native captions and centered-pixel layouts; using Maestro's model-specific LLM guide")
         elif needs_moss_image_edit_guide:
@@ -12541,6 +12561,12 @@ async def _prepare_generation_submission(
         from models.ideogram4.ideogram4_handler import family_handler as ideogram4_handler
 
         error = ideogram4_handler.validate_generative_settings(body["model_type"], _generation_model_def, body)
+        if error:
+            raise HTTPException(status_code=400, detail=error)
+    if _generation_model_def.get("ideogram46"):
+        from models.ideogram46.ideogram46_handler import family_handler as ideogram46_handler
+
+        error = ideogram46_handler.validate_generative_settings(body["model_type"], _generation_model_def, body)
         if error:
             raise HTTPException(status_code=400, detail=error)
     try:
@@ -32396,6 +32422,39 @@ def _resolve_gallery_media_file(filename: str, workspace: str = "") -> str:
     if filepath and os.path.isfile(filepath):
         return filepath
     raise HTTPException(status_code=404, detail="File not found")
+
+
+@api.post("/api/v1/image-edit/segment")
+def studio_image_edit_segment(body: dict):
+    """Return local SAM 3.1 masks for a managed Studio image source."""
+    from services.studio_image_selection import (
+        StudioImageSelectionError,
+        parse_managed_source_url,
+        segment_image,
+        validate_segment_request,
+    )
+
+    try:
+        source_ref = parse_managed_source_url(body.get("source_url"))
+        mode, points = validate_segment_request(body)
+    except StudioImageSelectionError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+
+    if source_ref.kind == "file":
+        source_path = _resolve_gallery_media_file(source_ref.filename, source_ref.workspace or "")
+    else:
+        # Match /api/v1/uploads/{filename}: check uploads first, then retain
+        # its managed file fallback for existing workspace image references.
+        upload_path = _safe_join(os.path.join(os.getcwd(), "uploads"), source_ref.filename)
+        if upload_path and os.path.isfile(upload_path):
+            source_path = upload_path
+        else:
+            source_path = _resolve_gallery_media_file(source_ref.filename)
+
+    try:
+        return segment_image(source_path, mode, points, gpu_lock=_gen_lock)
+    except StudioImageSelectionError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
 
 
 @api.post("/api/v1/viggle/source-info")

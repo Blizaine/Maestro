@@ -31,7 +31,7 @@ jobs:
         run: >-
           python -m compileall -q app/mmgp app/services app/launch.py app/wgp.py
           app/models/minimax_h3 app/models/qwen21 app/models/flux3 app/models/moss_image app/models/TTS/fish_audio app/models/longcat app/shared/kernels app/shared/tinyvae
-          app/models/magi2 app/models/abot_world app/models/lingbot_map2 app/models/ming_image app/models/sensenova_u1 app/models/ideogram4 app/postprocessing/kandinsky_upscale
+          app/models/magi2 app/models/abot_world app/models/lingbot_map2 app/models/ming_image app/models/sensenova_u1 app/models/ideogram4 app/models/ideogram46 app/postprocessing/kandinsky_upscale
           app/shared/preview_runtime.py app/shared/qtypes app/shared/sol_attn
           app/shared/attention.py app/shared/attention_kit.py app/shared/cuda_memory.py
           app/shared/sage2_core.py app/shared/utils/default_device.py
@@ -42,7 +42,7 @@ jobs:
         # before assignment on an infrequently exercised request path.
         run: |
           python -m pip install "ruff==0.16.2"
-          python -m ruff check --select F821,F823 app/services app/models/minimax_h3 app/models/qwen21 app/models/flux3 app/models/moss_image app/models/TTS/fish_audio app/launch.py app/wgp.py app/shared/qtypes/int8_convrot.py app/shared/kernels app/shared/llm_engines/nanovllm/layerwise.py app/mmgp/experts.py app/mmgp/expert_compute.py app/scripts/install_wgp_kernels.py app/scripts/install_gguf_kernels.py app/shared/reference_cache.py app/postprocessing/flashvsr app/models/magi2 app/models/abot_world app/models/lingbot_map2 app/models/ideogram4 app/postprocessing/kandinsky_upscale
+          python -m ruff check --select F821,F823 app/services app/models/minimax_h3 app/models/qwen21 app/models/flux3 app/models/moss_image app/models/TTS/fish_audio app/launch.py app/wgp.py app/shared/qtypes/int8_convrot.py app/shared/kernels app/shared/llm_engines/nanovllm/layerwise.py app/mmgp/experts.py app/mmgp/expert_compute.py app/scripts/install_wgp_kernels.py app/scripts/install_gguf_kernels.py app/shared/reference_cache.py app/postprocessing/flashvsr app/models/magi2 app/models/abot_world app/models/lingbot_map2 app/models/ideogram4 app/models/ideogram46 app/postprocessing/kandinsky_upscale
       - name: Install lightweight test dependencies
         run: >-
           python -m pip install
@@ -148,6 +148,12 @@ jobs:
           tests/test_production_review.py
           tests/test_production_finishing_graphics.py
 
+      - name: Ideogram 4.6 and Studio image selection regressions
+        run: >-
+          python -m pytest -q
+          tests/test_ideogram46_runtime.py
+          tests/test_studio_image_selection.py
+          tests/test_studio_image_enhance.py
       - name: Web media, local Qwen4 and Director regressions
         run: >-
           python -m pytest -q
@@ -239,6 +245,12 @@ jobs:
       - name: Type-check and staged UI build
         working-directory: ui
         run: npm run build
+      - name: Ideogram Layout and Image Edit browser regressions
+        env:
+          MAESTRO_PLAYWRIGHT: ${{ github.workspace }}/ui/node_modules/playwright
+        run: |
+          node --test ui/src/lib/ideogram46Layout.test.mjs
+          node tests/ui/ideogram46_image_edit.cjs
       - name: Pika and Studio workflow controls and saved settings
         env:
           MAESTRO_PLAYWRIGHT: ${{ github.workspace }}/ui/node_modules/playwright

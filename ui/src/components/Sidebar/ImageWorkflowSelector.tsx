@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { Crop, ImagePlus, Scan, Sparkles } from 'lucide-react'
+import { Crop, ImagePlus, Scan, Sparkles, WandSparkles } from 'lucide-react'
 import { modelSupportsImageWorkflow, useStore } from '../../stores/useStore'
 import { getModelVisibilityScope, isModelEnabledInScope } from '../../lib/modelVisibility'
 import type { StudioImageWorkflow } from '../../types'
@@ -19,6 +19,7 @@ const IMAGE_WORKFLOW_GROUPS: StudioWorkflowGroup<StudioImageWorkflow>[] = [
   {
     label: 'Transform',
     options: [
+      { value: 'image_edit', label: 'Edit', description: 'Refine an image and compare versions', icon: WandSparkles },
       { value: 'inpaint', label: 'Inpaint', description: 'Regenerate only a masked area', icon: Crop },
       { value: 'outpaint', label: 'Outpaint', description: 'Expand beyond the original canvas', icon: Scan },
     ],

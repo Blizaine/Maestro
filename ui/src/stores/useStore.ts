@@ -32,6 +32,7 @@ import { DEFAULT_AVATAR_SPEAKER_LOCATIONS, isLongCatAvatarModel, isMultiSpeakerA
 import { TITLE_MODEL } from '../editor/editorAnimatedTitles'
 import type { GenerateParams, OutputFile, MediaFilter, AspectRatio, ResolutionPreset, ScailResolutionProfile, GenerationJob, ModelFamily, ModelDef, GenerationMode, StudioVideoWorkflow, StudioVideoCreateRoute, StudioVideoEffectiveCreateRoute, StudioImageWorkflow, ModelOptions, SystemConfig, SettingsTab, OutputMetadata, MultiClip, ServicesConfig, LlmStatus, LlmModelOption, AudioAnalysisResult, PlannedClip, ClipPlan, DirectorClipImage, DirectorImageGenProgress, SpeakerMapping, DirectorSkill, DirectorShotImageGuidance, ShortFilmCharacter, ShortFilmPath, CivitAIModel, CivitAIDownload, PipelineListItem, PipelineClipState, PipelineRepairState, SavedPipelineState, DirectorQueueState, SystemDetectResponse, SystemStats, RecastCharacterMapping, RepaintRegionMapping, H3WindowPlan, MiniMaxH3Reference, AppMode } from '../types'
 import * as api from '../api/client'
+import { activeImageEditSession, imageEditAssetPath, imageEditReferenceNotes, readStudioImageEditReceipt, useStudioImageEdit, type StudioImageEditReceipt } from './useStudioImageEdit'
 import { applyThemePrefs, getStoredPrefs, type FamilyId, type ThemeMode, type ThemePrefs } from '../lib/theme'
 import {
   clearPikaFlexCacheSettings,
@@ -1201,6 +1202,7 @@ const familyModeMap: Record<string, GenerationMode> = {
   ming_image: 'image',
   sensenova: 'image',
   ideogram4: 'image',
+  ideogram46: 'image',
   minimax_h3_image: 'image',
   fibo2: 'image',
   qwen: 'image',
@@ -1342,6 +1344,7 @@ const DEFAULT_ENABLED_MODELS = new Set([
   'flux2_klein_9b',
   'flux3_klein',
   'h3_image',
+  'ideogram46_dev_fp8',
   'moss_image_sft',
   'moss_image_edit',
   'moss_image_edit_hq',
@@ -1407,7 +1410,7 @@ const DEFAULT_ENABLED_MODELS = new Set([
  * a user who then disables them stays disabled forever. (This is
  * deliberately narrower than auto-enabling every unknown model — only
  * the curated list's own additions are pushed.) */
-const DEFAULTS_VERSION = 28
+const DEFAULTS_VERSION = 29
 const DEFAULTS_ADDED_IN: Record<number, string[]> = {
   // v1.2.0: the ACE-Step XL SFT pair; LM_4B becomes the music default.
   2: ['ace_step_v1_5_xl_sft', 'ace_step_v1_5_xl_sft_lm_4b'],
@@ -1458,6 +1461,7 @@ const DEFAULTS_ADDED_IN: Record<number, string[]> = {
   // H3 Remake checkpoints: Replace People and Edit Scene.
   27: ['viggle_remake_swap', 'viggle_remake_edit'],
   28: ['h3_image'],
+  29: ['ideogram46_dev_fp8'],
 }
 const SCOPED_DEFAULTS_ADDED_IN: Record<number, Partial<Record<ModelVisibilityScope, readonly string[]>>> = {
   26: {
@@ -1672,6 +1676,7 @@ export function modelSupportsImageWorkflow(
 ): boolean {
   if (!model || getModelMode(model.model_type, model.family) !== 'image') return false
   if (workflow === 'upscale') return true
+  if (workflow === 'image_edit') return model.supports_image_edit_workspace === true
   if (workflow === 'inpaint') return model.supports_image_inpaint === true
   if (workflow === 'outpaint') return model.supports_image_outpaint === true
   // Generate is one adaptive surface. With no source images it presents both
@@ -1684,7 +1689,7 @@ export function modelSupportsImageWorkflow(
 
 function _normalizeStudioImageWorkflow(value: unknown): StudioImageWorkflow | null {
   if (value === 'new' || value === 'edit' || value === 'generate') return 'generate'
-  if (value === 'inpaint' || value === 'outpaint' || value === 'upscale') return value
+  if (value === 'image_edit' || value === 'inpaint' || value === 'outpaint' || value === 'upscale') return value
   return null
 }
 
@@ -3881,7 +3886,7 @@ function _audioSubModeForModel(modelType: string): import('../types').AudioSubMo
 
 export function canEnhanceOnGeneration(state: Pick<AppState, 'generationMode' | 'studioVideoWorkflow' | 'studioImageWorkflow'>): boolean {
   return (state.generationMode === 'video' && ['frames', 'references', 'avatar'].includes(state.studioVideoWorkflow))
-    || (state.generationMode === 'image' && state.studioImageWorkflow === 'generate')
+    || (state.generationMode === 'image' && ['generate', 'image_edit'].includes(state.studioImageWorkflow))
 }
 
 /** Explicit choices apply once. The saved default never rewrites a completed draft. */
@@ -3890,6 +3895,7 @@ export function shouldEnhanceOnGeneration(state: Pick<AppState,
   | 'enhanceOnGenerationDefault' | 'params' | 'h3WindowPlan'>): boolean {
   if (!canEnhanceOnGeneration(state)) return false
   if (state.enhanceOnGeneration !== null) return state.enhanceOnGeneration
+  if (state.generationMode === 'image' && state.studioImageWorkflow === 'image_edit') return false
   const draft = state.params._prompt_enhancement
   const hasEnhancedPrompt = draft?.state === 'complete' && draft.enhanced_prompt === state.params.prompt
   const hasEnhancedWindows = state.h3WindowPlan?.source_prompt === state.params.prompt
@@ -4557,6 +4563,8 @@ export const useStore = create<AppState>((set, get) => ({
   },
   studioImageWorkflow: 'generate' as StudioImageWorkflow,
   setStudioImageWorkflow: (workflow) => {
+    const enteringImageEdit = workflow === 'image_edit'
+      && (get().generationMode !== 'image' || get().studioImageWorkflow !== 'image_edit')
     if (workflow === 'upscale') {
       set(state => ({
         studioImageWorkflow: 'upscale',
@@ -4572,10 +4580,17 @@ export const useStore = create<AppState>((set, get) => ({
     }
 
     if (get().generationMode !== 'image') get().setGenerationMode('image')
+    if (workflow === 'image_edit') {
+      if (enteringImageEdit) useStudioImageEdit.getState().setShowGallery(true)
+      if (get().studioImageWorkflow !== 'image_edit') get().setEnhanceOnGeneration(false)
+    }
     set(state => ({
       studioImageWorkflow: workflow,
       params: {
         ...state.params,
+        ...(state.studioImageWorkflow === 'image_edit' && workflow !== 'image_edit' ? {
+          image_refs: undefined, image_mask: undefined, video_prompt_type: '', _studio_image_edit: undefined,
+        } : {}),
         image_mode: workflow === 'inpaint' || workflow === 'outpaint' ? 2 : 1,
         _studio_image_workflow: workflow,
       },
@@ -5260,6 +5275,9 @@ export const useStore = create<AppState>((set, get) => ({
     const restoredImageWorkflow = _normalizeStudioImageWorkflow(
       restoredParams._studio_image_workflow,
     ) ?? get().studioImageWorkflow
+    if (mode === 'image' && prevMode !== 'image' && restoredImageWorkflow === 'image_edit') {
+      useStudioImageEdit.getState().setShowGallery(true)
+    }
     const restoredVideoModel = get().models.find(model => model.model_type === newModelType)
     const restoredVideoWorkflow = _normalizeStudioVideoWorkflow(
       restoredParams._studio_video_workflow,
@@ -9881,6 +9899,8 @@ export const useStore = create<AppState>((set, get) => ({
       && state.generationMode === 'image'
       && state.studioImageWorkflow === 'generate'
     )
+    const isIdeogram46Image = state.generationMode === 'image'
+      && selectedModelDefinition?.supports_image_edit_workspace === true
     const isMossImageEditGenerate = (
       state.generationMode === 'image'
       && state.studioImageWorkflow === 'generate'
@@ -9892,15 +9912,17 @@ export const useStore = create<AppState>((set, get) => ({
     // example from a music workflow); these native image pipelines use the
     // distinct `image_mode` selector, so omit the unrelated field on submit.
     const nativeOrderedImageReferences = isFlux3KleinImageGenerate || isMossImageEditGenerate || isH3ImageGenerate
+      || (isIdeogram46Image && state.studioImageWorkflow === 'generate')
     if (
-      nativeOrderedImageReferences
+      (nativeOrderedImageReferences || isIdeogram46Image)
       && state.modelOptions != null
       && state.modelOptions.model_type === params.model_type
       && !state.modelOptions.model_modes
     ) {
       delete params.model_mode
     }
-    const nativeImageModelLabel = isH3ImageGenerate ? 'MiniMax H3 Image'
+    const nativeImageModelLabel = isIdeogram46Image ? 'Ideogram 4.6'
+      : isH3ImageGenerate ? 'MiniMax H3 Image'
       : isMossImageEditGenerate ? 'MOSS Image Edit' : 'FLUX 3 Klein'
     if (nativeOrderedImageReferences && state.modelOptions?.model_type !== params.model_type) {
       set({ promptEnhanceError: `${nativeImageModelLabel} settings are still loading. Try Generate again.` })
@@ -9911,7 +9933,7 @@ export const useStore = create<AppState>((set, get) => ({
       set({ promptEnhanceError: `${nativeImageModelLabel} reference settings are still loading. Try Generate again.` })
       return
     }
-    const effectiveImageRefType = isH3ImageGenerate
+    const effectiveImageRefType = isIdeogram46Image ? 'I' : isH3ImageGenerate
       ? (state.aspectRatio === 'auto' ? 'KI' : 'I')
       : nativeOrderedImageReferences
       ? (supportsNativeImageReferences ? (state.imageRefType === 'KI' ? 'KI' : 'I') : '')
@@ -9931,7 +9953,7 @@ export const useStore = create<AppState>((set, get) => ({
           refPaths.push(result.path)
         } catch (e) {
           console.error('Failed to upload reference image:', e)
-          if (isH3ImageGenerate) {
+          if (isH3ImageGenerate || isIdeogram46Image) {
             set({ promptEnhanceError: 'A reference image could not be uploaded. Re-select it and try again.' })
             return
           }
@@ -10002,6 +10024,60 @@ export const useStore = create<AppState>((set, get) => ({
         delete params.image_refs
         params.video_prompt_type = ''
       }
+    }
+
+    let imageEditReceipt: StudioImageEditReceipt | undefined
+    if (state.generationMode === 'image' && state.studioImageWorkflow === 'image_edit') {
+      const editState = useStudioImageEdit.getState()
+      const session = activeImageEditSession(editState)
+      const source = session?.versions.find(asset => asset.id === session.sourceId)
+      if (editState.maskPending) {
+        set({ promptEnhanceError: 'The edit region is still being prepared.' })
+        return
+      }
+      if (!session || !source || !selectedModelDefinition?.supports_image_edit_workspace) {
+        set({ promptEnhanceError: 'Choose a source image and an Image Edit model.' })
+        return
+      }
+      try {
+        const instruction = String(params.prompt || '').trim()
+        if (!instruction) {
+          set({ promptEnhanceError: 'Describe the change to apply.' })
+          return
+        }
+        const references = await Promise.all([source, ...session.references].map(imageEditAssetPath))
+        const mask = editState.mask instanceof File
+          ? await api.uploadImage(editState.mask, { reuseIdentical: true })
+          : editState.mask
+        const maskPath = mask && (mask.path || await imageEditAssetPath({
+          id: mask.url, url: mask.url, label: 'edit-region.png',
+        }))
+        imageEditReceipt = {
+          sessionId: session.id, source, original: session.versions[0], references: session.references,
+          instruction, preserve: session.preserve,
+          ...(mask ? { mask: { url: mask.url } } : {}),
+        }
+        if (!instruction.startsWith('{') && !instruction.startsWith('```') && session.references.length) {
+          params.prompt = instruction + '\n\n' + imageEditReferenceNotes(session.references)
+        }
+        Object.assign(params, {
+          video_prompt_type: 'I', image_prompt_type: '',
+          image_refs: references, image_mask: maskPath || undefined,
+          image_start: undefined, image_end: undefined, image_guide: undefined,
+          video_source: undefined, video_guide: undefined, video_mask: undefined,
+          generation_engine: 'native',
+          spatial_upsampling: '', temporal_upsampling: '', film_grain_intensity: 0,
+          remove_background_images_ref: 0,
+          custom_settings: { ...(params.custom_settings as Record<string, unknown> | undefined),
+            ideogram46_match_source: true, ideogram46_snapback: session.preserve },
+          _studio_image_edit: imageEditReceipt,
+        })
+      } catch (error) {
+        set({ promptEnhanceError: error instanceof Error ? error.message : 'Could not prepare the image edit.' })
+        return
+      }
+    } else {
+      delete params._studio_image_edit
     }
 
     if (state.generationMode === 'video' && state.studioVideoWorkflow === 'avatar') {
@@ -10242,6 +10318,9 @@ export const useStore = create<AppState>((set, get) => ({
         ltx_window_plan,
       } = await api.submitGeneration(params, holdForQueue)
 
+      if (imageEditReceipt) {
+        useStudioImageEdit.getState().track(job_id, imageEditReceipt, params.workspace as string | undefined)
+      }
       clearCapturedEnhancement()
       // Also remember steps used by an applied recipe or restored output,
       // without re-saving the rest of that job's working state.
@@ -10338,6 +10417,9 @@ export const useStore = create<AppState>((set, get) => ({
             get().refreshOutputs()
           }
 
+          if (['completed', 'failed', 'cancelled'].includes(status.status)) {
+            useStudioImageEdit.getState().finish(job_id, status.status === 'completed' ? status.output_files : [])
+          }
           if (status.status === 'completed') {
             stopPolling()
             // Completed job — remove the placeholder, real output now in gallery
@@ -10504,6 +10586,16 @@ export const useStore = create<AppState>((set, get) => ({
       // A retry response is already authoritative. Do not delay its visible
       // acceptance or polling behind another request for queue history.
       const data = confirmedJob ? {jobs: []} : await api.fetchActiveJobs()
+      const presentIds = new Set(data.jobs.map(job => job.job_id))
+      const detachedEdits = confirmedJob ? [] : Object.keys(useStudioImageEdit.getState().pending)
+        .filter(id => !presentIds.has(id))
+      const detachedStatuses = await Promise.allSettled(detachedEdits.map(api.fetchJobStatus))
+      const settledEdits = detachedStatuses.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+      for (const job of [...data.jobs, ...settledEdits]) {
+        if (['completed', 'error', 'failed', 'cancelled', 'stopped'].includes(job.status)) {
+          useStudioImageEdit.getState().finish(job.job_id, job.status === 'completed' ? job.output_files ?? [] : [])
+        }
+      }
       if (data.jobs.length > 0 || confirmedJob) {
         const existingIds = new Set(get().jobs.map(j => j.id))
         const newJobs: GenerationJob[] = data.jobs
@@ -10578,6 +10670,7 @@ export const useStore = create<AppState>((set, get) => ({
                   }),
                 }))
                 if (status.status === 'completed' || status.status === 'failed' || status.status === 'cancelled') {
+                  useStudioImageEdit.getState().finish(job.id, status.status === 'completed' ? status.output_files : [])
                   stopPolling()
                   set(s => {
                     const remaining = s.jobs.filter(j => j.id !== job.id || j.status === 'failed' || j.status === 'cancelled' || !!j.enhancement || !!j.finishingWarnings?.length)
@@ -11709,6 +11802,8 @@ export const useStore = create<AppState>((set, get) => ({
   clearH3WindowPlan: () => set({ h3WindowPlan: null }),
   enhancePrompt: async (ttsMode?: string, requestedStyle: 'faithful' | 'creative' | 'adaptive' = 'adaptive', retryFlaggedWindows = false) => {
     let state = get()
+    const editSession = state.generationMode === 'image' && state.studioImageWorkflow === 'image_edit'
+      ? activeImageEditSession(useStudioImageEdit.getState()) : undefined
     const imageEnhancementContext = state.generationMode === 'image' ? {
       prompt: state.params.prompt,
       modelType: String(state.params.model_type || ''),
@@ -11732,6 +11827,8 @@ export const useStore = create<AppState>((set, get) => ({
         && current.imageWorkflowSourcePath === imageEnhancementContext.workflowSourcePath
         && current.params.image_guide === imageEnhancementContext.imageGuide
         && current.params.video_prompt_type === imageEnhancementContext.videoPromptType
+        && (imageEnhancementContext.workflow !== 'image_edit'
+          || editSession === activeImageEditSession(useStudioImageEdit.getState()))
     }
     const primaryStudioCreate = (
       state.generationMode === 'video'
@@ -11863,6 +11960,12 @@ export const useStore = create<AppState>((set, get) => ({
         imagePaths.push(...inventory.imagePaths)
         referenceContext = inventory.referenceContext
       } else if (generationMode === 'image') {
+        if (state.studioImageWorkflow === 'image_edit') {
+          const source = editSession?.versions.find(asset => asset.id === editSession.sourceId)
+          if (!source || !editSession) throw new Error('Choose a source image before enhancing the edit.')
+          imagePaths.push(...await Promise.all([source, ...editSession.references].map(imageEditAssetPath)))
+          referenceContext = imageEditReferenceNotes(editSession.references)
+        }
         if (
           (state.studioImageWorkflow === 'inpaint' || state.studioImageWorkflow === 'outpaint')
           && state.imageWorkflowSourcePath
@@ -15523,6 +15626,9 @@ export const useStore = create<AppState>((set, get) => ({
             : 'inpaint')
         : 'generate'
     )
+    const restoredImageEdit = restoredImageWorkflow === 'image_edit'
+      ? readStudioImageEditReceipt(p._studio_image_edit) : undefined
+    if (restoredImageEdit) newParams.prompt = restoredImageEdit.instruction
     const restoredVideoWorkflow: StudioVideoWorkflow = _normalizeStudioVideoWorkflow(
       p._studio_video_workflow,
       model,
@@ -15832,6 +15938,15 @@ export const useStore = create<AppState>((set, get) => ({
     }))
 
     _rememberKreaIdentitySettings(get, set, modelType, newParams.custom_settings)
+
+    if (restoredImageEdit) {
+      const result = selectedOutputForRestore?.type === 'image' ? {
+        id: selectedOutputForRestore.url,
+        label: selectedOutputForRestore.name,
+        url: selectedOutputForRestore.url,
+      } : undefined
+      useStudioImageEdit.getState().reopen(restoredImageEdit, result, false, false)
+    }
 
     const _probeRestoredVideo = (
       file: File | null,

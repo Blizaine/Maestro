@@ -3,6 +3,32 @@
 All notable changes to Maestro are documented here. The upstream WanGP
 pipeline's own history lives in [app/docs/CHANGELOG.md](app/docs/CHANGELOG.md).
 
+## [4.5.0] — 2026-12-09
+
+Public Main and Dev release. The [v4.5.0 release notes](docs/RELEASE_NOTES_V4.5.0.md)
+consolidate the changes carried forward from v4.4.0.
+
+### Image generation and editing
+
+- Add Ideogram 4.6 Dev FP8 local generation and ordered-reference editing, with
+  1K, 2K and 4K presets and a visual Layout composer for text and object regions.
+- Open Image Edit from the Gallery and toggle the canvas from the sidecar. Use
+  local SAM 3.1 to select individual details, expand to an enclosing subject
+  with a double-tap, and combine or refine regions with points and brush strokes.
+- Show the result on the canvas when the edit completes. Drag the Before/After
+  divider, keep editing the original mask, or use the result as the new base.
+- Keep the original canvas and protected pixels in supported region edits.
+  Put Clear mask on the main mobile toolbar.
+
+### Setup and H3 References
+
+- Use Pinokio's saved Hugging Face login for gated model access. Ideogram 4.6
+  downloads on first use after approval. Models settings also offer a manual
+  download.
+- Keep dialogue tied to the intended character and voice through H3 References
+  enhancement. Resolve unambiguous first-name cues and recover incomplete
+  drafts while preserving the source dialogue and audio settings.
+
 ## [4.4.0]
 
 ### Media import and Gallery
@@ -29,6 +55,13 @@ pipeline's own history lives in [app/docs/CHANGELOG.md](app/docs/CHANGELOG.md).
 - Preserve the exact soundtrack cuts through LTX-2.5 prompt review and
   rendering. Recover saved reviews that retain the original cut lengths.
   [Issue #265](https://github.com/Blizaine/Maestro/issues/265)
+
+### Post-release follow-up (2026-12-09)
+
+- Scrub imported videos on a filmstrip, drag the trim handles, zoom into the
+  selection, and use the exact in and out time fields when needed.
+- Apply a saved character to a supported References slot directly from the
+  import dialog, including replacing an existing reference in place.
 
 ## [4.3.1] — 2026-12-02
 

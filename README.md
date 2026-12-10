@@ -37,6 +37,19 @@ Runtime upgrades are explicit menu actions. A missing performance-runtime marker
 does not automatically run Update when you open the launcher. If offered,
 **Start with Compatibility Runtime** keeps the existing runtime available.
 
+### v4.5.0 (2026-12-09)
+
+- **Ideogram 4.6 Dev FP8.** Generate and edit locally with ordered image
+  references and a visual Layout composer for text and object regions.
+- **Studio Image Edit.** Select details with SAM 3.1, refine with touch or brush
+  controls, and compare the finished image directly on the canvas.
+- **H3 References.** Prompt enhancement preserves dialogue, character and voice
+  bindings, and audio choices.
+- **Gated model setup.** Pinokio's saved Hugging Face login supports first-use
+  downloads after the publisher grants access.
+
+[Release notes and v4.4.0 recap](docs/RELEASE_NOTES_V4.5.0.md) · [Detailed changes](CHANGELOG.md#450--2026-12-09)
+
 ### v4.4.0
 
 - **Import audio and video from the web.** Paste a supported link, preview and
@@ -328,7 +341,7 @@ The first video is always the slow one: install is ~10–20 min, then the first 
 
 The install (without model downloads) typically takes **10–20 minutes** depending on internet speed. SAM 3.1 (used only for the experimental Inpaint feature) is **not installed by default** — install it on demand via Pinokio menu → "Install Inpaint Support (SAM 3.1)" if you want to use Inpaint.
 
-Maestro does **not** require a Maestro account or a Hugging Face account. Its default managed models download anonymously from public sources. If you intentionally use custom gated assets or want higher Hugging Face download limits, choose **Connect Hugging Face (Optional)** in the Pinokio launcher menu.
+Maestro's default managed models download anonymously from public sources. For gated models such as Ideogram 4.6 Dev FP8, grant access through Hugging Face and connect the same account in **Pinokio Settings → Logins → Hugging Face**. Maestro uses that sign-in when it downloads the model.
 
 Supported RTX 40- and 50-series cards use Maestro's standard Python 3.11, PyTorch 2.10, CUDA 13 H3 performance runtime. NVIDIA driver 580 or newer is required for that runtime. Existing installations migrate automatically through the normal **Update** action; RTX 40 migrations are created alongside the prior `app/env/` environment so a failed or interrupted upgrade can still launch the compatibility runtime. On Linux, Maestro installs tested prebuilt SageAttention and FlashAttention wheels rather than compiling them against the host CUDA toolkit; if either optional wheel is temporarily unavailable, the required Sol runtime still completes and uses Sol/SDPA fallback. Maestro prints a short runtime audit at startup. If it reports a missing H3 kernel after Update completes, use **Advanced → Repair H3 Performance Runtime** in the Pinokio menu.
 
