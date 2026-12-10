@@ -64,10 +64,6 @@ does not automatically run Update when you open the launcher. If offered,
 
 [Full v4.5.1 release notes](docs/RELEASE_NOTES_V4.5.1.md) · [Detailed changes](CHANGELOG.md#451--2026-12-09)
 
-### v4.4.0
-
-[Original release notes](docs/RELEASE_NOTES_V4.4.0.md) · [Detailed changes](CHANGELOG.md#440)
-
 ### v4.3.1 (2026-12-02)
 
 - **Ming Image 0.2 canvas sizes.** Choose higher resolutions, including the largest
