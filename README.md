@@ -39,6 +39,16 @@ does not automatically run Update when you open the launcher. If offered,
 
 ### v4.5.1 (2026-12-09)
 
+- **Import video and audio from links.** Paste a direct media URL or an eligible
+  public YouTube, X, Vimeo, or Instagram Reel link. Trim on the filmstrip, save
+  at a smaller resolution, extract audio, or save a short clip as a character.
+- **Qwen4 local writing.** Use experimental Qwen4 35B A3B in Director and Studio
+  Prompt Enhancer. Choose Kitani's Uncensored GGUF or the WanGP Auto and Low VRAM
+  profiles.
+- **Director Music Video.** Set an optional singer count, keep character and
+  venue references separate, and preserve soundtrack cuts in LTX-2.5.
+- **Gallery audio visualization.** Audio cards display a live spectrum during
+  playback.
 - **Ideogram 4.6 Dev FP8.** Generate and edit locally with ordered image
   references and a visual Layout composer for text and object regions.
 - **Studio Image Edit.** Select details with SAM 3.1, refine with touch or brush
@@ -52,22 +62,11 @@ does not automatically run Update when you open the launcher. If offered,
 - **GGUF CUDA kernels.** Install the optional 1.0.34 wheels with verified
   SHA-256 hashes. Windows GPU checks cover CUDA 12.8 and 13.0.
 
-[Consolidated release notes and v4.4.0 recap](docs/RELEASE_NOTES_V4.5.1.md) · [Detailed changes](CHANGELOG.md#451--2026-12-09)
+[Full v4.5.1 release notes](docs/RELEASE_NOTES_V4.5.1.md) · [Detailed changes](CHANGELOG.md#451--2026-12-09)
 
 ### v4.4.0
 
-- **Import audio and video from the web.** Paste a supported link, preview and
-  trim it, extract the audio or choose a save resolution. Save short clips as
-  reusable characters straight from the import dialog.
-- **Qwen4 local writing.** Experimental Qwen4 35B A3B options for Director and
-  Studio Prompt Enhancer include Kitani's Uncensored model and WanGP Auto and
-  Low VRAM profiles.
-- **More control over music videos.** Set an optional singer count, keep cast
-  and location references separate, and preserve LTX-2.5 music cuts through
-  review and rendering.
-- **An audio-reactive Gallery.** Audio cards show a live spectrum during playback.
-
-[Release notes](docs/RELEASE_NOTES_V4.4.0.md) · [Detailed changes](CHANGELOG.md#440)
+[Original release notes](docs/RELEASE_NOTES_V4.4.0.md) · [Detailed changes](CHANGELOG.md#440)
 
 ### v4.3.1 (2026-12-02)
 

@@ -5,8 +5,39 @@ pipeline's own history lives in [app/docs/CHANGELOG.md](app/docs/CHANGELOG.md).
 
 ## [4.5.1] — 2026-12-09
 
-Public Main and Dev release. The [v4.5.1 release notes](docs/RELEASE_NOTES_V4.5.1.md)
-include the full v4.5.0 changes and the v4.4.0 recap.
+Public Main and Dev release. [Full v4.5.1 release notes](docs/RELEASE_NOTES_V4.5.1.md)
+
+### Media import and Gallery
+
+- Import eligible public YouTube, X, Vimeo and Instagram Reel links or direct
+  audio and video URLs. Use the link button beside media inputs in Studio,
+  Director, Editor, Character Library, Media Flow and supported workflow inputs.
+- Preview a selected range, import a trim or the full clip, and choose whether
+  to keep video, extract audio or save at a smaller resolution.
+- Save a video trim to Character Library with optional embedded audio as its
+  voice reference. Use the 3- and 5-second shortcuts for short references.
+- Play gallery audio with a spectrum that responds to playback.
+- Scrub imported videos on a filmstrip, drag the trim handles, zoom into the
+  selection, and use the exact in and out time fields when needed.
+- Apply a saved character to a supported References slot directly from the
+  import dialog, including replacing an existing reference in place.
+
+### Qwen4 local writing
+
+- Add experimental Qwen4 35B A3B local text writers for Studio enhancement and
+  Director planning. Choose Kitani's Uncensored GGUF or the WanGP Auto and
+  Low VRAM profiles. WanGP uses a 64K context, CPU experts on 8–12 GB GPUs
+  and DFlash2 in Auto on compatible hardware.
+
+### Director Music Video
+
+- Add an optional singer count for music-video analysis. Auto stays the default.
+  Keep portrait identities and scene-photo location details separate in H3 shots.
+- Keep style descriptions and static props out of required music-video story
+  events, while preserving authored actions. [Issue #266](https://github.com/Blizaine/Maestro/issues/266)
+- Preserve the exact soundtrack cuts through LTX-2.5 prompt review and
+  rendering. Recover saved reviews that retain the original cut lengths.
+  [Issue #265](https://github.com/Blizaine/Maestro/issues/265)
 
 ### Image generation and editing
 

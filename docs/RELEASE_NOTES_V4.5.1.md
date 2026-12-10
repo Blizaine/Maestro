@@ -2,23 +2,39 @@
 
 Available on **Main and Dev**. Choose **Update** in Maestro's Pinokio launcher.
 
-This release carries forward the full v4.5.0 notes below, including their v4.4.0 recap.
+## Import video and audio from links
 
-## Changes in v4.5.1
+Use the link button next to supported media inputs. Maestro can inspect direct
+media URLs and eligible public links from YouTube, X, Vimeo and Instagram Reels.
 
-### Ideogram 4.6 editing
+- Scrub and preview a range on the filmstrip. Drag the trim handles, zoom
+  in, or enter exact in and out times. Import the trim or keep the full clip.
+  Choose video and audio, video only, or audio only where supported.
+- Save video at the source resolution or choose a smaller resolution for a
+  reference or control input.
+- Use the 3- and 5-second shortcuts and save a clip straight to Character
+  Library. You can also use the clip's audio as the character's voice reference.
+  Apply the saved character to a supported reference slot directly from the
+  import dialog, including replacing the current reference.
 
-- Apply a material change across a broad selection.
-- Use short Remove commands to target multiple separately selected objects in one render.
+## Qwen4 local writers
 
-### Optional GGUF CUDA kernels
+Under **Settings → Integrations → LLM Model**, choose an experimental local
+Qwen4 35B A3B writer for Director or Studio Prompt Enhancer.
 
-- Update the optional GGUF CUDA kernels to 1.0.34 with four verified SHA-256 pins.
-  GPU-tested on Windows with CUDA 12.8 and CUDA 13.0.
+- Kitani's Uncensored GGUF has a tuned 32K profile for 24 GB GPUs.
+- WanGP Auto and Low VRAM offer 64K context. The 8–12 GB path uses CPU experts
+  to reduce GPU memory pressure. Auto can use DFlash2 on compatible hardware.
 
-## Features carried forward from v4.5.0
+The profiles download their required assets on first use. See the
+[local LLM guide](LLM-runtime.md) for hardware and disk requirements.
 
-### Ideogram 4.6 Dev FP8
+## Gallery audio visualization
+
+The Gallery's audio player shows a spectrum that moves with playback for
+music, speech and sound effects.
+
+## Ideogram 4.6 Dev FP8
 
 Generate images locally or edit a source image with text instructions. Choose
 1K, 2K, or 4K presets and use up to ten ordered image references. Use **Layout**
@@ -32,7 +48,7 @@ and downloads the pinned bundle when you first select **Generate** or
 weights are covered by Ideogram's non-commercial model agreement.
 [Model access and terms](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-fp8)
 
-### Studio Image Edit
+## Studio Image Edit
 
 Open an image from the Gallery with **Edit Image**. The sidecar toggles the
 canvas, and the phone layout keeps the drawing tools and **Clear mask** in one
@@ -50,28 +66,31 @@ bottom toolbar.
 - Local edits match the source canvas and preserve pixels outside the mask.
   Maestro adds the masked region's location to plain-language instructions
   for Ideogram and reports when the selected area comes back unchanged.
+- Apply a material change across a broad selection. Type **Remove** to
+  target several selected objects in one render.
 
-### H3 References prompt enhancement
+## H3 References prompt enhancement
 
 Maestro preserves the original spoken lines, speaker ownership and audio
 settings through enhancement. Names shared by multiple characters require an
 unambiguous cue. Incomplete drafts can recover from the source prompt while
 keeping the original dialogue and reference assignments.
 
-### Features carried forward from v4.4.0
+## Director Music Video
 
-- Import direct media URLs and eligible public YouTube, X, Vimeo and Instagram
-  Reel links into supported media inputs. Preview and trim clips with a filmstrip,
-  choose the saved resolution, extract audio or import the full clip.
-- Save short video trims as characters with optional voice references. The
-  v4.4.0 follow-up can apply a saved character directly to a supported reference
-  slot, including replacing the existing reference in place.
-- Play Gallery audio with a spectrum that moves with playback.
-- Use the experimental Qwen4 35B A3B local writers in Studio and Director.
-  Options include Kitani's GGUF and WanGP Auto and Low VRAM profiles.
-- Give Director a singer count when you know it. The Music Video workflow
-  uses character portraits for identity and scene references for location,
-  preserves authored actions in shot plans, and keeps LTX-2.5 soundtrack cuts
-  aligned through review and rendering.
+- **Singer count** defaults to Auto. Set a known count for a duet or group to
+  help Director tell singers apart.
+- H3 uses character portraits to anchor appearance and scene photos to anchor
+  the venue and lighting across cuts.
+- Style and prop descriptions stay in the brief as context while authored
+  actions remain part of shot validation. [Issue #266](https://github.com/Blizaine/Maestro/issues/266)
+- LTX-2.5 preserves the original soundtrack cuts during review and renders
+  enough frames for each clip. A recovered four-shot project on the RTX 4090
+  produced a 572-frame export with the full soundtrack. [Issue #265](https://github.com/Blizaine/Maestro/issues/265)
 
-[v4.4.0 release notes](RELEASE_NOTES_V4.4.0.md) · [Full changelog](../CHANGELOG.md#451--2026-12-09) · [Update history](UPDATE_HISTORY.md)
+## Optional GGUF CUDA kernels
+
+- Update the optional GGUF CUDA kernels to 1.0.34 with four verified SHA-256 pins.
+  GPU-tested on Windows with CUDA 12.8 and CUDA 13.0.
+
+[Full changelog](../CHANGELOG.md#451--2026-12-09) · [Update history](UPDATE_HISTORY.md)
