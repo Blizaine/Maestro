@@ -96,6 +96,21 @@ class Ref2VAReferenceHandoffTests(unittest.TestCase):
         self.assertEqual(speaker["voice_reference_id"], "bob-voice")
 
 
+    def test_handoff_binds_declared_name_after_speaker_marker(self):
+        references = _character("Alice", "alice") + _character("Bob", "bob")
+        for subject in ("<Subject 1> (S1)", "<Subject 1>(S1)"):
+            with self.subTest(subject=subject):
+                result = compile_ref2va_prompt_handoff(
+                    f"subject_definitions: {subject} is Bob: standing beside Alice.\n"
+                    "detailed_description: <Subject 1> Bob says <d>Hello.</d>",
+                    references,
+                    duration_seconds=5,
+                )
+
+                self.assertEqual(result["alignment_remap"]["Subject"], {"1": 2})
+                speaker = result["trace"]["speaker_bindings"][0]
+                self.assertEqual(speaker["voice_reference_id"], "bob-voice")
+
     def test_named_dialogue_keeps_subject_and_first_speaker_ordinals_distinct(self):
         references = _character("Mira", "mira") + _character("Rae", "rae")
         result = compile_ref2va_prompt_handoff(
