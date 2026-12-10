@@ -82,7 +82,6 @@ class RepositoryPrivacyBoundaryTests(unittest.TestCase):
             ".ssh/id_ed25519",
             "docs/development/private-plan.md",
             "docs/private/research.md",
-            "AGENTS.md",
             "ENVIRONMENT",
             "docs/release_todo.md",
             ".env",
@@ -122,6 +121,7 @@ class RepositoryPrivacyBoundaryTests(unittest.TestCase):
 
     def test_public_docs_launchers_examples_and_vendored_source_are_allowed(self) -> None:
         public_paths = [
+            "AGENTS.md",
             "docs/technical/integration.md",
             "docs/testing/how-to-run.md",
             "tests/test_public_api.py",
