@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any, Sequence
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from .bundle import (
     get_bundle_path,
@@ -88,6 +88,29 @@ def clean_prompt(
     if error:
         raise ValueError(error)
     return prompt
+
+
+def _masked_edit_caption(
+    prompt: str, bounds: tuple[int, int, int, int], size: tuple[int, int],
+) -> str:
+    """Give plain-language edits the location that the compositing mask selects."""
+    if prompt.lstrip().startswith(("{", "```")):
+        return prompt
+    left, top, right, bottom = bounds
+    width, height = size
+    narrow = 3 * (right - left) < 2 * width
+    short = 3 * (bottom - top) < 2 * height
+    column = 3 * (left + right) // (2 * width)
+    row = 3 * (top + bottom) // (2 * height)
+    horizontal = ("left", "", "right")[column] if narrow else ""
+    vertical = ("upper", "", "lower")[row] if short else ""
+    area = "-".join(part for part in (vertical, horizontal) if part)
+    if not area:
+        area = "central" if narrow and short else "selected"
+    return (
+        f"Edit the {area} area of the first image. Apply the requested change naturally "
+        f"in that area and preserve the rest of the image. Requested change: {prompt}"
+    )
 
 
 def _snap_reference_size(size: tuple[int, int]) -> tuple[int, int]:
@@ -458,6 +481,7 @@ class Ideogram46Runtime:
             raise ValueError("Ideogram 4.6 mode must be 'generate' or 'edit'.")
         if match_source and not refs:
             raise ValueError("Source-size matching requires a base reference image.")
+        region_bounds = None
         if region_mask is not None:
             if not refs:
                 raise ValueError("Region editing requires a base reference image.")
@@ -467,7 +491,8 @@ class Ideogram46Runtime:
                 raise ValueError(
                     f"Region mask size {region_mask.size} must match base image size {refs[0].size}."
                 )
-            if region_mask.convert("L").getbbox() is None:
+            region_bounds = region_mask.convert("L").getbbox()
+            if region_bounds is None:
                 raise ValueError("Region mask is empty; paint at least one editable pixel.")
             if not match_source and width is not None and height is not None:
                 if (int(width), int(height)) != refs[0].size:
@@ -478,6 +503,8 @@ class Ideogram46Runtime:
             width = height = None
         check_sizes([refs] if refs else None, width=width, height=height)
         caption = clean_prompt(prompt, mode=mode, references=refs)
+        if region_bounds is not None:
+            caption = _masked_edit_caption(caption, region_bounds, refs[0].size)
         result = self.pipeline(
             caption,
             reference_images=[refs] if refs else None,
@@ -496,6 +523,12 @@ class Ideogram46Runtime:
         image = result[0]
         if region_mask is not None:
             image = apply_region_mask(image, refs[0], region_mask)
+            difference = ImageChops.difference(image, refs[0].convert(image.mode))
+            if difference.getbbox(alpha_only=False) is None:
+                raise ValueError(
+                    "Ideogram made no change in the selected area. Describe the change "
+                    "and where it belongs, then try again."
+                )
         return image
 
 

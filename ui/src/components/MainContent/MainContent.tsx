@@ -656,7 +656,15 @@ export function MainContent() {
   const showingEditGallery = useStudioImageEdit(s => s.showGallery)
   const editSource = imageEdit?.versions.find(asset => asset.id === imageEdit.sourceId)
   const editCanvasOpen = isImageEdit && !!editSource && !showingEditGallery
-  const editResult = editSource && imageEdit?.versions.filter(asset => asset.parentId === editSource.id).at(-1)
+  const editParent = editSource?.parentId
+    ? imageEdit?.versions.find(asset => asset.id === editSource.parentId)
+    : undefined
+  const editResult = !editParent && editSource
+    ? imageEdit?.versions.filter(asset => asset.parentId === editSource.id).at(-1)
+    : undefined
+  const editComparison = editSource && (editParent
+    ? { before: editParent, after: editSource }
+    : editResult ? { before: editSource, after: editResult } : undefined)
   const editJob = jobs.find(job => job.id === imageEdit?.lastJobId)
   const stopGeneration = useStore(s => s.stopGeneration)
   const dismissJob = useStore(s => s.dismissJob)
@@ -1154,7 +1162,7 @@ export function MainContent() {
               <ImageEditWorkspace
                 key={editSource.id}
                 source={editSource}
-                result={editResult}
+                comparison={editComparison}
                 versions={imageEdit?.versions.map(asset => ({ ...asset, isBase: asset.id === editSource.id })) ?? []}
                 compact={isMobile && editCanvasOpen}
                 onShowGallery={() => useStudioImageEdit.getState().setShowGallery(true)}
@@ -1163,7 +1171,6 @@ export function MainContent() {
                   document.querySelector<HTMLTextAreaElement>('aside.maestro-sidebar textarea.studio-prompt-textarea')?.focus()
                 }}
                 onChooseVersion={id => useStudioImageEdit.getState().useVersion(id)}
-                onUseResult={() => { if (editResult) useStudioImageEdit.getState().useVersion(editResult.id) }}
                 onMaskPendingChange={pending => {
                   const edit = useStudioImageEdit.getState()
                   if (activeImageEditSession(edit)?.sourceId === editSource.id) edit.setMaskPending(pending)

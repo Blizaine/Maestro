@@ -70,11 +70,12 @@ interface PendingImageEdit {
   workspace?: string
 }
 
+export type StudioImageEditMask = File | { url: string; path?: string } | null
+
 const storageKey = 'maestro-studio-image-edits'
 
-function restore() {
-  const empty = { sessionId: null as string | null, sessions: [] as StudioImageEditSession[],
-    pending: {} as Record<string, PendingImageEdit> }
+function restore(): Pick<StudioImageEditState, 'sessions' | 'pending'> {
+  const empty = { sessions: [], pending: {} }
   try {
     const data = JSON.parse(localStorage.getItem(storageKey) ?? 'null')
     if (!data || !Array.isArray(data.sessions)) return empty
@@ -84,11 +85,9 @@ function restore() {
       && session.versions.some(asset => asset?.id === session.sourceId)
     ))
     return {
-      sessionId: sessions.some((session: StudioImageEditSession) => session.id === data.sessionId)
-        ? String(data.sessionId) : null,
       sessions,
       pending: data.pending && typeof data.pending === 'object' ? data.pending : {},
-    } as typeof empty
+    }
   } catch {
     return empty
   }
@@ -102,7 +101,7 @@ interface StudioImageEditState {
   sessionId: string | null
   sessions: StudioImageEditSession[]
   pending: Record<string, PendingImageEdit>
-  mask: File | { url: string; path?: string } | null
+  mask: StudioImageEditMask
   maskPending: boolean
   showGallery: boolean
   begin: (source: StudioImageEditAsset) => void
@@ -115,7 +114,7 @@ interface StudioImageEditState {
   setMask: (mask: StudioImageEditState['mask']) => void
   setMaskPending: (maskPending: boolean) => void
   setShowGallery: (show: boolean) => void
-  track: (id: string, receipt: StudioImageEditReceipt, workspace?: string) => void
+  track: (id: string, receipt: StudioImageEditReceipt, workspace?: string, submittedMask?: StudioImageEditMask) => void
   finish: (id: string, paths: string[]) => void
 }
 
@@ -130,10 +129,12 @@ export function imageEditReferenceNotes(references: readonly ImageEditReference[
 }
 
 export const useStudioImageEdit = create<StudioImageEditState>((set, get) => {
+  // Only an immediate edit started in this tab can advance its active source.
+  const submittedMasks = new Map<string, StudioImageEditMask>()
   const persist = () => {
     try {
-      const { sessionId, sessions, pending } = get()
-      localStorage.setItem(storageKey, JSON.stringify({ sessionId, sessions, pending }))
+      const { sessions, pending } = get()
+      localStorage.setItem(storageKey, JSON.stringify({ sessions, pending }))
     } catch {
       // Generated images and their edit settings are still saved by Maestro.
     }
@@ -145,13 +146,16 @@ export const useStudioImageEdit = create<StudioImageEditState>((set, get) => {
   }
   return {
     ...restore(),
+    sessionId: null,
     mask: null,
     maskPending: false,
     showGallery: true,
     begin(source) {
-      const existing = get().sessions.find(session => session.versions.some(asset => asset.id === source.id))
+      const { sessions, sessionId } = get()
+      const existing = sessions.find(session => session.versions.some(asset => asset.id === source.id))
       if (existing) {
-        set({ sessionId: existing.id, showGallery: false })
+        set({ sessionId: existing.id, showGallery: false,
+          ...(sessionId !== existing.id ? { mask: null, maskPending: false } : {}) })
         get().useVersion(source.id)
       } else {
         const session: StudioImageEditSession = {
@@ -200,7 +204,8 @@ export const useStudioImageEdit = create<StudioImageEditState>((set, get) => {
     setMask: mask => set({ mask, maskPending: false }),
     setMaskPending: maskPending => set({ maskPending }),
     setShowGallery: showGallery => set({ showGallery }),
-    track(id, receipt, workspace) {
+    track(id, receipt, workspace, submittedMask) {
+      if (submittedMask !== undefined) submittedMasks.set(id, submittedMask)
       set(state => ({
         pending: { ...state.pending, [id]: { receipt, workspace } },
         sessions: state.sessions.map(session => session.id === receipt.sessionId
@@ -213,6 +218,8 @@ export const useStudioImageEdit = create<StudioImageEditState>((set, get) => {
       if (!entry) return
       const pending = { ...get().pending }
       delete pending[id]
+      const submittedMask = submittedMasks.get(id)
+      submittedMasks.delete(id)
       const { receipt, workspace } = entry
       const results = paths.flatMap(path => {
         const label = path.split(/[\\/]/).pop()
@@ -220,11 +227,22 @@ export const useStudioImageEdit = create<StudioImageEditState>((set, get) => {
         const url = getFileUrl(label, workspace)
         return [{ id: url, label, url, parentId: receipt.source.id }]
       })
-      set(state => ({ pending, sessions: state.sessions.map(session => {
-        if (session.id !== receipt.sessionId) return session
+      set(state => {
+        const session = state.sessions.find(item => item.id === receipt.sessionId)
+        if (!session) return { pending }
         const known = new Set(session.versions.map(asset => asset.id))
-        return { ...session, versions: [...session.versions, ...results.filter(asset => !known.has(asset.id))] }
-      }) }))
+        const additions = results.filter(asset => !known.has(asset.id))
+        const canAdvance = submittedMask !== undefined && state.sessionId === session.id
+          && session.lastJobId === id && session.sourceId === receipt.source.id
+          && state.mask === submittedMask && !state.maskPending
+        const nextSource = canAdvance ? additions.at(-1) : undefined
+        const updated = { ...session, sourceId: nextSource?.id ?? session.sourceId,
+          versions: [...session.versions, ...additions] }
+        return {
+          pending, sessions: state.sessions.map(item => item.id === session.id ? updated : item),
+          ...(nextSource ? { mask: null, maskPending: false } : {}),
+        }
+      })
       persist()
     },
   }

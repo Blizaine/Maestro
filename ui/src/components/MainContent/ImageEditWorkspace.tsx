@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type SyntheticEvent } from 'react'
-import { Brush, Columns2, Ellipsis, Eraser, History, ImagePlus, Images, Loader2, MessageSquare, Minus, MoveHorizontal, Plus, ScanSearch, Square, Trash2, WandSparkles, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { Brush, Columns2, Ellipsis, Eraser, History, ImagePlus, Images, Loader2, MessageSquare, Minus, MoveHorizontal, Plus, ScanSearch, Square, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react'
 import { fitImageToStage, mapPointerToImage, type ImageEditPoint } from './imageEditGeometry'
 import { useImageEditSelection, type ImageEditObjectMask, type ObjectSelectionIntent, type ObjectSelectionScope } from './useImageEditSelection'
 
@@ -18,10 +18,9 @@ export interface ImageEditVersion extends ImageEditAsset {
 
 export interface ImageEditWorkspaceProps {
   source?: ImageEditAsset
-  result?: ImageEditAsset
+  comparison?: { before: ImageEditAsset; after: ImageEditAsset }
   versions: ImageEditVersion[]
   onChooseVersion: (id: string) => void
-  onUseResult: () => void
   onMaskChange: (mask: File | null) => void
   onMaskPendingChange?: (pending: boolean) => void
   maskFile?: File
@@ -34,7 +33,6 @@ export interface ImageEditWorkspaceProps {
 
 type DrawTool = 'brush' | 'rectangle' | 'erase'
 type MaskTool = DrawTool | 'object'
-type CanvasView = 'edit' | 'result' | 'compare'
 type PreviewRect = { sourceKey: string; start: ImageEditPoint; end: ImageEditPoint }
 type MaskCommit = { sourceKey: string; sequence: number }
 type ManualMaskEdit =
@@ -137,10 +135,9 @@ function drawManualEdit(context: CanvasRenderingContext2D, edit: ManualMaskEdit)
 
 export function ImageEditWorkspace({
   source,
-  result,
+  comparison,
   versions,
   onChooseVersion,
-  onUseResult,
   onMaskChange,
   onMaskPendingChange,
   maskFile,
@@ -151,7 +148,7 @@ export function ImageEditWorkspace({
   onDescribeEdit,
 }: ImageEditWorkspaceProps) {
   const sourceKey = source ? `${source.id}\u0000${source.url}` : ''
-  const resultKey = result ? `${result.id}\u0000${result.url}` : ''
+  const comparisonKey = comparison ? `${comparison.before.id}\u0000${comparison.after.id}` : ''
   const stageRef = useRef<HTMLDivElement>(null)
   const sheetRef = useRef<HTMLDialogElement>(null)
   const frameRef = useRef<HTMLDivElement>(null)
@@ -174,13 +171,12 @@ export function ImageEditWorkspace({
   const [sourceNaturalSize, setSourceNaturalSize] = useState({ width: 0, height: 0 })
   const [loadedSourceKey, setLoadedSourceKey] = useState('')
   const [failedSourceKey, setFailedSourceKey] = useState('')
-  const [failedResultKey, setFailedResultKey] = useState('')
+  const [failedComparisonKey, setFailedComparisonKey] = useState('')
   const [zoomState, setZoomState] = useState({ sourceKey, value: 1 })
   const [tool, setTool] = useState<MaskTool>('object')
   const [sheet, setSheet] = useState<'tools' | 'history'>('tools')
   const [brushSize, setBrushSize] = useState(32)
-  const [viewChoice, setViewChoice] = useState<{ key: string; mode: CanvasView }>({ key: resultKey, mode: 'edit' })
-  const [resultImage, setResultImage] = useState<{ key: string; width: number; height: number } | null>(null)
+  const [selectedComparisonKey, setSelectedComparisonKey] = useState('')
   const [comparePosition, setComparePosition] = useState(50)
   const [previewRect, setPreviewRect] = useState<PreviewRect | null>(null)
   const [maskCommit, setMaskCommit] = useState<MaskCommit | null>(null)
@@ -202,17 +198,15 @@ export function ImageEditWorkspace({
   const naturalSize = loadedSourceKey === sourceKey && sourceNaturalSize.width > 0
     ? sourceNaturalSize
     : null
-  const resultFailed = !!resultKey && failedResultKey === resultKey
-  const viewMode = !result || resultFailed ? 'edit' : viewChoice.key === resultKey ? viewChoice.mode : 'result'
-  const editing = viewMode === 'edit'
-  const comparing = viewMode === 'compare'
-  const readyResult = resultImage?.key === resultKey ? resultImage : null
-  const showResult = !editing && !!readyResult
-  const frameSize = viewMode === 'result' && readyResult ? readyResult : naturalSize
+  const comparisonFailed = !!comparisonKey && failedComparisonKey === comparisonKey
+  const canCompare = Boolean(comparisonKey && naturalSize && !comparisonFailed)
+  const comparing = canCompare && selectedComparisonKey === comparisonKey
+  const shownComparison = comparing ? comparison : undefined
+  const editing = !comparing
   const zoom = zoomState.sourceKey === sourceKey ? zoomState.value : 1
-  const imageSize = useMemo(() => frameSize
-    ? fitImageToStage(frameSize.width, frameSize.height, stageSize.width, stageSize.height)
-    : { width: 0, height: 0 }, [frameSize, stageSize.height, stageSize.width])
+  const imageSize = useMemo(() => naturalSize
+    ? fitImageToStage(naturalSize.width, naturalSize.height, stageSize.width, stageSize.height)
+    : { width: 0, height: 0 }, [naturalSize, stageSize.height, stageSize.width])
   const hasStageImage = imageSize.width > 0 && imageSize.height > 0
 
   const updateStageSize = useCallback((width: number, height: number) => {
@@ -607,7 +601,6 @@ export function ImageEditWorkspace({
   const sourceFailed = Boolean(sourceKey && failedSourceKey === sourceKey)
   const selectedVersion = versions.find(version => version.isSelected)
     || versions.find(version => version.isSelected === undefined && version.id === source?.id)
-  const canCompare = Boolean(readyResult && naturalSize && !resultFailed)
   const preview = editing && previewRect?.sourceKey === sourceKey && naturalSize ? previewRect : null
 
   const showObjectTools = allowMask && tool === 'object' && editing
@@ -618,13 +611,13 @@ export function ImageEditWorkspace({
     sheetRef.current?.showModal()
   }
   const closeSheet = () => sheetRef.current?.close()
-  const switchView = (mode: CanvasView) => {
+  const showComparison = (show: boolean) => {
     closeSheet()
     cancelObjectTap()
     objectSelection.cancel()
     setHoveredObject(null)
     setKeyPoint(null)
-    setViewChoice({ key: resultKey, mode })
+    setSelectedComparisonKey(show ? comparisonKey : '')
   }
   const moveCompare = (event: ReactPointerEvent<HTMLInputElement>) => {
     const bounds = event.currentTarget.getBoundingClientRect()
@@ -684,13 +677,6 @@ export function ImageEditWorkspace({
       <span className="w-8 text-right tabular-nums">{brushSize}px</span>
     </label>
   )
-  const useResultButton = result && (
-    <button type="button" onClick={() => { closeSheet(); onUseResult() }}
-      className={`${buttonClass} border-accent-blue/40 text-accent-blue hover:border-accent-blue ${compact ? 'min-h-11' : 'min-h-8'}`}>
-      <Plus size={14} aria-hidden="true" />
-      Use result as source
-    </button>
-  )
   const zoomButtonClass = `${buttonClass} px-0 ${compact ? 'h-11 w-11' : 'min-h-8 w-8'}`
   const zoomControls = (
     <div role="group" aria-label="Canvas zoom" className="flex items-center gap-1">
@@ -712,7 +698,7 @@ export function ImageEditWorkspace({
   const compareButton = (
     <button type="button" aria-pressed={comparing}
       aria-label="Compare before and after" title="Compare before and after"
-      disabled={!canCompare} onClick={() => switchView(comparing ? 'result' : 'compare')}
+      disabled={!canCompare} onClick={() => showComparison(!comparing)}
       className={compact
         ? `${compactButtonClass} min-[360px]:w-auto min-[360px]:gap-1.5 min-[360px]:px-2.5 ${comparing ? activeButtonClass : 'border-border bg-bg-tertiary'}`
         : `${buttonClass} min-h-8 px-2 ${comparing ? activeButtonClass : ''}`}>
@@ -722,7 +708,7 @@ export function ImageEditWorkspace({
   )
   const editMaskButton = (
     <button type="button" aria-label="Return to mask editing" title="Return to mask editing"
-      onClick={() => switchView('edit')}
+      onClick={() => showComparison(false)}
       className={compact ? `${compactButtonClass} border-transparent` : `${buttonClass} min-h-8 px-2`}>
       <Brush size={compact ? 18 : 15} aria-hidden="true" />
       {!compact && 'Edit mask'}
@@ -803,7 +789,6 @@ export function ImageEditWorkspace({
                 {source?.label || 'No image selected'}
               </p>
             </div>
-            {useResultButton}
           </header>
 
           <div data-testid="image-edit-toolbar" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-bg-primary/40 px-4 py-2">
@@ -830,7 +815,7 @@ export function ImageEditWorkspace({
       <div
         ref={stageRef}
         role="region"
-        aria-label={comparing ? 'Before and after image comparison' : editing ? 'Image editing canvas' : 'Edited image preview'}
+        aria-label={comparing ? 'Before and after image comparison' : 'Image editing canvas'}
         className={`relative flex flex-1 items-center justify-center overflow-hidden bg-media-canvas ${compact ? 'min-h-0' : 'min-h-[14rem]'}`}
       >
         <svg aria-hidden="true" width="0" height="0" className="pointer-events-none absolute">
@@ -880,30 +865,22 @@ export function ImageEditWorkspace({
               transformOrigin: 'center center',
             }}
           >
-            {result?.url && !resultFailed && (
-              <img
-                key={resultKey}
-                src={result.url}
-                alt={`Edited result: ${result.label}`}
-                aria-hidden={!showResult}
-                draggable={false}
-                className={`pointer-events-none absolute inset-0 h-full w-full select-none object-contain ${showResult ? '' : 'invisible'}`}
-                onLoad={event => setResultImage({
-                  key: resultKey,
-                  width: event.currentTarget.naturalWidth,
-                  height: event.currentTarget.naturalHeight,
-                })}
-                onError={() => setFailedResultKey(resultKey)}
-              />
-            )}
-            {(!showResult || comparing) && (
+            <img
+              src={shownComparison?.after.url ?? source.url}
+              alt={shownComparison ? `After: ${shownComparison.after.label}` : source.label}
+              draggable={false}
+              className="pointer-events-none absolute inset-0 h-full w-full select-none object-contain"
+              onError={shownComparison ? () => setFailedComparisonKey(comparisonKey) : undefined}
+            />
+            {shownComparison && (
               <div className="absolute inset-0 overflow-hidden"
-                style={comparing && showResult ? { clipPath: `inset(0 ${100 - comparePosition}% 0 0)` } : undefined}>
+                style={{ clipPath: `inset(0 ${100 - comparePosition}% 0 0)` }}>
                 <img
-                  src={source.url}
-                  alt={comparing ? `Before: ${source.label}` : source.label}
+                  src={shownComparison.before.url}
+                  alt={`Before: ${shownComparison.before.label}`}
                   draggable={false}
-                  className="pointer-events-none h-full w-full select-none object-fill"
+                  className="pointer-events-none h-full w-full select-none object-contain"
+                  onError={() => setFailedComparisonKey(comparisonKey)}
                 />
               </div>
             )}
@@ -953,7 +930,7 @@ export function ImageEditWorkspace({
                 }}
               />
             )}
-            {comparing && showResult && (
+            {shownComparison && (
               <>
                 <input
                   aria-label="Before and after split position"
@@ -1034,12 +1011,8 @@ export function ImageEditWorkspace({
           </div>
         )}
 
-        {!editing && !showResult && (
-          <p role="status" className="pointer-events-none absolute bottom-3 z-10 rounded-lg bg-bg-secondary/95 px-3 py-2 text-xs text-text-primary shadow-lg">Loading result…</p>
-        )}
-
-        {resultFailed && (
-          <p role="alert" className="absolute bottom-16 left-1/2 z-20 -translate-x-1/2 rounded-lg border border-border bg-bg-secondary/95 px-3 py-2 text-xs text-text-primary shadow-lg">Couldn’t load the result preview.</p>
+        {comparisonFailed && (
+          <p role="alert" className="absolute bottom-16 left-1/2 z-20 -translate-x-1/2 rounded-lg border border-border bg-bg-secondary/95 px-3 py-2 text-xs text-text-primary shadow-lg">Couldn’t load the comparison image.</p>
         )}
       </div>
 
@@ -1051,12 +1024,6 @@ export function ImageEditWorkspace({
               <div className="flex items-center gap-0.5">
                 {compareButton}
                 {editMaskButton}
-                <button type="button" aria-label="Use result as source" title="Edit this result"
-                  disabled={!canCompare} onClick={onUseResult}
-                  className={`${compactButtonClass} border-transparent text-accent-blue min-[400px]:w-auto min-[400px]:gap-1.5 min-[400px]:px-2`}>
-                  <WandSparkles size={18} aria-hidden="true" />
-                  <span className="hidden min-[400px]:inline">Edit result</span>
-                </button>
               </div>
             )}
             <div className="ml-auto flex shrink-0 items-center gap-0.5">
@@ -1098,10 +1065,7 @@ export function ImageEditWorkspace({
                         <div className="flex flex-wrap items-center gap-1.5">{objectControls}</div>
                       </div>
                     )}
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {zoomControls}
-                      {useResultButton}
-                    </div>
+                    {zoomControls}
                   </>
                 )}
               </div>

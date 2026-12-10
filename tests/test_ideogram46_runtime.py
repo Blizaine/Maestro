@@ -215,11 +215,40 @@ def test_runtime_receives_source_and_composites_white_mask_over_generated_pixels
     assert result.size == source.size
     assert result.getpixel((10, 128)) == (0, 0, 255)
     assert result.getpixel((240, 128)) == (255, 0, 0)
-    _, call = pipeline.calls[0]
+    caption, call = pipeline.calls[0]
+    assert caption == (
+        "Edit the right area of the first image. Apply the requested change naturally "
+        "in that area and preserve the rest of the image. Requested change: Change the right half."
+    )
     assert call["width"] is None and call["height"] is None
     assert call["num_steps"] == 12
     assert call["mu"] == 1.25 and call["std"] == 2.25 and call["alpha"] == 0.25
     assert call["snapback"] is True
+
+
+@pytest.mark.parametrize("prompt", ["Ice cream cone", EDIT_JSON])
+def test_runtime_reports_an_edit_that_only_changed_pixels_outside_the_mask(prompt):
+    source = Image.new("RGB", (600, 400), "blue")
+    mask = Image.new("L", source.size)
+    mask.paste(255, (75, 22, 226, 206))
+    output = source.copy()
+    output.putpixel((500, 300), (255, 0, 0))
+    captions = []
+
+    def pipeline(caption, **_kwargs):
+        captions.append(caption)
+        return [output]
+
+    with pytest.raises(ValueError, match="Ideogram made no change in the selected area"):
+        Ideogram46Runtime(pipeline).generate(
+            prompt=prompt, references=[source], width=None, height=None, seed=17,
+            mode="edit", region_mask=mask, match_source=True,
+        )
+    expected = prompt if prompt == EDIT_JSON else (
+        "Edit the upper-left area of the first image. Apply the requested change naturally "
+        "in that area and preserve the rest of the image. Requested change: Ice cream cone"
+    )
+    assert captions == [expected]
 
 
 def test_region_mask_rejects_empty_and_mismatched_dimensions():

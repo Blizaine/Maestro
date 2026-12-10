@@ -15,10 +15,12 @@ consolidate the changes carried forward from v4.4.0.
 - Open Image Edit from the Gallery and toggle the canvas from the sidecar. Use
   local SAM 3.1 to select individual details, expand to an enclosing subject
   with a double-tap, and combine or refine regions with points and brush strokes.
-- Show the result on the canvas when the edit completes. Drag the Before/After
-  divider, keep editing the original mask, or use the result as the new base.
-- Keep the original canvas and protected pixels in supported region edits.
-  Put Clear mask on the main mobile toolbar.
+- Continue editing directly on each finished result with a fresh mask and
+  Before/After comparison to the previous version. Reloading clears the active
+  source so you can start a new edit or reopen a saved one from the Gallery.
+- Give Ideogram the selected region's location for plain-language edits and
+  flag unchanged results. Preserve the source canvas and pixels outside the
+  region. Put Clear mask on the main mobile toolbar.
 
 ### Setup and H3 References
 

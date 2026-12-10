@@ -68,6 +68,8 @@ const imageFixtures = new Map([
   ['product.png', solidPng(80, 80, [210, 70, 60])],
   ['style.png', solidPng(96, 64, [70, 170, 110])],
   ['ideogram-edit-result.png', solidPng(SOURCE_SIZE.width, SOURCE_SIZE.height, [190, 130, 40])],
+  ['ideogram-hand-result.png', solidPng(SOURCE_SIZE.width, SOURCE_SIZE.height, [90, 160, 110])],
+  ['ideogram-queued-result.png', solidPng(SOURCE_SIZE.width, SOURCE_SIZE.height, [90, 110, 160])],
 ])
 
 const selectionWidth = 80
@@ -260,7 +262,6 @@ async function openApp(browser, bundle, css, viewport, touch = false) {
   page.on('console', message => { if (message.type() === 'error') errors.push(`console: ${message.text()}`) })
   await page.addInitScript(() => {
     localStorage.setItem('maestro_welcome_seen_v1', '1')
-    localStorage.removeItem('maestro-studio-image-edits')
   })
   await page.route('**/*', async route => {
     const request = route.request()
@@ -329,8 +330,12 @@ async function openApp(browser, bundle, css, viewport, touch = false) {
     }
     if (url.pathname.startsWith('/api/v1/status/')) {
       const jobId = decodeURIComponent(url.pathname.slice('/api/v1/status/'.length))
-      return json(jobId === 'ideogram-test-2'
-        ? { job_id: jobId, status: 'completed', progress: 100, step: 4, total_steps: 4, phase: 'Complete', message: 'Complete', output_files: ['ideogram-edit-result.png'] }
+      const outputs = {
+        'ideogram-test-2': ['ideogram-edit-result.png'],
+        'ideogram-test-3': ['ideogram-hand-result.png'],
+      }[jobId]
+      return json(outputs
+        ? { job_id: jobId, status: 'completed', progress: 100, step: 4, total_steps: 4, phase: 'Complete', message: 'Complete', output_files: outputs }
         : { job_id: jobId, status: 'held', progress: 0, step: 0, total_steps: 4, phase: 'Waiting in queue', message: 'Waiting in queue', output_files: [] })
     }
     if (url.pathname === '/api/v1/downloads/active') return json({ downloads: [] })
@@ -443,40 +448,102 @@ async function testImageEdit(browser, bundle, css) {
     assert.deepEqual(fixture.submissions[1].image_refs, queued.image_refs)
     assert.equal(fixture.submissions[1].image_mask, queued.image_mask)
 
-    const resultPreview = page.getByRole('region', { name: 'Edited image preview', exact: true })
-    await resultPreview.waitFor()
-    const resultImage = resultPreview.getByRole('img', { name: 'Edited result: ideogram-edit-result.png', exact: true })
-    await resultImage.waitFor()
-    assert.equal(await resultImage.count(), 1, 'A completed Image Edit immediately displays its labeled result preview.')
+    const imageEditCanvas = page.getByRole('region', { name: 'Image editing canvas', exact: true })
+    await page.waitForFunction(() => {
+      const state = window.imageEditStore.getState()
+      const session = state.sessions.find(item => item.id === state.sessionId)
+      return session?.sourceId.includes('ideogram-edit-result.png')
+    })
+    const firstResultImage = imageEditCanvas.getByRole('img', { name: 'ideogram-edit-result.png', exact: true })
+    await firstResultImage.waitFor()
+    const firstHandoff = await page.evaluate(() => {
+      const state = window.imageEditStore.getState()
+      const session = state.sessions.find(item => item.id === state.sessionId)
+      const source = session?.versions.find(asset => asset.id === session.sourceId)
+      return { label: source?.label, mask: state.mask, lastJobId: session?.lastJobId }
+    })
+    assert.equal(firstHandoff.label, 'ideogram-edit-result.png', 'Apply Edit makes its completed output the active canvas source.')
+    assert.equal(firstHandoff.mask, null, 'The submitted mask is cleared when the completed result becomes active.')
+    assert.equal(firstHandoff.lastJobId, 'ideogram-test-2')
+    assert.equal(await page.getByRole('button', { name: 'Use result as source' }).count(), 0,
+      'The completed result is already active without a separate source handoff action.')
+    assert.equal(await firstResultImage.count(), 1, 'The active canvas displays the completed result by file name.')
+    const firstImmediateMask = Buffer.from(fixture.masks.at(-1))
+
     const imageEditToolbar = page.getByTestId('image-edit-toolbar')
     const compareButton = imageEditToolbar.getByRole('button', { name: 'Compare before and after', exact: true })
     assert.equal(await compareButton.count(), 1, 'Compare is a direct, visible image-edit toolbar action after a result.')
     assert.equal(await compareButton.isDisabled(), false)
-    const retainedMaskCanvas = page.locator('canvas[aria-label^="Mask drawing surface"]')
-    const originalMaskCanvas = await retainedMaskCanvas.evaluate(canvas => canvas.toDataURL())
     await compareButton.click()
     const comparison = page.getByRole('region', { name: 'Before and after image comparison', exact: true })
     await comparison.waitFor()
-    const splitSlider = comparison.getByRole('slider', { name: 'Before and after split position', exact: true })
-    await splitSlider.waitFor()
+    await comparison.getByRole('img', { name: 'Before: source.png', exact: true }).waitFor()
+    await comparison.getByRole('img', { name: 'After: ideogram-edit-result.png', exact: true }).waitFor()
     assert.equal(await compareButton.getAttribute('aria-pressed'), 'true')
-    await compareButton.click()
-    await resultPreview.waitFor()
-    assert.equal(await comparison.count(), 0, 'Toggling Compare off returns to the full result preview.')
     await page.getByRole('button', { name: 'Return to mask editing', exact: true }).click()
-    await page.getByRole('region', { name: 'Image editing canvas', exact: true }).waitFor()
-    await retainedMaskCanvas.waitFor()
-    assert.equal(await retainedMaskCanvas.evaluate(canvas => canvas.toDataURL()), originalMaskCanvas,
-      'Return to mask editing preserves the original mask after comparing the result.')
+    await imageEditCanvas.waitFor()
+    await firstResultImage.waitFor()
+    assert.equal(await comparison.count(), 0, 'Returning from comparison restores the editable active result.')
+    await page.waitForFunction(() => window.imageEditStore.getState().mask === null
+      && !window.imageEditStore.getState().maskPending)
+    assert.equal(await maskCanvas.evaluate(canvas => canvas.getContext('2d').getImageData(100, 85, 1, 1).data[3]), 0,
+      'The previous source mask is absent from the new result canvas.')
 
-    await page.getByRole('button', { name: 'Use result as source' }).waitFor()
-    await page.getByRole('button', { name: /Choose ideogram-edit-result\.png/ }).waitFor()
-    await page.getByRole('button', { name: 'Use result as source' }).click()
-    await page.waitForFunction(() => window.imageEditStore.getState().sessions.find(session => session.id === window.imageEditStore.getState().sessionId)?.sourceId.includes('ideogram-edit-result.png'))
-    assert.equal(await page.getByRole('button', { name: 'Choose source.png' }).count(), 1, 'The original source remains available in edit history.')
+    await page.getByRole('button', { name: 'Rectangle mask tool', exact: true }).click()
+    const handMaskBounds = await maskCanvas.boundingBox()
+    assert.ok(handMaskBounds && handMaskBounds.width > 0 && handMaskBounds.height > 0,
+      'The first result is ready for the next edit mask.')
+    await page.mouse.move(handMaskBounds.x + handMaskBounds.width * 0.72, handMaskBounds.y + handMaskBounds.height * 0.58)
+    await page.mouse.down()
+    await page.mouse.move(handMaskBounds.x + handMaskBounds.width * 0.93, handMaskBounds.y + handMaskBounds.height * 0.86, { steps: 3 })
+    await page.mouse.up()
+    await page.waitForFunction(() => window.imageEditStore.getState().mask instanceof File
+      && !window.imageEditStore.getState().maskPending)
+    await page.getByLabel('Generation prompt').fill('Adjust only the hand to rest naturally at the side.')
+    const masksBeforeSecondEdit = fixture.masks.length
+    await applyButton.click()
+    await page.waitForFunction(() => {
+      const state = window.imageEditStore.getState()
+      const session = state.sessions.find(item => item.id === state.sessionId)
+      return session?.sourceId.includes('ideogram-hand-result.png')
+    })
+    assert.equal(fixture.submissions.length, 3, 'The second immediate edit submits a new request.')
+    const secondEdit = fixture.submissions[2]
+    assert.equal(secondEdit._queue_mode, 'now')
+    assert.equal(secondEdit._studio_image_edit.instruction, 'Adjust only the hand to rest naturally at the side.')
+    assert.equal(secondEdit._studio_image_edit.source.label, 'ideogram-edit-result.png',
+      'The second edit receipt identifies the first result as its source.')
+    assert.match(secondEdit._studio_image_edit.source.id, /ideogram-edit-result\.png/)
+    assert.equal(secondEdit._studio_image_edit.original.label, 'source.png')
+    assert.deepEqual(secondEdit.image_refs, ['/fixture/ideogram-edit-result.png', '/fixture/product.png', '/fixture/style.png'],
+      'The second request sends the first result as its base image, ahead of the supporting references.')
+    assert.equal(secondEdit.image_mask, '/fixture/image-edit-mask.png')
+    assert.equal(fixture.masks.length, masksBeforeSecondEdit + 1, 'The second edit uploads its newly drawn mask.')
+    const secondMask = Buffer.from(fixture.masks.at(-1))
+    assert.equal(firstImmediateMask.equals(secondMask), false, 'The hand-region mask bytes differ from the jacket-region mask.')
+
+    const secondResultImage = imageEditCanvas.getByRole('img', { name: 'ideogram-hand-result.png', exact: true })
+    await secondResultImage.waitFor()
+    const secondHandoff = await page.evaluate(() => {
+      const state = window.imageEditStore.getState()
+      const session = state.sessions.find(item => item.id === state.sessionId)
+      const source = session?.versions.find(asset => asset.id === session.sourceId)
+      return { label: source?.label, parentId: source?.parentId, mask: state.mask }
+    })
+    assert.equal(secondHandoff.label, 'ideogram-hand-result.png', 'The second completed output becomes the active canvas source.')
+    assert.match(secondHandoff.parentId, /ideogram-edit-result\.png/)
+    assert.equal(secondHandoff.mask, null, 'The second submitted mask is cleared after completion.')
+
     await page.getByRole('button', { name: /Choose source\.png/ }).click()
     await page.waitForFunction(() => window.imageEditStore.getState().sessions.find(session => session.id === window.imageEditStore.getState().sessionId)?.sourceId.includes('source.png'))
-    assert.equal(await page.getByRole('button', { name: /Choose ideogram-edit-result\.png/ }).count(), 1, 'The generated result remains available to branch another edit.')
+    await page.getByRole('button', { name: /Choose ideogram-edit-result\.png/ }).click()
+    await page.waitForFunction(() => window.imageEditStore.getState().sessions.find(session => session.id === window.imageEditStore.getState().sessionId)?.sourceId.includes('ideogram-edit-result.png'))
+    await page.getByRole('button', { name: /Choose ideogram-hand-result\.png/ }).click()
+    await page.waitForFunction(() => window.imageEditStore.getState().sessions.find(session => session.id === window.imageEditStore.getState().sessionId)?.sourceId.includes('ideogram-hand-result.png'))
+    assert.equal(await page.getByRole('button', { name: /Choose source\.png/ }).count(), 1, 'The original source remains available in edit history.')
+    assert.equal(await page.getByRole('button', { name: /Choose ideogram-edit-result\.png/ }).count(), 1, 'The first result remains available to branch another edit.')
+
+    await secondResultImage.waitFor()
 
     assert.deepEqual(fixture.uploads.slice(0, 3).map(upload => upload.name), ['source.png', 'product.png', 'style.png'],
       'Source and supporting files are uploaded in the same order as the edit references.')
@@ -505,8 +572,60 @@ async function testImageEdit(browser, bundle, css) {
     assert.ok(mask.editable > 0 && mask.protectedPixels > 0, 'The mask contains editable and protected pixels.')
     assert.equal(mask.intermediate, 0, 'The mask has binary black or white coverage.')
     assert.equal(mask.transparent, 0, 'The exported mask is opaque.')
+    await page.evaluate(() => {
+      const key = 'maestro-studio-image-edits'
+      const saved = JSON.parse(localStorage.getItem(key))
+      saved.sessionId = window.imageEditStore.getState().sessionId
+      localStorage.setItem(key, JSON.stringify(saved))
+    })
+    await page.reload()
+    await page.addStyleTag({ content: css })
+    await page.addScriptTag({ content: bundle })
+    await page.evaluate(() => window.setup())
+    await useEditWorkflow(page)
+    const editInputs = page.getByRole('region', { name: 'Image Edit inputs' })
+    assert.equal(await editInputs.getByRole('button', { name: 'Show edit canvas', exact: true }).isDisabled(), true,
+      'Refreshing clears the active source even when an older version saved its session ID.')
+    assert.equal(await editInputs.getByRole('button', { name: 'Upload', exact: true }).isVisible(), true)
+    assert.equal(await editInputs.getByText('Supporting images', { exact: true }).count(), 0)
+    assert.equal(await page.getByRole('button', { name: 'Need source', exact: true }).isDisabled(), true,
+      'A refreshed workspace requires an explicitly selected source.')
+    assert.ok(await page.evaluate(() => window.imageEditStore.getState().pending['ideogram-test-1']),
+      'A queued edit can still be reconciled after refreshing.')
+
+    await page.getByLabel('Upload source image').setInputFiles({ name: 'source.png', mimeType: 'image/png', buffer: imageFixtures.get('source.png') })
+    await page.getByRole('button', { name: /Choose ideogram-edit-result\.png/ }).waitFor()
+    await page.getByRole('button', { name: /Choose ideogram-hand-result\.png/ }).waitFor()
+    const activeReferenceRoles = await page.evaluate(() => {
+      const state = window.imageEditStore.getState()
+      return state.sessions.find(session => session.id === state.sessionId)?.references.map(reference => [reference.label, reference.role])
+    })
+    assert.deepEqual(activeReferenceRoles, roles, 'Reselecting the source reopens its existing edit history and references.')
+    assert.equal(await page.evaluate(() => (
+      'sessionId' in JSON.parse(localStorage.getItem('maestro-studio-image-edits'))
+    )), false, 'Only edit history and pending jobs are persisted.')
+    await page.getByRole('button', { name: /Choose ideogram-hand-result\.png/ }).click()
+    await page.waitForFunction(() => window.imageEditStore.getState().sessions.find(session => session.id === window.imageEditStore.getState().sessionId)?.sourceId.includes('ideogram-hand-result.png'))
+    const beforeQueuedFinish = await page.evaluate(() => {
+      const state = window.imageEditStore.getState()
+      return state.sessions.find(session => session.id === state.sessionId)?.sourceId
+    })
+    await page.evaluate(() => window.imageEditStore.getState().finish('ideogram-test-1', ['ideogram-queued-result.png']))
+    const afterQueuedFinish = await page.evaluate(() => {
+      const state = window.imageEditStore.getState()
+      const session = state.sessions.find(item => item.id === state.sessionId)
+      return {
+        sourceId: session?.sourceId,
+        queuedOutput: session?.versions.some(asset => asset.label === 'ideogram-queued-result.png'),
+        pending: state.pending['ideogram-test-1'],
+      }
+    })
+    assert.equal(afterQueuedFinish.sourceId, beforeQueuedFinish,
+      'A held queue entry completing later does not replace the active result source.')
+    assert.equal(afterQueuedFinish.queuedOutput, true, 'A later queued output is still added to edit history.')
+    assert.equal(afterQueuedFinish.pending, undefined)
     assert.deepEqual(errors, [], 'The real App runs without browser errors during Image Edit.')
-    console.log('PASS Ideogram 4.6 Image Edit: uploads, role order, binary natural-size mask, queue/immediate payloads, result history and chaining')
+    console.log('PASS Ideogram 4.6 Image Edit: uploads, role order, masks, queue and immediate payloads, history, chaining and refresh')
   } finally {
     await context.close()
   }
@@ -897,47 +1016,64 @@ async function testGalleryObjectSelection(browser, bundle, css, viewport, touch)
         const imageEdit = window.imageEditStore.getState()
         const session = imageEdit.sessions.find(item => item.id === imageEdit.sessionId)
         const source = session.versions.find(asset => asset.id === session.sourceId)
+        const submittedMask = imageEdit.mask
+        if (!(submittedMask instanceof File)) throw new Error('The phone fixture has a submitted mask.')
         const receipt = {
           sessionId: session.id, source, original: source, references: [], preserve: true,
           instruction: 'A completed phone image edit.',
         }
-        imageEdit.track('ideogram-mobile-result', receipt, 'Fixture')
+        imageEdit.track('ideogram-mobile-result', receipt, 'Fixture', submittedMask)
         window.imageEditStore.getState().finish('ideogram-mobile-result', ['ideogram-edit-result.png'])
       })
-      const resultPreview = page.getByRole('region', { name: 'Edited image preview', exact: true })
-      await resultPreview.waitFor()
-      await resultPreview.getByRole('img', { name: 'Edited result: ideogram-edit-result.png', exact: true }).waitFor()
+      await page.waitForFunction(() => {
+        const state = window.imageEditStore.getState()
+        const session = state.sessions.find(item => item.id === state.sessionId)
+        return session?.sourceId.includes('ideogram-edit-result.png') && state.mask === null
+      })
+      const resultCanvas = page.getByRole('region', { name: 'Image editing canvas', exact: true })
+      await resultCanvas.waitFor()
+      await resultCanvas.getByRole('img', { name: 'ideogram-edit-result.png', exact: true }).waitFor()
       const resultToolbar = page.getByTestId('image-edit-toolbar')
-      const resultCompareButton = resultToolbar.getByRole('button', { name: 'Compare before and after', exact: true })
+      const resultCompareButton = resultCanvas.getByRole('button', { name: 'Compare before and after', exact: true })
       await resultCompareButton.waitFor()
-      const resultToolbarBounds = await resultToolbar.boundingBox()
+      const resultCanvasBounds = await resultCanvas.boundingBox()
       const resultCompareBounds = await resultCompareButton.boundingBox()
-      assert.ok(resultToolbarBounds && resultCompareBounds
-        && resultCompareBounds.x >= resultToolbarBounds.x
-        && resultCompareBounds.y >= resultToolbarBounds.y
-        && resultCompareBounds.x + resultCompareBounds.width <= resultToolbarBounds.x + resultToolbarBounds.width + 1
-        && resultCompareBounds.y + resultCompareBounds.height <= resultToolbarBounds.y + resultToolbarBounds.height + 1,
-      'After a result, Compare stays directly accessible inside the mobile image-edit toolbar.')
+      assert.ok(resultCanvasBounds && resultCompareBounds
+        && resultCompareBounds.x >= resultCanvasBounds.x
+        && resultCompareBounds.y >= resultCanvasBounds.y
+        && resultCompareBounds.x + resultCompareBounds.width <= resultCanvasBounds.x + resultCanvasBounds.width + 1
+        && resultCompareBounds.y + resultCompareBounds.height <= resultCanvasBounds.y + resultCanvasBounds.height + 1,
+      'After a result, Compare stays directly accessible inside the mobile image-edit canvas.')
       await resultCompareButton.click()
       const comparison = page.getByRole('region', { name: 'Before and after image comparison', exact: true })
       await comparison.waitFor()
+      await comparison.getByRole('img', { name: 'Before: gallery-square-source.png', exact: true }).waitFor()
+      await comparison.getByRole('img', { name: 'After: ideogram-edit-result.png', exact: true }).waitFor()
       await comparison.getByRole('slider', { name: 'Before and after split position', exact: true }).waitFor()
-      assert.equal(await resultCompareButton.getAttribute('aria-pressed'), 'true')
-      await resultCompareButton.click()
-      await resultPreview.waitFor()
+      const comparingToolbarButton = resultToolbar.getByRole('button', { name: 'Compare before and after', exact: true })
+      await comparingToolbarButton.waitFor()
+      assert.equal(await comparingToolbarButton.getAttribute('aria-pressed'), 'true')
+      await comparingToolbarButton.click()
+      await resultCanvas.waitFor()
+      await resultCanvas.getByRole('img', { name: 'ideogram-edit-result.png', exact: true }).waitFor()
       assert.equal(await page.getByRole('slider', { name: 'Before and after split position', exact: true }).count(), 0,
-        'The mobile Compare toolbar button returns to the full result image.')
-      await resultToolbar.getByRole('button', { name: 'Return to mask editing', exact: true }).click()
-      await page.getByRole('region', { name: 'Image editing canvas', exact: true }).waitFor()
-      assert.equal(await sample(0.82, 0.5), 255, 'Mobile Return to mask editing retains the selected object mask.')
-      assert.equal(await page.evaluate(() => window.imageEditStore.getState().mask instanceof File), true)
+        'The mobile Compare toolbar button returns to the editable active result.')
+      assert.equal(await resultCanvas.getByRole('button', { name: 'Compare before and after', exact: true }).getAttribute('aria-pressed'), 'false')
+      assert.equal(await page.getByRole('button', { name: 'Object select tool', exact: true }).getAttribute('aria-pressed'), 'true',
+        'The new result starts with fresh mask tools.')
+      assert.equal(await sample(0.82, 0.5), 0, 'The previous source mask is cleared from the phone result canvas.')
+      assert.equal(await page.evaluate(() => window.imageEditStore.getState().mask), null)
       const clearMaskButton = resultToolbar.getByRole('button', { name: 'Clear mask', exact: true })
       assert.equal(await clearMaskButton.count(), 1, 'Clear mask is a direct icon action in the mobile toolbar.')
+      await resultToolbar.getByRole('button', { name: 'Brush mask tool', exact: true }).click()
+      await tapRegion(0.82, 0.5)
+      await page.waitForFunction(() => window.imageEditStore.getState().mask instanceof File
+        && !window.imageEditStore.getState().maskPending)
+      assert.equal(await sample(0.82, 0.5), 255, 'The phone can draw a fresh mask on the edited image.')
       await clearMaskButton.click()
       await page.waitForFunction(() => window.imageEditStore.getState().mask === null
         && !window.imageEditStore.getState().maskPending)
-      assert.equal(await sample(0.82, 0.5), 0, 'Clear mask removes the selected object from the phone toolbar.')
-      assert.equal(await sample(0.88, 0.85), 0, 'Clear mask also removes hand-painted pixels.')
+      assert.equal(await sample(0.82, 0.5), 0, 'Clear mask removes the fresh selection from the active result.')
     }
     assert.deepEqual(errors, [], 'Gallery and object selection run without browser errors.')
     console.log(`PASS Image Edit Gallery and smart object selection (${touch ? 'phone' : 'desktop'})`)

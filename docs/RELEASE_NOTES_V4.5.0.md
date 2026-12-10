@@ -26,11 +26,14 @@ bottom toolbar.
   to add to the mask. Double-tap for an enclosing subject when SAM 3.1 finds one.
 - Drag with Object Select to brush into the mask. Add or exclude points to
   refine an outline, or use the brush, rectangle and eraser directly.
-- Use **Describe edit** to open the prompt on mobile. The finished image
-  appears on the canvas. Drag the **Before/After** divider, return to your
-  mask, or use the result as the source for another edit.
-- Match the source canvas and preserve pixels outside a region mask when
-  applying a local edit.
+- Use **Describe edit** to open the prompt on mobile. A finished edit becomes
+  the active canvas with a fresh mask for the next edit. Use **Before/After**
+  to compare it with the preceding version or choose a version from history.
+- Reloading opens Image Edit with an empty source slot. Reopen a saved edit
+  from the Gallery.
+- Local edits match the source canvas and preserve pixels outside the mask.
+  Maestro adds the masked region's location to plain-language instructions
+  for Ideogram and reports when the selected area comes back unchanged.
 
 ## H3 References prompt enhancement
 

@@ -32,7 +32,7 @@ import { DEFAULT_AVATAR_SPEAKER_LOCATIONS, isLongCatAvatarModel, isMultiSpeakerA
 import { TITLE_MODEL } from '../editor/editorAnimatedTitles'
 import type { GenerateParams, OutputFile, MediaFilter, AspectRatio, ResolutionPreset, ScailResolutionProfile, GenerationJob, ModelFamily, ModelDef, GenerationMode, StudioVideoWorkflow, StudioVideoCreateRoute, StudioVideoEffectiveCreateRoute, StudioImageWorkflow, ModelOptions, SystemConfig, SettingsTab, OutputMetadata, MultiClip, ServicesConfig, LlmStatus, LlmModelOption, AudioAnalysisResult, PlannedClip, ClipPlan, DirectorClipImage, DirectorImageGenProgress, SpeakerMapping, DirectorSkill, DirectorShotImageGuidance, ShortFilmCharacter, ShortFilmPath, CivitAIModel, CivitAIDownload, PipelineListItem, PipelineClipState, PipelineRepairState, SavedPipelineState, DirectorQueueState, SystemDetectResponse, SystemStats, RecastCharacterMapping, RepaintRegionMapping, H3WindowPlan, MiniMaxH3Reference, AppMode } from '../types'
 import * as api from '../api/client'
-import { activeImageEditSession, imageEditAssetPath, imageEditReferenceNotes, readStudioImageEditReceipt, useStudioImageEdit, type StudioImageEditReceipt } from './useStudioImageEdit'
+import { activeImageEditSession, imageEditAssetPath, imageEditReferenceNotes, readStudioImageEditReceipt, useStudioImageEdit, type StudioImageEditMask, type StudioImageEditReceipt } from './useStudioImageEdit'
 import { applyThemePrefs, getStoredPrefs, type FamilyId, type ThemeMode, type ThemePrefs } from '../lib/theme'
 import {
   clearPikaFlexCacheSettings,
@@ -10027,6 +10027,7 @@ export const useStore = create<AppState>((set, get) => ({
     }
 
     let imageEditReceipt: StudioImageEditReceipt | undefined
+    let submittedImageEditMask: StudioImageEditMask | undefined
     if (state.generationMode === 'image' && state.studioImageWorkflow === 'image_edit') {
       const editState = useStudioImageEdit.getState()
       const session = activeImageEditSession(editState)
@@ -10057,6 +10058,7 @@ export const useStore = create<AppState>((set, get) => ({
           instruction, preserve: session.preserve,
           ...(mask ? { mask: { url: mask.url } } : {}),
         }
+        if (!holdForQueue) submittedImageEditMask = editState.mask
         if (!instruction.startsWith('{') && !instruction.startsWith('```') && session.references.length) {
           params.prompt = instruction + '\n\n' + imageEditReferenceNotes(session.references)
         }
@@ -10319,7 +10321,7 @@ export const useStore = create<AppState>((set, get) => ({
       } = await api.submitGeneration(params, holdForQueue)
 
       if (imageEditReceipt) {
-        useStudioImageEdit.getState().track(job_id, imageEditReceipt, params.workspace as string | undefined)
+        useStudioImageEdit.getState().track(job_id, imageEditReceipt, params.workspace as string | undefined, submittedImageEditMask)
       }
       clearCapturedEnhancement()
       // Also remember steps used by an applied recipe or restored output,
