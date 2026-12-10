@@ -4,13 +4,16 @@ Every public release announcement from Maestro's first public release onward, ne
 
 [Back to the README](../README.md#updates) · [Detailed changelog](../CHANGELOG.md)
 
-### v4.5.0 (2026-12-09)
+### v4.5.1 (2026-12-09)
 
 Available on **Main and Dev**. Add Ideogram 4.6 Dev FP8 and its Layout composer,
 SAM 3.1 selection and before/after comparison in Studio Image Edit, and more
 reliable H3 References dialogue enhancement. Use Pinokio's saved Hugging Face
-login to download the gated model on first use.
-[Release notes and v4.4.0 recap](RELEASE_NOTES_V4.5.0.md) · [Detailed changes](../CHANGELOG.md#450--2026-12-09)
+login to download the gated model on first use. Apply material changes to
+broad selections and use **Remove** to target multiple objects in one render.
+The optional GGUF CUDA kernels are now 1.0.34.
+
+[Consolidated release notes and v4.4.0 recap](RELEASE_NOTES_V4.5.1.md) · [Detailed changes](../CHANGELOG.md#451--2026-12-09)
 
 ### v4.4.0
 

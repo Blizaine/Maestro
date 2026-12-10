@@ -90,16 +90,101 @@ def clean_prompt(
     return prompt
 
 
+def _masked_removal_caption(prompt: str, mask: Image.Image) -> str | None:
+    """Direct a short removal command at each distinct area of a combined mask."""
+    if prompt.strip(" \t\r\n.!?").casefold() not in {
+        "delete", "erase", "remove", "remove all", "remove it", "remove this", "remove these", "remove them",
+        "remove selected", "remove selection", "remove the selection",
+    }:
+        return None
+
+    import cv2
+    import numpy as np
+
+    selected = (np.asarray(mask.convert("L")) >= 128).astype(np.uint8)
+    _, _, stats, centers = cv2.connectedComponentsWithStats(selected, connectivity=8)
+    positions = sorted(
+        (x, y)
+        for (x, y), stat in zip(centers[1:], stats[1:])
+        if stat[cv2.CC_STAT_AREA] >= 8
+    )
+    if len(positions) < 2:
+        return None
+
+    width, height = mask.size
+    instructions = []
+    # Keep the full selection in scope even when a brush mask has many fragments.
+    if len(positions) <= 16:
+        for x, y in positions:
+            instructions.append({
+                "type": "object_remove",
+                "desc": (
+                    f"Remove the selected object centered near {round(100 * x / width)}% from the left "
+                    f"and {round(100 * y / height)}% from the top in image 1. Completely remove this object, "
+                    "then continue the visible background naturally through the cleared area."
+                ),
+            })
+    caption = {
+        "instruction_caption": {
+            "high_level_instruction": (
+                f"Remove all {len(positions)} selected objects from the first image "
+                "and seamlessly fill each area with the surrounding background."
+            ),
+            "content_change_instructions": instructions,
+            "content_that_stay_the_same": [{
+                "type": "preserve",
+                "desc": (
+                    "Keep the first image's foreground subject, framing, lighting, "
+                    "and everything outside the selected regions intact."
+                ),
+            }],
+            "style_change_instructions": [],
+            "style_that_stay_the_same": [],
+        },
+    }
+    return json.dumps(caption, ensure_ascii=False, separators=(",", ":"))
+
+
 def _masked_edit_caption(
     prompt: str, bounds: tuple[int, int, int, int], size: tuple[int, int],
 ) -> str:
-    """Give plain-language edits the location that the compositing mask selects."""
+    """Guide plain-language edits using the size and location of the selection."""
     if prompt.lstrip().startswith(("{", "```")):
         return prompt
     left, top, right, bottom = bounds
     width, height = size
-    narrow = 3 * (right - left) < 2 * width
-    short = 3 * (bottom - top) < 2 * height
+    narrow = (right - left) < 0.60 * width
+    short = (bottom - top) < 0.60 * height
+    if not narrow and not short:
+        caption = {
+            "instruction_caption": {
+                "high_level_instruction": (
+                    "Apply the requested change to the complete visible target in the selected "
+                    f"region of the first image. Requested result: {prompt}."
+                ),
+                "content_change_instructions": [{
+                    "type": "object_edit",
+                    "desc": (
+                        "When replacing or recoloring an existing object, apply the requested "
+                        "appearance consistently across the object's front-facing surfaces, edges "
+                        "and all visible connected parts. Follow any narrower scope in the request."
+                    ),
+                }],
+                "content_that_stay_the_same": [{
+                    "type": "preserve",
+                    "desc": "Keep unrelated items, background, and subject details unchanged.",
+                }],
+                "style_change_instructions": [{
+                    "type": "material",
+                    "desc": (
+                        "If a material is specified, make its characteristic texture and highlights "
+                        f"clearly visible across all surfaces of the edited target. Requested appearance: {prompt}."
+                    ),
+                }],
+                "style_that_stay_the_same": [],
+            },
+        }
+        return json.dumps(caption, ensure_ascii=False, separators=(",", ":"))
     column = 3 * (left + right) // (2 * width)
     row = 3 * (top + bottom) // (2 * height)
     horizontal = ("left", "", "right")[column] if narrow else ""
@@ -503,8 +588,11 @@ class Ideogram46Runtime:
             width = height = None
         check_sizes([refs] if refs else None, width=width, height=height)
         caption = clean_prompt(prompt, mode=mode, references=refs)
-        if region_bounds is not None:
-            caption = _masked_edit_caption(caption, region_bounds, refs[0].size)
+        if region_mask is not None and region_bounds is not None:
+            caption = (
+                _masked_removal_caption(caption, region_mask)
+                or _masked_edit_caption(caption, region_bounds, refs[0].size)
+            )
         result = self.pipeline(
             caption,
             reference_images=[refs] if refs else None,

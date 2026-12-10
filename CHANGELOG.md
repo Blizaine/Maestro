@@ -3,10 +3,10 @@
 All notable changes to Maestro are documented here. The upstream WanGP
 pipeline's own history lives in [app/docs/CHANGELOG.md](app/docs/CHANGELOG.md).
 
-## [4.5.0] — 2026-12-09
+## [4.5.1] — 2026-12-09
 
-Public Main and Dev release. The [v4.5.0 release notes](docs/RELEASE_NOTES_V4.5.0.md)
-consolidate the changes carried forward from v4.4.0.
+Public Main and Dev release. The [v4.5.1 release notes](docs/RELEASE_NOTES_V4.5.1.md)
+include the full v4.5.0 changes and the v4.4.0 recap.
 
 ### Image generation and editing
 
@@ -21,6 +21,8 @@ consolidate the changes carried forward from v4.4.0.
 - Give Ideogram the selected region's location for plain-language edits and
   flag unchanged results. Preserve the source canvas and pixels outside the
   region. Put Clear mask on the main mobile toolbar.
+- Apply material changes across broad selections and use a short **Remove**
+  prompt to target several selected objects in one render.
 
 ### Setup and H3 References
 
@@ -30,6 +32,11 @@ consolidate the changes carried forward from v4.4.0.
 - Keep dialogue tied to the intended character and voice through H3 References
   enhancement. Resolve unambiguous first-name cues and recover incomplete
   drafts while preserving the source dialogue and audio settings.
+
+### Optional GGUF CUDA kernels
+
+- Update the optional GGUF CUDA kernels to 1.0.34 and verify all four SHA-256
+  pins. Maestro's GPU self-test passed on Windows with CUDA 12.8 and 13.0.
 
 ## [4.4.0]
 

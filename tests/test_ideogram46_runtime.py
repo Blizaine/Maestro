@@ -17,6 +17,7 @@ from models.ideogram46.bundle import BUNDLE_FILES, REPO_ID, REVISION, download_b
 from models.ideogram46.runtime import (  # noqa: E402
     Ideogram46Runtime,
     _load_indexed_component,
+    _masked_edit_caption,
     apply_region_mask,
     check_sizes,
     clean_prompt,
@@ -258,6 +259,51 @@ def test_region_mask_rejects_empty_and_mismatched_dimensions():
         apply_region_mask(output, base, Image.new("L", base.size, 0))
     with pytest.raises(ValueError, match="must match"):
         apply_region_mask(output, base, Image.new("L", (128, 128), 255))
+
+
+def test_broad_mask_guides_the_full_target_across_image_regions():
+    prompt = "Black leather jacket"
+    caption = _masked_edit_caption(prompt, (145, 267, 1000, 800), (1200, 800))
+
+    assert verify_native(caption, mode="edit") is None
+    instruction = json.loads(caption)["instruction_caption"]
+    assert "complete visible target" in instruction["high_level_instruction"]
+    assert prompt in instruction["high_level_instruction"]
+    assert "all visible connected parts" in instruction["content_change_instructions"][0]["desc"]
+    assert "texture and highlights" in instruction["style_change_instructions"][0]["desc"]
+    assert _masked_edit_caption(EDIT_JSON, (145, 267, 1000, 800), (1200, 800)) == EDIT_JSON
+
+
+def test_runtime_directs_short_removal_commands_at_each_disconnected_selection():
+    source = Image.new("RGB", (256, 256), "blue")
+    mask = Image.new("L", source.size)
+    boxes = [(31, 75, 50, 96), (112, 46, 133, 67), (192, 110, 213, 131)]
+    for box in boxes:
+        mask.paste(255, box)
+    mask.putpixel((100, 200), 255)  # A stray pixel is not another object.
+    captions = []
+
+    def pipeline(caption, **_kwargs):
+        captions.append(caption)
+        return [Image.new("RGB", source.size, "gray")]
+
+    result = Ideogram46Runtime(pipeline).generate(
+        prompt=" Remove! ", references=[source], width=None, height=None,
+        seed=17, mode="edit", region_mask=mask, match_source=True,
+    )
+
+    assert result is not None
+    assert result.getpixel((10, 10)) == source.getpixel((10, 10))
+    for left, top, _, _ in boxes:
+        assert result.getpixel((left, top)) == (128, 128, 128)
+    assert len(captions) == 1
+    assert verify_native(captions[0], mode="edit") is None
+    instruction = json.loads(captions[0])["instruction_caption"]
+    assert "Remove all 3 selected objects" in instruction["high_level_instruction"]
+    changes = instruction["content_change_instructions"]
+    assert [entry["type"] for entry in changes] == ["object_remove"] * 3
+    for change, (x, y) in zip(changes, [(16, 33), (48, 22), (79, 47)]):
+        assert f"{x}% from the left and {y}% from the top" in change["desc"]
 
 
 def test_bundle_readiness_is_local_metadata_only(tmp_path):

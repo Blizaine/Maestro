@@ -37,18 +37,22 @@ Runtime upgrades are explicit menu actions. A missing performance-runtime marker
 does not automatically run Update when you open the launcher. If offered,
 **Start with Compatibility Runtime** keeps the existing runtime available.
 
-### v4.5.0 (2026-12-09)
+### v4.5.1 (2026-12-09)
 
 - **Ideogram 4.6 Dev FP8.** Generate and edit locally with ordered image
   references and a visual Layout composer for text and object regions.
 - **Studio Image Edit.** Select details with SAM 3.1, refine with touch or brush
-  controls, and compare the finished image directly on the canvas.
+  controls, and compare the finished image directly on the canvas. Apply a
+  material change across a broad selection or type **Remove** to target several
+  selected objects in one render.
 - **H3 References.** Prompt enhancement preserves dialogue, character and voice
   bindings, and audio choices.
 - **Gated model setup.** Pinokio's saved Hugging Face login supports first-use
   downloads after the publisher grants access.
+- **GGUF CUDA kernels.** Install the optional 1.0.34 wheels with verified
+  SHA-256 hashes. Windows GPU checks cover CUDA 12.8 and 13.0.
 
-[Release notes and v4.4.0 recap](docs/RELEASE_NOTES_V4.5.0.md) · [Detailed changes](CHANGELOG.md#450--2026-12-09)
+[Consolidated release notes and v4.4.0 recap](docs/RELEASE_NOTES_V4.5.1.md) · [Detailed changes](CHANGELOG.md#451--2026-12-09)
 
 ### v4.4.0
 
