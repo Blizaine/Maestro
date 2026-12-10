@@ -38,6 +38,10 @@ _POSSESSIVE_EYES_ACTION_RE = re.compile(
 _DIALOGUE_OWNER_NAME_RE = re.compile(
     r"(?<!\w)([A-Z][A-Za-z0-9_'’-]*(?:\s+[A-Z][A-Za-z0-9_'’-]*){0,3})(?!\w)"
 )
+_RELATIVE_SPEECH_OWNER_RE = re.compile(
+    _DIALOGUE_OWNER_NAME_RE.pattern + r"(?:[ \t]*,[ \t]*|[ \t]+)"
+    r"(?i:who[ \t]+(?:(?:then|[\w-]+ly)[ \t]+)?)$"
+)
 _DIALOGUE_OWNER_LEADING_WORDS = {
     "a", "after", "an", "and", "as", "at", "both", "during", "from",
     "he", "her", "his", "immediately", "in", "inside", "it", "later",
@@ -435,6 +439,23 @@ def _clean_ref2va_dialogue_owner_name(value: str) -> str:
     return candidate
 
 
+def _ref2va_relative_speech_owner(before_verb: str) -> str:
+    """Find the speaker in a direct relative clause such as "Sam, who says"."""
+    match = _RELATIVE_SPEECH_OWNER_RE.search(before_verb)
+    if not match:
+        return ""
+    name = _clean_ref2va_dialogue_owner_name(match.group(1))
+    if re.search(r"['’]s$", name, re.IGNORECASE) or is_h3_production_label(name):
+        return ""
+    return name
+
+
+def _ref2va_subject_for_owner(owner: str, aliases: Ref2VASpeakerAliases) -> int | None:
+    subjects = {aliases.get(alias) for alias in _ref2va_alias_values({"character_name": owner})}
+    subjects.discard(None)
+    return next(iter(subjects)) if len(subjects) == 1 else None
+
+
 def _responding_gerund_object_spans(clause: str, occurrences, verb: re.Match) -> set[tuple[int, int]]:
     """Exclude prepositional object lists only for a responding gerund."""
     if verb.group(0).casefold() != "responding":
@@ -616,6 +637,10 @@ def _resolve_ref2va_dialogue_owner_name(
     verbs = list(_SPEECH_VERB_RE.finditer(clause))
     if verbs:
         verb = verbs[-1]
+        # The relative clause gives its own speaker: "Alex lands next to Sam, who replies".
+        relative_owner = _ref2va_relative_speech_owner(clause[:verb.start()])
+        if relative_owner:
+            return relative_owner
         owner_occurrences = occurrences(clause)
         responding_objects = _responding_gerund_object_spans(
             clause, owner_occurrences, verb,
@@ -736,6 +761,9 @@ def _resolve_ref2va_dialogue_speaker(
     verbs = list(_SPEECH_VERB_RE.finditer(clause))
     if verbs:
         verb = verbs[-1]
+        relative_owner = _ref2va_relative_speech_owner(clause[:verb.start()])
+        if relative_owner:
+            return _ref2va_subject_for_owner(relative_owner, speaker_aliases)
         responding_objects = _responding_gerund_object_spans(
             clause, occurrences, verb,
         )
@@ -765,12 +793,7 @@ def _resolve_ref2va_dialogue_speaker(
     # adds ..." incorrectly gives Jordan Alex's saved identity and voice.
     owner = _resolve_ref2va_dialogue_owner_name(source, dialogue_start, dialogue_end)
     if owner:
-        owner_subjects = {
-            speaker_aliases[alias]
-            for alias in _ref2va_alias_values({"character_name": owner})
-            if speaker_aliases.get(alias) is not None
-        }
-        return next(iter(owner_subjects)) if len(owner_subjects) == 1 else None
+        return _ref2va_subject_for_owner(owner, speaker_aliases)
 
     # A manually authored Context-IR prompt may put the <d> tag in the sentence
     # after the named performance cue, for example: ``Yoda nods. He answers.

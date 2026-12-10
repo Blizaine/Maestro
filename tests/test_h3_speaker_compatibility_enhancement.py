@@ -120,6 +120,17 @@ class EnhancementSpeakerCompatibilityTests(unittest.TestCase):
         self.assert_owners(source, [(2, 1), (2, 1)])
         self.assert_owners(ensure_ref2va_prompt_relationships(source, REFERENCES), [(2, 1), (2, 1)])
 
+    def test_relative_clause_keeps_the_named_speaker_in_enhancement_and_generation(self):
+        for speaker, subject in (("Sam", 2), ("Jordan", None)):
+            with self.subTest(speaker=speaker):
+                source = (
+                    f"detailed_description: Alex walks up to {speaker}, who softly replies, "
+                    "<d>[English] I am ready.</d>"
+                )
+                self.assert_owners(source, [(subject, 1)])
+                compiled = ensure_ref2va_prompt_relationships(source, REFERENCES)
+                self.assert_owners(compiled, [(subject, 1)])
+
     def test_known_guest_marker_never_inherits_a_saved_portrait_or_voice(self):
         source = (
             'detailed_description: Jordan (S1) says <d>[French] Bonjour.</d>\n'
