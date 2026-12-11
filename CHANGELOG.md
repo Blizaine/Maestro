@@ -3,6 +3,245 @@
 All notable changes to Maestro are documented here. The upstream WanGP
 pipeline's own history lives in [app/docs/CHANGELOG.md](app/docs/CHANGELOG.md).
 
+## [4.5.1] — 2026-12-09
+
+Public Main and Dev release. [Full v4.5.1 release notes](docs/RELEASE_NOTES_V4.5.1.md)
+
+### Media import and Gallery
+
+- Import eligible public YouTube, X, Vimeo and Instagram Reel links or direct
+  audio and video URLs. Use the link button beside media inputs in Studio,
+  Director, Editor, Character Library, Media Flow and supported workflow inputs.
+- Preview a selected range, import a trim or the full clip, and choose whether
+  to keep video, extract audio or save at a smaller resolution.
+- Save a video trim to Character Library with optional embedded audio as its
+  voice reference. Use the 3- and 5-second shortcuts for short references.
+- Play gallery audio with a spectrum that responds to playback.
+- Scrub imported videos on a filmstrip, drag the trim handles, zoom into the
+  selection, and use the exact in and out time fields when needed.
+- Apply a saved character to a supported References slot directly from the
+  import dialog, including replacing an existing reference in place.
+
+### Qwen4 local writing
+
+- Add experimental Qwen4 35B A3B local text writers for Studio enhancement and
+  Director planning. Choose Kitani's Uncensored GGUF or the WanGP Auto and
+  Low VRAM profiles. WanGP uses a 64K context, CPU experts on 8–12 GB GPUs
+  and DFlash2 in Auto on compatible hardware.
+
+### Director Music Video
+
+- Add an optional singer count for music-video analysis. Auto stays the default.
+  Keep portrait identities and scene-photo location details separate in H3 shots.
+- Keep style descriptions and static props out of required music-video story
+  events, while preserving authored actions. [Issue #266](https://github.com/Blizaine/Maestro/issues/266)
+- Preserve the exact soundtrack cuts through LTX-2.5 prompt review and
+  rendering. Recover saved reviews that retain the original cut lengths.
+  [Issue #265](https://github.com/Blizaine/Maestro/issues/265)
+
+### Image generation and editing
+
+- Add Ideogram 4.6 Dev FP8 local generation and ordered-reference editing, with
+  1K, 2K and 4K presets and a visual Layout composer for text and object regions.
+- Open Image Edit from the Gallery and toggle the canvas from the sidecar. Use
+  local SAM 3.1 to select individual details, expand to an enclosing subject
+  with a double-tap, and combine or refine regions with points and brush strokes.
+- Continue editing directly on each finished result with a fresh mask and
+  Before/After comparison to the previous version. Reloading clears the active
+  source so you can start a new edit or reopen a saved one from the Gallery.
+- Give Ideogram the selected region's location for plain-language edits and
+  flag unchanged results. Preserve the source canvas and pixels outside the
+  region. Put Clear mask on the main mobile toolbar.
+- Apply material changes across broad selections and use a short **Remove**
+  prompt to target several selected objects in one render.
+
+### Setup and H3 References
+
+- Use Pinokio's saved Hugging Face login for gated model access. Ideogram 4.6
+  downloads on first use after approval. Models settings also offer a manual
+  download.
+- Keep dialogue tied to the intended character and voice through H3 References
+  enhancement. Resolve unambiguous first-name cues and recover incomplete
+  drafts while preserving the source dialogue and audio settings.
+
+### Optional GGUF CUDA kernels
+
+- Update the optional GGUF CUDA kernels to 1.0.34 and verify all four SHA-256
+  pins. Maestro's GPU self-test passed on Windows with CUDA 12.8 and 13.0.
+
+## [4.4.0]
+
+### Media import and Gallery
+
+- Import eligible public YouTube, X, Vimeo and Instagram Reel links or direct
+  audio and video URLs. Use the link button beside media inputs in Studio,
+  Director, Editor, Character Library, Media Flow and supported workflow inputs.
+- Preview a selected range, import a trim or the full clip, and choose whether
+  to keep video, extract audio or save at a smaller resolution.
+- Save a video trim to Character Library with optional embedded audio as its
+  voice reference. Use the 3- and 5-second shortcuts for short references.
+- Play gallery audio with a spectrum that responds to playback.
+
+### Local writing and Director
+
+- Add experimental Qwen4 35B A3B local text writers for Studio enhancement and
+  Director planning. Choose Kitani's Uncensored GGUF or the WanGP Auto and
+  Low VRAM profiles. WanGP uses a 64K context, CPU experts on 8–12 GB GPUs
+  and DFlash2 in Auto on compatible hardware.
+- Add an optional singer count for music-video analysis. Auto stays the default.
+  Keep portrait identities and scene-photo location details separate in H3 shots.
+- Keep style descriptions and static props out of required music-video story
+  events, while preserving authored actions. [Issue #266](https://github.com/Blizaine/Maestro/issues/266)
+- Preserve the exact soundtrack cuts through LTX-2.5 prompt review and
+  rendering. Recover saved reviews that retain the original cut lengths.
+  [Issue #265](https://github.com/Blizaine/Maestro/issues/265)
+
+### Post-release follow-up (2026-12-09)
+
+- Scrub imported videos on a filmstrip, drag the trim handles, zoom into the
+  selection, and use the exact in and out time fields when needed.
+- Apply a saved character to a supported References slot directly from the
+  import dialog, including replacing an existing reference in place.
+
+## [4.3.1] — 2026-12-02
+
+- Expand Ming Image 0.2 Design resolution presets. Use **2K** for the largest supported
+  canvas at the selected aspect ratio and keep one **720p** option.
+- Open the Civitai Model Browser on **All base models**. Group bases by Video,
+  Image, and Audio and offer an optional filter for the selected model.
+- Add native Civitai import targets for compatible MiniMax H3 Image,
+  Ming Image Design, Ideogram 4.0, and LTX-2.5 weights. Add ACE-Step LoRA
+  validation and YuE2 Artist bundle imports.
+- Request structured local-writer output for Ideogram 4.0. Increase the caption
+  budget and retry a truncated draft from the original prompt. Apply the same
+  enhancement guide to compatible imported Ideogram checkpoints.
+- Recover stale Agent Access backend registrations after Windows reuses a
+  process ID. Preserve active backend ownership during startup and lifecycle
+  checks. [Issue #261](https://github.com/Blizaine/Maestro/issues/261)
+
+## [4.3.0] — 2026-12-01
+
+### Studio and finishing
+
+- Add Kandinsky ImageSR 2.0 with 2× and 4× upscaling and a Creativity control.
+  Experimental Kandinsky Video SR 2.0 supports 2×, 2.25× and 4× with the source
+  soundtrack preserved. Both are available in Studio and Media Flow.
+- Add optional Self Refiner for H3 Fused Frames and References, Sol3 attention
+  for compatible H3 models and SparseGP for FlashVSR. Recheck newly written
+  FlashVSR+ checkpoints and H3 Veda predictors before reusing cached checksums.
+- Add NVIDIA H.264 and H.265 encoding with software fallback. Opt in to
+  background saving for eligible single-window H3 Frames clips under
+  Settings → System → Output Codecs.
+- Reuse unchanged LoRA weights between jobs when enabled and memory permits.
+  Clear Maestro's Triton cache from Settings while the workstation is idle.
+- Add ProRes 422 MOV export in Editor and fix Windows media-preview cache
+  races when multiple previews build at once.
+
+### Generation models and Worlds
+
+- Add experimental Ideogram 4.0 FP8 for local text-to-image posters and
+  typography up to 2048 pixels per side. Generate builds structured captions
+  automatically from plain prompts. Prompt enhancement preserves explicit
+  style directions and normalizes single-color palettes and narrow default
+  title boxes. The model uses Ideogram's non-commercial terms.
+- Add Ming Image 0.2 Design for structured layouts, single-image edits, and
+  optional RGBA PNG output. Add SenseNova U1.6 8B MoT for image generation and
+  editing, with 4-step and 8-step accelerator profiles and optional text review.
+  Download the critique from the image's Gallery action menu.
+- Expand model-specific image and video prompting guides for Studio enhancement,
+  Director writing and MCP authoring.
+- Add experimental ABot-World Iris in Worlds. Create from a starting image,
+  add optional character views, and queue movement or text events.
+  Capture a frame, save world state, or record the silent 16 fps clip chain.
+- Reconstruct a scene with experimental LingBot-Map 2. Submit ordered photos or
+  a video with at least eight overlapping views of a static scene. Download a
+  Gaussian splat, point cloud, and camera poses at relative scale. The model
+  requires 16 GiB RAM, 8 GiB VRAM and acknowledgement of its non-commercial terms.
+- Add experimental MAGI-2 Preview in Video Frames. It uses an isolated runtime
+  and offers fixed 10-second text-to-video and start-image clips with sound.
+  The preview requires 96 GiB of system RAM, 8 GiB VRAM and optional model assets.
+
+### Director, setup, and reliability
+
+- Retain individual clips from supported seamless Director renders. Retake a
+  single clip and rejoin the project at the requested duration.
+- Bind H3 dialogue to the declared character and validate every window. Apply
+  HyperFlow's sampling settings consistently in Director. Recover long-song
+  plans in sections and continue from accepted checkpoints.
+- Add Bonsai 2.5 27B Q2 and a smaller Inkling 2 Mini writer option. Preserve
+  hosted provider settings and discover OpenAI models with its standard URL.
+- Resume interrupted CivitAI checkpoint downloads after verifying the remote
+  file identity. Allow authorized MCP actions with an empty request body.
+- Show prompts and available thumbnails in the queue. Refresh active generation
+  previews when Studio returns to the foreground.
+
+## [4.2.0] — 2026-11-23
+
+Public Main and Dev release. See the [v4.2.0 release notes](docs/RELEASE_NOTES_V4.2.0.md).
+
+### Director and creative workflows
+
+- Preserve named H3 References dialogue speakers through prompt enhancement.
+  Validate dialogue and reference attribution in every window before rendering.
+  Allow complementary images to describe one subject while retaining separate
+  identities for distinct saved characters.
+- Checkpoint accepted music-video plans and repair failed batches while keeping
+  story events in order. Scope each shot's visual and voice references to its
+  cast and recover completed clips during assembly.
+- Audition a new singing voice in Director with **Sung by**. SeedVC can convert
+  lead vocals or duet parts while retaining the accompaniment and song timing.
+- In Director Delivery, export timed song lyrics as an SRT caption track and
+  queue upscaling for a selected shot or an already joined cut.
+- Anchor the start or end of a supported Director shot to a neighboring take.
+  Dependent shots are marked for regeneration when their source take changes.
+- Preview Recipes with short, muted video samples and apply them with their
+  required model, media and prompt guidance. MCP clients can read recipe
+  guidance too.
+- Extract and edit up to four Remake keyframes in Studio Image and return them to
+  their original slots. Experimental BFS Aligned Swap uses one identity image
+  with the original clip's framing and soundtrack.
+- **Keep source audio (output only)** in Studio References copies the selected
+  reference soundtrack into the finished clip without passing it to H3 as
+  driving audio. Remember the choice when reusing the clip's settings.
+
+### Models and acceleration
+
+- Add pDMD 2- and 4-step presets for MiniMax H3 Image text-to-image and reference
+  editing, alongside the native 6-step reset preset.
+- Add experimental H3 HyperFlow Flash 14B for Frames and References with 4, 6 and
+  8 Euler steps and optional two-pass generation.
+- Add the WanGP v20.10 pi-H3 FL2VA 2- and 4-step Frames recipes, plus dedicated
+  Pruned and Full DWD models that produce pixels in the final denoising pass.
+  The DWD variants load their matching accelerator LoRAs automatically.
+  Apply low-rank and bias changes in Pruned timestep layers, and match the
+  published audio/video schedule, seeded noise and audio tail.
+- Add experimental LongCat Avatar 1.6 Distilled with 25 fps output, an 8-step
+  scheduler and streamed audio conditioning.
+- Add experimental ZONOS3 Mini speech with support for 43 languages, 27 built-in
+  voices, reference voice cloning and delivery controls.
+
+### Reliability and performance
+
+- Use the driving media for Studio References and Avatar automatic duration,
+  respecting its window geometry. Track denoising speed per pass.
+- Add Face Refiner blending, face selection, audio guidance and before/after
+  comparison.
+- Select H3 attention head splitting from available VRAM in Auto mode and reduce
+  peak VAE conversion memory. Independently configure manual splitting.
+- Add Extreme attention input chunking for supported model paths and optional
+  SageGP Precise, Fast and Adaptive attention. Availability depends on the GPU
+  and installed kernels. Extreme chunking trades some speed for lower peak VRAM.
+- Assemble supported native sliding-window MP4s incrementally, preserving audio
+  and frame timing. Window assembly is scoped to the active job.
+- Pin optional WGPKernels 1.5.0, correct Wan 2.2 guidance defaults and respect
+  compile opt-outs. Fix FlashVSR streamed cache shapes and padding, omit
+  unsupported fields from compatible Gemini requests and improve LTX 2.5
+  second-pass failure reporting and cleanup.
+- Fix legacy Python 3.10 updates in Pinokio by resolving the pinned ONNX Runtime
+  GPU wheel across the configured package indexes. Retrying Update completes
+  setup if an older launcher hit this error after pulling the fix.
+  [Issue #241](https://github.com/Blizaine/Maestro/issues/241)
+
 ## [4.1.1] — 2026-11-10
 
 - Reserve GPU memory for reference-heavy MiniMax H3 Image renders. Auto-Tune

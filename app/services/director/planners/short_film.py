@@ -64,15 +64,12 @@ from services.dialogue_timing import (
 )
 
 
-# Video-model architecture → Pass 2 shot-breakdown guide file.
-# Currently only LTX-2/LTX-V have a dedicated Pass-2 guide. Other
-# video families share the LTX-2 rules as a best-effort fallback
-# until per-model Pass-2 guides land in Phase 3.
+# These families have full Director shot-breakdown rules. Other models use
+# their native wording guide inside the Director plan's prompt fields.
 _VIDEO_PASS2_GUIDE_MAP = {
     "minimax_h3_ref2va": "minimax_h3_shot_breakdown.md",
     "minimax_h3": "minimax_h3_shot_breakdown.md",
     "ltx2": "ltx2_shot_breakdown.md",
-    "ltxv": "ltx2_shot_breakdown.md",
 }
 
 _H3_UNPATCHABLE_SOURCE_DIALOGUE_ISSUES = (
@@ -4853,10 +4850,15 @@ def _route_video_pass2_guide(video_model: str) -> str:
         if model_lower.startswith(prefix) and len(prefix) > best_len:
             best_match = guide_file
             best_len = len(prefix)
-    chosen = best_match or "ltx2_shot_breakdown.md"
     if not best_match:
-        print(f"[ShortFilmPlanner] No Pass-2 video guide for model={video_model!r}; falling back to {chosen}")
-    guide = _load_guide_helper(chosen) or ""
+        from services.enhance_guides import get_enhance_guide
+
+        return (
+            "Use the selected model's wording inside video_prompt and window_prompts. "
+            "Keep the Director plan's required outer schema.\n\n"
+            + get_enhance_guide(video_model, "video", dialect=True)
+        )
+    guide = _load_guide_helper(best_match) or ""
 
     # Layer the active checkpoint's per-model prompting delta (Phase 2) on top.
     delta = _model_specific_pass2_notes(video_model)
@@ -10407,6 +10409,18 @@ SCREENPLAY:
                 raw["window_prompts"] = []
                 raw["multishot"] = False
                 normalized.append(raw)
+            if (
+                require_source_contract
+                and source_contract["audio_policy"].get("generated_speech_allowed") is False
+                and len(items or []) == 1
+                and len(normalized) == 1
+                and not _h3_native_structure_issues(
+                    items, schema_required, minimum_items=1, maximum_items=1,
+                )
+            ):
+                normalized[0]["source_event_ids"] = [
+                    event["event_id"] for event in source_contract.get("events") or []
+                ]
             return normalized
 
         def _apply_native_schedule(

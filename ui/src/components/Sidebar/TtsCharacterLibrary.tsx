@@ -4,6 +4,7 @@ import * as api from '../../api/client'
 import type { SavedOmniCharacter } from '../../types'
 import { characterDisplayName } from '../../lib/characters'
 import { ExportCharacterButton, ImportCharacterButton } from '../Characters/CharacterFileActions'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import { CharacterToolbarItem, SidebarDialog } from './SidebarPanels'
 
 export function TtsCharacterLibrary({ onSelect, onCharactersChange, selectedIds, canAdd, disabled, switchToClone }: {
@@ -141,12 +142,18 @@ export function TtsCharacterLibrary({ onSelect, onCharactersChange, selectedIds,
             <fieldset disabled={disabled || saving} className="space-y-2 rounded-md bg-bg-primary p-2 disabled:opacity-50">
               <input aria-label="New character name" placeholder="Character name" value={name} onChange={event => setName(event.target.value)}
                 className="w-full rounded border border-border bg-bg-tertiary px-2 py-1 text-[11px] text-text-primary" />
-              <label className="block text-[10px] text-text-secondary">Image or video
-                <input aria-label="New character image or video" type="file" onChange={event => setVisual(event.target.files?.[0] ?? null)} className="block w-full mt-1 text-[10px]" />
-              </label>
-              <label className="block text-[10px] text-text-secondary">Voice audio or video
-                <input aria-label="New character voice" type="file" onChange={event => setVoice(event.target.files?.[0] ?? null)} className="block w-full mt-1 text-[10px]" />
-              </label>
+              <div className="flex min-w-0 items-end gap-2">
+                <label className="block min-w-0 flex-1 text-[10px] text-text-secondary">Image or video
+                  <input aria-label="New character image or video" type="file" onChange={event => setVisual(event.target.files?.[0] ?? null)} className="mt-1 block w-full text-[10px]" />
+                </label>
+                <MediaUrlImportButton label="character video" kind="video" disabled={disabled || saving} onFile={file => setVisual(file)} />
+              </div>
+              <div className="flex min-w-0 items-end gap-2">
+                <label className="block min-w-0 flex-1 text-[10px] text-text-secondary">Voice audio or video
+                  <input aria-label="New character voice" type="file" onChange={event => setVoice(event.target.files?.[0] ?? null)} className="mt-1 block w-full text-[10px]" />
+                </label>
+                <MediaUrlImportButton label="character voice" kind="audio" disabled={disabled || saving} onFile={file => setVoice(file)} />
+              </div>
               <p className="text-[9px] text-text-muted">Use at least two seconds of clear speech. A character video supplies its own audio when no separate voice file is selected. Saved characters are also available in Reference mode.</p>
               <button type="button" onClick={() => void save()} className="w-full flex items-center justify-center gap-1 rounded bg-accent-blue py-1.5 text-[10px] text-white">
                 {saving && <Loader2 size={11} className="animate-spin" />}{saving ? 'Saving…' : canAdd ? 'Save and add voice' : 'Save character'}

@@ -13,7 +13,7 @@ const ENGINE_SCRIPTS = new Set(["start.js", "start_sol.js", "start_classic.js"])
 const STARTABLE_SCRIPTS = new Set([...ENGINE_SCRIPTS, "update.js", "agent_access.js"]);
 const KNOWN_AUXILIARY_SCRIPTS = new Set([
   "install.js", "update.js", "reset.js", "sol_install.js", "sam_install.js",
-  "torch.js", "huggingface_login.js", "agent_access.js",
+  "torch.js", "agent_access.js",
 ]);
 const APP_NAMES = new Set(["maestro", "maestro-dev", "maestro-main", "maestro.git", "maestro.git-dev", "maestro.git-main"]);
 const RPC_TIMEOUT_MS = 4500;

@@ -44,6 +44,8 @@ const videoCodecOptions = [
   { value: 'libx264_lossless', label: 'H.264 Lossless' },
   { value: 'libx265_8', label: 'H.265 CRF 8' },
   { value: 'libx265_28', label: 'H.265 CRF 28 (Fast)' },
+  { value: 'h264_nvenc', label: 'H.264 NVIDIA (CPU fallback)' },
+  { value: 'hevc_nvenc', label: 'H.265 NVIDIA (CPU fallback)' },
 ]
 
 const imageCodecOptions = [
@@ -1041,6 +1043,14 @@ export function AutoPerformanceCard() {
           )}
           <div className="flex gap-3">
             <button className="hover:text-text-primary underline" onClick={() => void loadSystemDetect()}>Refresh learning</button>
+            <button className="hover:text-text-primary underline" onClick={async () => {
+              try {
+                await api.clearTritonCache()
+                showToast('Triton cache cleared. Kernels will rebuild as needed.')
+              } catch (error) {
+                showToast(error instanceof Error ? error.message : 'Could not clear the Triton cache')
+              }
+            }}>Clear Triton cache</button>
             {(detect?.learning?.completed_renders ?? 0) > 0 && (
               <button className="hover:text-text-primary underline" onClick={async () => {
                 try {
@@ -1122,9 +1132,17 @@ export function SystemSettingsPanel() {
     return <div className="text-xs text-text-muted py-4 text-center">Failed to load system settings</div>
   }
 
-  const attentionOptions = (systemConfig.attention_modes_available || ['auto', 'sdpa']).map(m => ({
+  const attentionLabels: Record<string, string> = {
+    auto: 'Auto',
+    sdpa: 'SDPA',
+    sagegp_precise: 'SageGP Precise (Sage2)',
+    sagegp_fast: 'SageGP Fast (Sage3)',
+    sagegp_adaptive: 'SageGP Adaptive',
+  }
+  const supportedAttention = systemConfig.attention_modes_available || ['auto', 'sdpa']
+  const attentionOptions = supportedAttention.map(m => ({
     value: m,
-    label: m === 'auto' ? 'Auto' : m === 'sdpa' ? 'SDPA' : m.charAt(0).toUpperCase() + m.slice(1),
+    label: attentionLabels[m] || m.charAt(0).toUpperCase() + m.slice(1),
   }))
 
   const profile0Allowed = systemConfig.saved_runtime === 'wangp9905'
@@ -1173,6 +1191,32 @@ export function SystemSettingsPanel() {
           options={attentionOptions}
           onChange={val => updateConfigWithAutoFlip({ attention_mode: val })}
         />
+        {supportedAttention.some(mode => mode === 'sagegp_fast' || mode === 'sagegp_adaptive') && (
+          <label className="flex items-center gap-2 text-xs text-text-secondary">
+            <input
+              type="checkbox"
+              checked={systemConfig.sagegp_first_step_precise ?? true}
+              onChange={event => updateConfigWithAutoFlip({ sagegp_first_step_precise: event.currentTarget.checked })}
+            />
+            Run the first denoising step in SageGP Precise
+          </label>
+        )}
+        <div>
+          <SelectField
+            label="Smart Inputs Chunker"
+            value={systemConfig.inputs_chunker ?? 'auto'}
+            options={[
+              { value: 'off', label: 'Off' },
+              { value: 'auto', label: 'Auto (when VRAM is tight)' },
+              { value: 'on', label: 'Standard' },
+              { value: 'extreme', label: 'Extreme (lowest peak VRAM)' },
+            ]}
+            onChange={value => updateConfig({ inputs_chunker: value as typeof systemConfig.inputs_chunker })}
+          />
+          <p className="mt-1.5 text-[11px] text-text-muted">
+            Splits large attention inputs in supported models. Extreme uses smaller batches of tokens and can take longer.
+          </p>
+        </div>
 
         <div>
           <SelectField
@@ -1278,6 +1322,15 @@ export function SystemSettingsPanel() {
             })()} Lower = more headroom for spikes (long videos, VAE decode). Takes effect on next model load.
           </p>
         </div>
+        <label className="flex items-center gap-2 text-xs text-text-secondary">
+          <input
+            type="checkbox"
+            checked={systemConfig.keep_loras_loaded === true}
+            onChange={event => updateConfig({ keep_loras_loaded: event.target.checked })}
+            className="accent-[var(--accent)]"
+          />
+          Reuse unchanged LoRAs when RAM permits
+        </label>
       </div>
     </>
   )
@@ -1360,6 +1413,16 @@ export function SystemSettingsPanel() {
           options={videoCodecOptions}
           onChange={val => updateConfig({ video_output_codec: val })}
         />
+
+        <label className="flex items-center gap-2 text-xs text-text-secondary">
+          <input
+            type="checkbox"
+            checked={systemConfig.background_video_save === true}
+            onChange={event => updateConfig({ background_video_save: event.target.checked })}
+            className="accent-[var(--accent)]"
+          />
+          Save single-window H3 Frames videos in the background (experimental)
+        </label>
 
         <SelectField
           label="Image Codec"

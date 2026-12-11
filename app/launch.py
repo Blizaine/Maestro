@@ -21,6 +21,11 @@ import sys
 # Importing a second copy would re-register the live Agent Access backend.
 if __name__ == "__main__":
     sys.modules["launch"] = sys.modules[__name__]
+    # A redirected Windows console can use a legacy code page. A prompt
+    # containing an unsupported character must still reach the model.
+    for _console_stream in (sys.stdout, sys.stderr):
+        if hasattr(_console_stream, "reconfigure"):
+            _console_stream.reconfigure(errors="backslashreplace")
 
 import os
 import glob
@@ -41,6 +46,8 @@ from urllib.parse import quote
 # --- Bootstrap: CWD must be app/ and sys.argv must be patched before importing wgp ---
 _app_dir = os.path.dirname(os.path.abspath(__file__))
 os.chdir(_app_dir)
+_managed_triton_cache = os.path.join(_app_dir, "cache", "triton")
+os.environ.setdefault("TRITON_CACHE_DIR", _managed_triton_cache)
 if _app_dir not in sys.path:
     sys.path.insert(0, _app_dir)
 from services.memory_runtime import read_saved_runtime, select_runtime, startup_config_path
@@ -91,6 +98,13 @@ from services.download_control import (
     download_scope,
     find_download_control,
     seal_download,
+)
+from services.civitai_catalog import (
+    ACE_ARCHITECTURES,
+    adapter_architectures,
+    model_base_labels,
+    model_filters,
+    supported_file,
 )
 from services.checkpoint_compatibility import (
     CheckpointCompatibilityError,
@@ -197,8 +211,8 @@ for _checkpoint_change in _checkpoint_quarantine_changes:
 # that path but only catches FileNotFoundError — if the path exists in an
 # unreadable state (e.g. a directory placeholder before any login), the
 # read raises PermissionError and crashes the very first model download,
-# even though ALL of Maestro's default models live on PUBLIC repos that
-# need no auth. Neutralize a broken token path so downloads fall back to
+# even for public models that can download anonymously. Neutralize a
+# broken token path so those downloads fall back to
 # anonymous; a real token (user ran Pinokio's hf.login) stays untouched,
 # so gated models + higher HF rate limits keep working.
 _hf_token_path = os.environ.get("HF_TOKEN_PATH")
@@ -1087,6 +1101,9 @@ def _model_weight_groups(model_type: str, owned_only: bool = False) -> list:
                 groups.append(urls)
     elif raw_urls:
         groups.append(raw_urls)
+    if md.get("ideogram4") and md.get("URLs2"):
+        # Ideogram's unconditional branch is a second owned checkpoint.
+        groups.append(md["URLs2"])
     for module in md.get("modules", []):
         if isinstance(module, list):
             groups.append(module)
@@ -1108,6 +1125,10 @@ def _check_model_downloaded(model_type: str) -> bool:
         model_def = wgp.get_model_def(model_type)
         if model_def is None:
             return False
+        if model_def.get("ideogram46"):
+            from models.ideogram46.bundle import is_bundle_ready
+
+            return is_bundle_ready()
         groups = _model_weight_groups(model_type)
         if not groups:
             return False
@@ -1215,6 +1236,7 @@ def list_models():
             "family": family,
             "architecture": architecture,
             "world_model": bool(md.get("world_model", False)),
+            "scene_reconstruction": bool(md.get("scene_reconstruction", False)),
             "preview_support": model_preview_support(
                 architecture, md, wgp.model_types_handlers.get(architecture),
             ),
@@ -1236,6 +1258,7 @@ def list_models():
             # native capabilities instead of name/architecture heuristics.
             "supports_image_edit": bool(md.get("image_ref_choices")),
             "supports_instruction_image_edit": bool(md.get("instruction_image_edit") or md.get("moss_edit")),
+            "supports_image_edit_workspace": bool(md.get("ideogram46")),
             "requires_image_reference": _requires_image_reference(md),
             "supports_image_inpaint": bool(md.get("inpaint_support", False)),
             "supports_image_outpaint": bool(
@@ -1243,6 +1266,9 @@ def list_models():
                 and 2 in (md.get("video_guide_outpainting") or [])
             ),
             "director": director_compat,
+            **({
+                "hardware_requirements_unmet": _model_hardware_shortfalls(md),
+            } if md.get("minimum_system_ram_gib") or md.get("minimum_vram_gib") else {}),
             "is_downloaded": _check_model_downloaded(mt),
             # When True, the UI hides this model unless Mature Mode is
             # enabled. Set in the model JSON's "model" block (e.g.
@@ -1333,7 +1359,7 @@ def _normalize_studio_preferences(values, current=None):
             "film_grain", "animate", "avatar",
         },
         "studio_image_workflow": {
-            "generate", "inpaint", "outpaint", "upscale",
+            "generate", "image_edit", "inpaint", "outpaint", "upscale",
         },
         "audio_sub_mode": {"speech", "music", "sfx", "mixer", "revoice"},
     }
@@ -1401,7 +1427,7 @@ def _normalize_studio_preferences(values, current=None):
             raise ValueError("h3_optimizations must be an object.")
         override_attention = raw_h3.get("override_attention", "")
         cache_type = raw_h3.get("skip_steps_cache_type", "")
-        if override_attention not in ("", "sol", "sla", "veda", "sdpa", "sage2"):
+        if override_attention not in ("", "sol", "sol3", "sla", "veda", "sdpa", "sage2"):
             raise ValueError("override_attention is invalid.")
         if cache_type not in ("", "first_block"):
             raise ValueError("skip_steps_cache_type is invalid.")
@@ -1511,7 +1537,7 @@ def _normalize_model_visibility_overrides(values):
         "video:frames", "video:references", "video:avatar", "video:extend",
         "video:blend", "video:animate", "video:retake", "video:prompt_edit",
         "video:outpaint", "video:repaint", "video:recast", "video:inpaint",
-        "image:generate", "image:inpaint", "image:outpaint",
+        "image:generate", "image:image_edit", "image:inpaint", "image:outpaint",
         "audio:speech", "audio:music", "audio:sfx",
     }
     normalized = {}
@@ -1739,8 +1765,13 @@ def delete_model(model_type: str):
     # this entry owns — a finetune's delete removes its modules but leaves a
     # shared base transformer for the base model's own delete button.
     filenames = []
-    for group in _model_weight_groups(model_type, owned_only=True):
-        filenames.extend(_variant_group_filenames(group, model_type=model_type))
+    if md.get("ideogram46"):
+        from models.ideogram46.bundle import bundle_asset_paths
+
+        filenames = [str(path) for path in bundle_asset_paths()]
+    else:
+        for group in _model_weight_groups(model_type, owned_only=True):
+            filenames.extend(_variant_group_filenames(group, model_type=model_type))
     deleted = []
     skipped_linked = []
     errors = []
@@ -1782,6 +1813,11 @@ def _download_model_files(model_type: str):
     (wgp.py:4041-4143) — keep the two in sync.
     """
     model_def = wgp.get_model_def(model_type)
+    if model_def.get("ideogram46"):
+        from models.ideogram46.bundle import download_bundle
+
+        download_bundle()
+        return
     quantization = wgp.transformer_quantization
     dtype_policy = wgp.transformer_dtype_policy
     transformer_dtype = wgp.get_transformer_dtype(model_type, dtype_policy)
@@ -2828,6 +2864,15 @@ def _validate_h3_lora_selection(model_def: dict, params: dict) -> None:
         wgp.resolve_lora_path(params["model_type"], name) or name
         for name in params.get("activated_loras") or []
     ]
+    if model_def.get("minimax_h3_aligned_guide"):
+        from models.minimax_h3.viggle_remake import validate_aligned_guide_lora_names
+
+        validate_aligned_guide_lora_names(paths)
+    if model_def.get("minimax_h3_accelerators_allowed") is False:
+        from models.minimax_h3.turbo import find_minimax_h3_accelerators
+
+        if find_minimax_h3_accelerators(paths):
+            raise ValueError("H3 HyperFlow Flash uses its own step schedule and does not support accelerator LoRAs.")
     if model_def.get("minimax_h3_fasth3"):
         validate_fasth3_loras(
             paths, enabled=params.get("minimax_h3_experimental_loras"),
@@ -2843,6 +2888,7 @@ def _minimax_h3_turbo_option(model_def: dict) -> dict | None:
     architecture = str((model_def or {}).get("architecture") or "")
     if (
         not architecture.startswith("minimax_h3")
+        or (model_def or {}).get("minimax_h3_accelerators_allowed") is False
         or (model_def or {}).get("minimax_h3_fused_turbo", False)
         or (model_def or {}).get("minimax_h3_baked_turbo", False)
         or (model_def or {}).get("minimax_h3_fasth3", False)
@@ -3582,74 +3628,28 @@ def _is_qwen21_identity(*values) -> bool:
     ) for value in values if value)
 
 
-CIVIT_TO_LOCAL_ARCH = {
-    # Wan Video
-    "Wan Video 14B t2v": "t2v",
-    "Wan Video 1.3B t2v": "t2v_1.3B",
-    "Wan Video 14B i2v 480p": "i2v",
-    "Wan Video 14B i2v 720p": "i2v",
-    "Wan Video 2.2 T2V-A14B": "t2v",
-    "Wan Video 2.2 I2V-A14B": "t2v",
-    "Wan Video 2.2 TI2V-5B": "ti2v_2_2",
-    "Wan Video 2.5 T2V": "t2v",
-    "Wan Video 2.5 I2V": "i2v",
-    # Hunyuan
-    "Hunyuan Video": "hunyuan_1_5_t2v",
-    "Hunyuan 1": "hunyuan",
-    # Flux
-    "Flux.1 D": "flux",
-    "Flux.1 S": "flux_schnell",
-    "Flux.1 Krea": "flux",
-    "Flux.1 Kontext": "flux_dev_kontext",
-    "Flux.2 D": "flux2_dev",
-    # Flux 2 Klein — CivitAI splits each variant into distilled
-    # ("Flux.2 Klein 9B") and base ("Flux.2 Klein 9B-base"). Both share
-    # the same hidden_dim (3072 for 9B, 4096 for 4B), so LoRAs trained
-    # against either checkpoint are arch-compatible and route to the
-    # same local directory.
-    "Flux.2 Klein 9B": "flux2_klein_9b",
-    "Flux.2 Klein 9B-base": "flux2_klein_9b",
-    "Flux.2 Klein 4B": "flux2_klein_4b",
-    "Flux.2 Klein 4B-base": "flux2_klein_4b",
-    # CivitAI's exact LoRA-capable Flux 3 labels. Plain "Flux.3" is
-    # checkpoint-only on CivitAI; both Klein variants share the native handler.
-    "Flux.3 Klein": "flux3_klein",
-    "Flux.3 Klein-base": "flux3_klein",
-    # MOSS Base and SFT share the native image-transformer LoRA layout.
-    "MOSS Image": "moss_image",
-    "MOSS Image Base": "moss_image",
-    # LTX — CivitAI splits LTX 1 (LTXV), LTX-2 (LTXV2), and LTX-2.3
-    # (LTXV 2.3) into distinct baseModel values. LTX-2 and LTX-2.3
-    # share the ltx2 architecture on disk; LTX 1 has its own ltxv dir.
-    "LTXV": "ltxv",
-    "LTXV2": "ltx2",
-    "LTXV 2.3": "ltx2",
-    # MiniMax H3 (shared by First/Last, Omni, pruned, and full models)
-    "MiniMax H3": "minimax_h3",
-    # Qwen Image
-    "Qwen": "qwen_image_20B",
-    # CivitAI calls the new 7B Qwen Image 2.1 architecture "Qwen 2".
-    "Qwen 2": "qwen_image_21_7B",
-    # Krea 2
-    "Krea 2": "krea2",
-    "Krea 2 Turbo": "krea2",
-    # Other
-    "ZImageTurbo": "z_image",
-    "Mochi": "mocha",
-    "CogVideoX": "cogvideox",
-}
-
-
 def _civitai_lora_arch(base_model: str) -> str:
-    """Return the canonical local LoRA directory key for a CivitAI base."""
-    mapped = CIVIT_TO_LOCAL_ARCH.get(base_model, "")
-    if mapped:
-        return mapped
-    # Keep pasted URLs working if CivitAI changes punctuation or casing while
-    # retaining the recognizable MiniMax H3 model identity.
-    if _is_minimax_h3_identity(base_model):
-        return "minimax_h3"
-    return ""
+    targets = adapter_architectures(base_model)
+    return targets[0] if len(targets) == 1 else ""
+
+
+def _civitai_adapter_targets(base_model: str) -> list:
+    targets = []
+    for architecture in adapter_architectures(base_model):
+        model_type = (
+            "ming_image_0_2_design"
+            if architecture == "ming_image_0_1_design" and base_model.strip().endswith("0.2")
+            else architecture
+        )
+        definition = wgp.models_def.get(model_type) or {}
+        if not definition.get("loras_disabled"):
+            targets.append({
+                "architecture": architecture,
+                "model_type": model_type,
+                "name": definition.get("name") or architecture,
+            })
+    return targets
+
 
 # Generic placeholder filenames that HF authors commonly use when
 # uploading a single LoRA file. The on-disk name "lora_weights.safetensors"
@@ -3736,52 +3736,7 @@ HF_BASE_TO_LOCAL_DIR = {
 # Each entry has: label (shown in UI), civitai_base (CivitAI API filter),
 # optional search_query (injected into search), and default_dir (target lora directory).
 # Virtual entries (search_query set) let us create sub-filters CivitAI doesn't have.
-CIVITAI_MODEL_FILTERS = [
-    # --- Video ---
-    {"label": "MiniMax H3", "civitai_base": "MiniMax H3", "default_dir": "minimax_h3"},
-    # LTX — CivitAI now exposes three distinct baseModel values:
-    # LTXV (LTX 1), LTXV2 (LTX-2), LTXV 2.3 (LTX-2.3). The previous
-    # search_query workarounds bucketed everything under "LTXV" and
-    # missed every LoRA tagged with the version-specific values.
-    {"label": "LTX (All)", "civitai_base": "LTXV,LTXV2,LTXV 2.3", "default_dir": "ltx2"},
-    {"label": "LTX-2.3", "civitai_base": "LTXV 2.3", "default_dir": "ltx2"},
-    {"label": "LTX-2", "civitai_base": "LTXV2", "default_dir": "ltx2"},
-    {"label": "Wan 14B t2v", "civitai_base": "Wan Video 14B t2v", "default_dir": "wan"},
-    {"label": "Wan 14B i2v 480p", "civitai_base": "Wan Video 14B i2v 480p", "default_dir": "wan_i2v"},
-    {"label": "Wan 14B i2v 720p", "civitai_base": "Wan Video 14B i2v 720p", "default_dir": "wan_i2v"},
-    {"label": "Wan 1.3B t2v", "civitai_base": "Wan Video 1.3B t2v", "default_dir": "wan_1.3B"},
-    {"label": "Wan 2.2 T2V", "civitai_base": "Wan Video 2.2 T2V-A14B", "default_dir": "wan"},
-    {"label": "Wan 2.2 I2V", "civitai_base": "Wan Video 2.2 I2V-A14B", "default_dir": "wan"},
-    {"label": "Wan 2.2 TI2V 5B", "civitai_base": "Wan Video 2.2 TI2V-5B", "default_dir": "wan_5B"},
-    {"label": "Wan 2.5 T2V", "civitai_base": "Wan Video 2.5 T2V", "default_dir": "wan"},
-    {"label": "Wan 2.5 I2V", "civitai_base": "Wan Video 2.5 I2V", "default_dir": "wan_i2v"},
-    {"label": "Hunyuan Video", "civitai_base": "Hunyuan Video", "default_dir": "hunyuan_1_5"},
-    {"label": "CogVideoX", "civitai_base": "CogVideoX", "default_dir": "cogvideox"},
-    {"label": "Mochi", "civitai_base": "Mochi", "default_dir": "mocha"},
-    # --- Image ---
-    {"label": "Flux.1 Dev", "civitai_base": "Flux.1 D", "default_dir": "flux"},
-    {"label": "Flux.1 Schnell", "civitai_base": "Flux.1 S", "default_dir": "flux"},
-    {"label": "Flux.1 Kontext", "civitai_base": "Flux.1 Kontext", "default_dir": "flux_dev_kontext"},
-    # CivitAI separates Flux 2 variants into distinct baseModel values.
-    # Use them directly (matching what civarchive et al do) instead of
-    # the older approach of bucketing everything under "Flux.2 D" and
-    # narrowing with a search query — that missed every LoRA tagged with
-    # the variant-specific values. CivitAI accepts comma-separated
-    # baseModels, so we pass distilled + base variants together to give
-    # one combined list per architecture.
-    {"label": "Flux.2 Dev", "civitai_base": "Flux.2 D", "default_dir": "flux2"},
-    {"label": "Flux.2 Klein 9B", "civitai_base": "Flux.2 Klein 9B,Flux.2 Klein 9B-base", "default_dir": "flux2_klein_9b"},
-    {"label": "Flux.2 Klein 4B", "civitai_base": "Flux.2 Klein 4B,Flux.2 Klein 4B-base", "default_dir": "flux2_klein_4b"},
-    # CivitAI lists Flux.3 Klein and Flux.3 Klein-base separately; combine
-    # both LoRA-capable variants. Plain Flux.3 is checkpoint-only there.
-    {"label": "Flux.3 Klein", "civitai_base": "Flux.3 Klein,Flux.3 Klein-base", "default_dir": "flux3_klein"},
-    {"label": "MOSS Image", "civitai_base": "MOSS Image,MOSS Image Base", "default_dir": "moss_image"},
-    {"label": "Qwen", "civitai_base": "Qwen", "default_dir": "qwen"},
-    {"label": "Qwen Image 2.1", "civitai_base": "Qwen 2", "default_dir": "qwen21"},
-    {"label": "Krea 2", "civitai_base": "Krea 2,Krea 2 Turbo", "default_dir": "krea2"},
-    {"label": "Krea 2 Turbo", "civitai_base": "Krea 2 Turbo", "default_dir": "krea2"},
-    {"label": "ZImageTurbo", "civitai_base": "ZImageTurbo", "default_dir": "z_image"},
-]
+CIVITAI_MODEL_FILTERS = model_filters(checkpoint_targets_for_base)
 
 
 # ── CivitAI Checkpoint import ─────────────────────────────────────────
@@ -3834,13 +3789,10 @@ def _list_checkpoint_architectures(base_model: str) -> list:
                 f"uses architecture {template_architecture!r}."
             )
             continue
-        out.append(
-            target.as_dict(
-                _ckpt_family_for_arch(
-                    target.architecture, target.template_model_type
-                )
-            )
-        )
+        entry = target.as_dict(_ckpt_family_for_arch(target.architecture, target.template_model_type))
+        if target.architecture in {"h3_image", "ideogram4_fp8", "ltx2_25", "ming_image_0_1_design"}:
+            entry["allow_auto_quantize"] = False
+        out.append(entry)
     out.sort(key=lambda entry: (entry["family"], entry["name"]))
     return out
 
@@ -3865,7 +3817,7 @@ def _checkpoint_download_dir() -> str:
 
 def _register_checkpoint_finetune(save_path: str, sidecar_data: dict,
                                   target_architecture: str,
-                                  auto_quantize: bool = False) -> tuple:
+                                  auto_quantize: bool = False, *, target_id: str | None = None) -> tuple:
     """Write app/finetunes/<slug>.json registering the downloaded checkpoint as
     a variant of `target_architecture`. Returns (model_type, finetune_path).
 
@@ -3884,9 +3836,10 @@ def _register_checkpoint_finetune(save_path: str, sidecar_data: dict,
         base_model,
         target_architecture,
         filename=filename,
+        target_id=target_id,
     )
     template_model_type = checkpoint_template_model_type(
-        base_model, target_architecture
+        base_model, target_architecture, target_id=target_id,
     )
     if not template_model_type:
         raise CheckpointCompatibilityError(
@@ -3926,15 +3879,24 @@ def _register_checkpoint_finetune(save_path: str, sidecar_data: dict,
     if desc:
         new_model["description"] = desc[:500]
     new_model["URLs"] = [filename]
+    # Template URLs2 and companion assets stay attached. Only replace the
+    # primary transformer. Its original named source no longer applies.
+    old_primary_names = {os.path.basename(url) for url in tmpl_model.get("URLs", [])}
+    if tmpl_model.get("download_sources"):
+        new_model["download_sources"] = {
+            name: source for name, source in tmpl_model["download_sources"].items()
+            if name not in old_primary_names and name != filename
+        }
     new_model["civitai"] = {
         "modelId": model_id,
         "versionId": version_id,
         "modelType": "Checkpoint",
         "baseModel": base_model,
         "filename": filename,
+        "target_id": compatibility.get("target_id") or target_id or target_architecture,
         "compatibility": compatibility,
     }
-    if auto_quantize:
+    if auto_quantize and target_architecture not in {"h3_image", "ideogram4_fp8", "ltx2_25", "ming_image_0_1_design"}:
         # Load-time int8 quantization via mmgp. Lets one large bf16/fp16
         # checkpoint run at int8 VRAM without a pre-quantized file — see the
         # quantizeTransformer gate in wgp.load_models() (active when the
@@ -4219,6 +4181,10 @@ def _serialize_download_record(record, fallback_id: str = "") -> dict:
         "model_type": None if not model_type else str(model_type),
         "model_types": record.get("model_types") or ([str(model_type)] if model_type else []),
         "source_filename": record.get("source_filename"),
+        "source_model_id": record.get("_model_id"),
+        "source_version_id": record.get("_version_id"),
+        "adapter_architecture": record.get("_adapter_architecture"),
+        "music_style_id": record.get("music_style_id"),
         "message": str(record.get("message") or ""),
         "warnings": [str(warning) for warning in warnings],
     }
@@ -4673,9 +4639,19 @@ def _build_manifest_entry(
 
 
 @api.get("/api/v1/civitai/base-models")
-def civitai_base_models():
-    """Return supported model filters for the browser."""
-    return {"filters": CIVITAI_MODEL_FILTERS}
+def civitai_base_models(model_type: str = ""):
+    """Return the browser filters and the selected native model's base labels."""
+    result = {"filters": CIVITAI_MODEL_FILTERS}
+    definition = wgp.models_def.get(model_type) if model_type else None
+    if definition:
+        result["context"] = {
+            "model_type": model_type,
+            "architecture": definition.get("architecture") or model_type,
+            "name": definition.get("name") or model_type,
+            "lora_bases": model_base_labels(model_type, definition, checkpoint_targets_for_base),
+            "checkpoint_bases": model_base_labels(model_type, definition, checkpoint_targets_for_base, checkpoint=True),
+        }
+    return result
 
 
 @api.get("/api/v1/civitai/checkpoint-architectures")
@@ -4843,11 +4819,23 @@ def _civitai_cache_put(key, payload):
 def civitai_search(
     query: str = "", sort: str = "Highest Rated", period: str = "AllTime",
     nsfw: bool = False, types: str = "LORA", baseModels: str = "",
-    limit: int = 20, cursor: str = "",
+    limit: int = 20, cursor: str = "", compatible_model: str = "",
 ):
-    """Proxy CivitAI model search (TTL-cached)."""
-    # nsfw MUST be part of the key — mature-mode gating changes results.
-    cache_key = ("search", query, sort, period, nsfw, types, baseModels, limit, cursor)
+    """Proxy CivitAI search, optionally scoped to a native model."""
+    compatible_bases = []
+    if compatible_model:
+        definition = wgp.models_def.get(compatible_model) or {}
+        compatible_bases = model_base_labels(
+            compatible_model, definition, checkpoint_targets_for_base, checkpoint=types == "Checkpoint",
+        )
+        if baseModels:
+            requested = {label.strip().casefold() for label in baseModels.split(",")}
+            compatible_bases = [label for label in compatible_bases if label.casefold() in requested]
+        if not compatible_bases:
+            return {"items": [], "metadata": {}}
+        baseModels = ",".join(compatible_bases)
+    # Include both the mature-content gate and the native model scope.
+    cache_key = ("search", query, sort, period, nsfw, types, baseModels, limit, cursor, compatible_model)
     cached = _civitai_cache_get(cache_key)
     if cached is not None:
         return cached
@@ -4892,6 +4880,21 @@ def civitai_search(
                 )
         resp.raise_for_status()
         data = resp.json()
+        if compatible_bases:
+            allowed = {label.casefold() for label in compatible_bases}
+            matches = []
+            for item in data.get("items", []):
+                versions = [
+                    version for version in item.get("modelVersions", [])
+                    if str(version.get("baseModel") or "").strip().casefold() in allowed
+                    and any(
+                        supported_file(file, checkpoint=types == "Checkpoint", base_model=version.get("baseModel") or "")
+                        for file in version.get("files", [])
+                    )
+                ]
+                if versions:
+                    matches.append({**item, "modelVersions": versions})
+            data["items"] = matches
         _fix_civitai_images(data)
         _civitai_cache_put(cache_key, data)
         return data
@@ -4949,8 +4952,8 @@ def civitai_model_detail(model_id: int):
     # Enrich versions with local arch mapping and fix image URLs
     for version in data.get("modelVersions", []):
         base = version.get("baseModel", "")
-        arch = _civitai_lora_arch(base)
-        version["localArch"] = arch
+        version["localArch"] = _civitai_lora_arch(base)
+        version["adapterTargets"] = _civitai_adapter_targets(base)
         for img in version.get("images", []):
             url = img.get("url", "")
             is_vid = img.get("type") == "video" or url.endswith(".mp4") or url.endswith(".webm")
@@ -5005,6 +5008,7 @@ async def civitai_download(request: Request):
     target_dir_name = body.get("target_dir_name", "")  # Direct dir name override (e.g., "flux2_klein_9b")
     kind = (body.get("kind") or "lora").lower()  # "lora" (default) | "checkpoint"
     target_architecture = body.get("target_architecture", "")  # required for checkpoint imports
+    target_id = body.get("target_id") or None
     auto_quantize = bool(body.get("auto_quantize", False))  # checkpoint: load-time int8
     h3_import = None
     from services.civitai_checkpoints import is_h3_base
@@ -5029,10 +5033,19 @@ async def civitai_download(request: Request):
 
     # Trust the version's base-model identity over a stale browser mapping.
     # An explicit directory choice remains authoritative.
-    if kind == "lora" and not target_dir_name:
-        inferred_target_arch = _civitai_lora_arch(base_model)
-        if inferred_target_arch:
-            target_arch = inferred_target_arch
+    if kind == "lora":
+        adapter_targets = adapter_architectures(base_model)
+        if adapter_targets == ACE_ARCHITECTURES:
+            if target_arch not in adapter_targets:
+                raise HTTPException(status_code=400, detail="Choose the ACE-Step version this adapter was trained for.")
+            if os.path.splitext(filename)[1].casefold() not in {".safetensors", ".sft"}:
+                raise HTTPException(status_code=400, detail="ACE-Step import needs a single SafeTensor adapter.")
+        elif adapter_targets == ("yue2",):
+            if target_dir_name or not filename.casefold().endswith(".zip"):
+                raise HTTPException(status_code=400, detail="Select a native YuE2 artist bundle ZIP.")
+            target_arch = "yue2"
+        elif len(adapter_targets) == 1 and not target_dir_name:
+            target_arch = adapter_targets[0]
 
     if not url:
         raise HTTPException(status_code=400, detail="download_url is required")
@@ -5059,11 +5072,14 @@ async def civitai_download(request: Request):
             ensure_allowed_checkpoint_target(base_model, target_architecture)
         except CheckpointCompatibilityError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        available_targets = {
-            entry["architecture"]
-            for entry in _list_checkpoint_architectures(base_model)
-        }
-        if target_architecture not in available_targets:
+        if not checkpoint_template_model_type(base_model, target_architecture, target_id=target_id):
+            raise HTTPException(status_code=400, detail="Choose a verified checkpoint pipeline for this version.")
+        available_targets = _list_checkpoint_architectures(base_model)
+        if not any(
+            entry["architecture"] == target_architecture
+            and (target_id is None or entry.get("target_id", entry["architecture"]) == target_id)
+            for entry in available_targets
+        ):
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -5071,14 +5087,12 @@ async def civitai_download(request: Request):
                     "not available. Update Maestro and try again."
                 ),
             )
-        if os.path.splitext(filename)[1].casefold() not in {".safetensors", ".sft"}:
+        extension = os.path.splitext(filename)[1].casefold()
+        verified_h3_gguf = h3_import and h3_import["profile"].get("file_format") == "gguf" and extension == ".gguf"
+        if extension not in {".safetensors", ".sft"} and not verified_h3_gguf:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    "Checkpoint import currently supports individual "
-                    ".safetensors files only; archives and Diffusers folders "
-                    "cannot be registered as a single model."
-                ),
+                detail="Select an individual SafeTensor checkpoint or a verified MiniMax H3 GGUF file.",
             )
         target_dir = _checkpoint_download_dir()
     else:
@@ -5103,13 +5117,27 @@ async def civitai_download(request: Request):
     os.makedirs(target_dir, exist_ok=True)
 
     download_id = uuid.uuid4().hex[:8]
+    source_filename = filename
+    foreign_transformer = kind == "checkpoint" and target_architecture in {
+        "h3_image", "ideogram4_fp8", "ltx2_25", "ming_image_0_1_design",
+    }
+    if foreign_transformer:
+        # Keep the creator's weights separate from required built-in assets,
+        # even when the upstream filename is identical to a stock model.
+        identity = [str(value) for value in (model_id, version_id, body.get("file_id"))]
+        key = "_".join(identity) if all(value.isascii() and value.isdecimal() and len(value) <= 12 for value in identity) else download_id
+        stem, extension = os.path.splitext(filename)
+        filename = f"civitai_{key}_{_ckpt_slugify(stem)[:96]}{extension}"
     dl = _new_download_record(download_id, filename)
     dl.update({
         "target_dir": target_dir,
+        "source_filename": source_filename,
+        "_keep_download_filename": foreign_transformer,
         # Metadata for sidecar
         "_url": url,
         "_model_id": model_id,
         "_version_id": version_id,
+        "_file_id": body.get("file_id"),
         "_version_name": body.get("version_name", ""),
         "_trained_words": trained_words,
         "_model_name": model_name,
@@ -5126,6 +5154,9 @@ async def civitai_download(request: Request):
         "_published_at": body.get("published_at"),
         "_kind": kind,
         "_target_architecture": target_architecture,
+        "_target_id": target_id,
+        "_adapter_architecture": target_arch if kind == "lora" and not target_dir_name else "",
+        "_selected_ace_architecture": target_arch if kind == "lora" and target_arch in ACE_ARCHITECTURES else "",
         "_auto_quantize": auto_quantize,
         "_h3_import": h3_import,
     })
@@ -5228,9 +5259,11 @@ def _run_civitai_download(download_id: str):
     filename = dl["filename"]
     partial_paths = set()
     reserved_targets = set()
+    resume_target = None
+    resume_partial_path = None
+    preserve_resumable_partial = False
 
     try:
-        check_download_cancelled()
         # CivitAI's download endpoint sits behind Cloudflare with bot
         # protection that's stricter than the API endpoints — a custom
         # User-Agent is enough to trigger 500 responses while the same URL
@@ -5258,74 +5291,88 @@ def _run_civitai_download(download_id: str):
             # gzip + deflate are auto-decompressed by `requests` always,
             # and large LoRA bodies are typically served identity-encoded
             # anyway, so dropping brotli costs nothing in practice.
-            "Accept-Encoding": "gzip, deflate",
+            "Accept-Encoding": "identity",
         }
-        # Auth strategy:
-        #   1. If URL already has a token query param: trust it, no Bearer.
-        #      CivitAI API responses often include a per-user `?token=...`
-        #      already; appending a second one yields HTTP 500.
-        #   2. Else if we have an API key: append `?token={api_key}` so the
-        #      auth survives the redirect to CivitAI's CDN (which strips
-        #      Authorization headers cross-origin).
-        from urllib.parse import urlparse, parse_qs
-        url_has_token = bool(parse_qs(urlparse(url).query).get("token"))
-        if not url_has_token:
-            api_key = wgp.server_config.get("services", {}).get("civitai_api_key", "")
-            if api_key:
-                sep = "&" if "?" in url else "?"
-                url = f"{url}{sep}token={api_key}"
-                headers["Authorization"] = f"Bearer {api_key}"
-        resp = requests.get(url, headers=headers, stream=True, timeout=30, allow_redirects=True)
-        if resp.status_code >= 400:
-            # Surface CivitAI's actual response body so we can tell whether
-            # it's a Cloudflare challenge, a token issue, an unauthorized
-            # error, etc. — invaluable for diagnosing 500s in the wild.
-            body_preview = ""
-            try:
-                body_preview = resp.text[:500] if hasattr(resp, "text") else ""
-            except Exception:
-                pass
-            print(
-                f"[CivitAI] Download HTTP {resp.status_code} for {url}\n"
-                f"  Response headers: {dict(resp.headers)}\n"
-                f"  Body preview: {body_preview!r}"
-            )
-        resp.raise_for_status()
-
-        # Get filename from content-disposition if available
-        cd = resp.headers.get("content-disposition", "")
-        if "filename=" in cd:
-            fname = cd.split("filename=")[1].strip('"').strip(";").strip()
-            if fname:
-                remote_filename = os.path.basename(fname.replace("\\", "/"))
-                if _is_safe_path_component(remote_filename):
-                    filename = remote_filename
-                    _update_download_record(download_id, filename=filename)
-
-        total = _response_content_length(resp.headers)
-        _update_download_record(download_id, bytes_total=total)
-
+        from shared.checkpoint_downloads import (
+            clear_civitai_resume,
+            civitai_resume_paths,
+            download_resumable_civitai,
+        )
+        from services.civitai_checkpoints import (
+            civitai_download_identity,
+            refresh_civitai_download_url,
+        )
+        api_key = wgp.server_config.get("services", {}).get("civitai_api_key", "")
         save_path = os.path.join(target_dir, filename)
         reserved_target = _reserve_download_target(download_id, save_path)
         if reserved_target is None:
             raise RuntimeError(f"Another download is already writing {filename}")
         reserved_targets.add(reserved_target)
-        partial_path = f"{save_path}.{uuid.uuid4().hex}.part"
+        resume_target = save_path
+        partial_path, _resume_sidecar_path = civitai_resume_paths(resume_target)
+        resume_partial_path = partial_path
         partial_paths.add(partial_path)
-        downloaded = 0
+        check_download_cancelled()
+        transfer = {"downloaded": 0, "total": 0}
 
-        with open(partial_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 1024):  # 1MB chunks
-                check_download_cancelled()
-                if not chunk:
-                    continue
-                f.write(chunk)
-                downloaded += len(chunk)
-                _update_download_record(
-                    download_id,
-                    bytes_downloaded=downloaded,
-                    progress=_download_progress_percent(downloaded, total),
-                )
+        def report_progress(downloaded, total):
+            check_download_cancelled()
+            transfer["downloaded"], transfer["total"] = downloaded, total
+            _update_download_record(
+                download_id,
+                bytes_downloaded=downloaded,
+                bytes_total=total,
+                progress=_download_progress_percent(downloaded, total),
+            )
+
+        remote_filename = {"value": None}
+
+        def capture_response_filename(response_headers):
+            if dl.get("_keep_download_filename"):
+                return
+            cd = response_headers.get("content-disposition", "") or response_headers.get("Content-Disposition", "")
+            if "filename=" not in cd:
+                return
+            fname = cd.split("filename=", 1)[1].strip('"').strip(";").strip()
+            if fname:
+                candidate = os.path.basename(fname.replace("\\", "/"))
+                if _is_safe_path_component(candidate):
+                    remote_filename["value"] = candidate
+
+        identity = civitai_download_identity(
+            dl.get("_model_id"), dl.get("_version_id"), dl.get("_file_id"), filename,
+            kind=dl.get("_kind", "lora"),
+        )
+        refresh_url = None
+        if dl.get("_version_id") and dl.get("_file_id"):
+            refresh_url = lambda: refresh_civitai_download_url(
+                dl.get("_model_id"), dl.get("_version_id"), dl.get("_file_id"),
+                api_key=api_key,
+            )
+        partial_path = download_resumable_civitai(
+            url,
+            resume_target,
+            identity=identity,
+            headers=headers,
+            civitai_api_key=api_key,
+            progress_hook=report_progress,
+            response_hook=capture_response_filename,
+            refresh_url=refresh_url,
+        )
+        partial_paths.add(partial_path)
+        resume_partial_path = partial_path
+        downloaded = os.path.getsize(partial_path)
+        total = transfer["total"]
+
+        if remote_filename["value"] and remote_filename["value"] != filename:
+            remote_path = os.path.join(target_dir, remote_filename["value"])
+            remote_reservation = _reserve_download_target(download_id, remote_path)
+            if remote_reservation is None:
+                raise RuntimeError(f"Another download is already writing {remote_filename['value']}")
+            reserved_targets.add(remote_reservation)
+            filename = remote_filename["value"]
+            save_path = remote_path
+            _update_download_record(download_id, filename=filename)
 
         _require_complete_download(downloaded, total)
 
@@ -5362,6 +5409,24 @@ def _run_civitai_download(download_id: str):
         if is_refmod_file(partial_path):
             seal_download()
             _import_downloaded_character(partial_path, download_id)
+            clear_civitai_resume(resume_target)
+            _complete_download_record(download_id)
+            return
+
+        selected_ace = dl.get("_selected_ace_architecture")
+        if selected_ace:
+            from services.civitai_audio import validate_ace_step_adapter
+
+            dl["message"] = "Checking ACE-Step adapter compatibility..."
+            validate_ace_step_adapter(partial_path, selected_ace)
+        if dl.get("_adapter_architecture") == "yue2":
+            from services.civitai_audio import install_yue2_artist_bundle
+
+            dl["message"] = "Verifying YuE2 artist bundle..."
+            artist = install_yue2_artist_bundle(partial_path, before_install=seal_download)
+            dl["music_style_id"] = artist["id"]
+            dl["message"] = f"Installed YuE2 artist style '{artist['name']}'"
+            clear_civitai_resume(resume_target)
             _complete_download_record(download_id)
             return
 
@@ -5373,6 +5438,7 @@ def _run_civitai_download(download_id: str):
                 dl.get("_base_model", ""),
                 dl.get("_target_architecture", ""),
                 filename=filename,
+                target_id=dl.get("_target_id"),
             )
             dl["_checkpoint_compatibility"] = checkpoint_compatibility
 
@@ -5380,6 +5446,7 @@ def _run_civitai_download(download_id: str):
         # payload. A failed stream leaves no truncated model at save_path.
         seal_download()
         os.replace(partial_path, save_path)
+        clear_civitai_resume(resume_target)
         partial_paths.discard(partial_path)
 
         # Check if downloaded file is a ZIP archive (some CivitAI LoRAs are zipped)
@@ -5452,6 +5519,7 @@ def _run_civitai_download(download_id: str):
                 model_type, finetune_path = _register_checkpoint_finetune(
                     save_path, sidecar_data, dl.get("_target_architecture", ""),
                     auto_quantize=dl.get("_auto_quantize", False),
+                    target_id=dl.get("_target_id"),
                 )
                 dl["model_type"] = model_type
                 dl["message"] = f"Registered as model '{model_type}'"
@@ -5492,10 +5560,19 @@ def _run_civitai_download(download_id: str):
               f"{f' — extracted {len(extracted_files)} file(s)' if extracted_files else ''}")
 
     except Exception as e:
+        preserve_resumable_partial = bool(getattr(e, "preserve_partial", False))
+        if resume_target and not preserve_resumable_partial:
+            try:
+                from shared.checkpoint_downloads import clear_civitai_resume
+                clear_civitai_resume(resume_target)
+            except Exception:
+                pass
         _fail_download_record(download_id, e)
         print(f"[CivitAI] Download failed: {e}")
     finally:
         for cleanup_path in tuple(partial_paths):
+            if preserve_resumable_partial and cleanup_path == resume_partial_path:
+                continue
             try:
                 if os.path.isfile(cleanup_path):
                     os.remove(cleanup_path)
@@ -5628,12 +5705,14 @@ def _import_civitai_lora_by_url(url: str, target_dir_override: str = "") -> JSON
         if not download_url:
             return JSONResponse({"error": "CivitAI file has no downloadUrl"}, status_code=502)
 
-        # Resolve target directory:
-        #  1. explicit override (caller passed target_dir)
-        #  2. CIVIT_TO_LOCAL_ARCH lookup by version's baseModel
-        #  3. fallback to lora_root (no arch subdir)
+        # Honor explicit folders, then route a verified Civitai base label.
         base_model = chosen.get("baseModel", "") or ""
         target_arch = _civitai_lora_arch(base_model)
+        if adapter_architectures(base_model) == ACE_ARCHITECTURES:
+            return JSONResponse(
+                {"error": "Open the ACE-Step listing in Model Browser and choose the adapter's ACE-Step version."},
+                status_code=400,
+            )
 
         lora_root = wgp.server_config.get("loras_root", "loras") if hasattr(wgp, "server_config") else "loras"
         if not os.path.isabs(lora_root):
@@ -5664,6 +5743,7 @@ def _import_civitai_lora_by_url(url: str, target_dir_override: str = "") -> JSON
             "_url": download_url,
             "_model_id": model_id,
             "_version_id": version_id,
+            "_file_id": primary_file.get("id"),
             "_version_name": chosen.get("name", ""),
             "_trained_words": chosen.get("trainedWords", []) or [],
             "_model_name": model_data.get("name", ""),
@@ -6983,6 +7063,14 @@ def _minimax_h3_runtime_advisory(model_def: dict) -> dict | None:
         return None
 
 
+def _model_hardware_shortfalls(model_def: dict | None) -> list[str]:
+    from services.model_hardware import has_hardware_requirements, unmet_hardware_requirements
+
+    if not model_def or not has_hardware_requirements(model_def):
+        return []
+    return unmet_hardware_requirements(model_def, _get_cached_hardware())
+
+
 @api.get("/api/v1/model-options/{model_type}")
 def get_model_options(model_type: str):
     """Return UI-relevant model options for dynamic rendering."""
@@ -7085,6 +7173,17 @@ def get_model_options(model_type: str):
         "architecture": md.get("architecture", model_type),
         "guidance_max_phases": md.get("guidance_max_phases", 1),
         "lock_guidance_phases": md.get("lock_guidance_phases", False),
+        # The maximum describes UI capability. The resolved settings file
+        # owns the selected phase count and second-expert handoff defaults.
+        "default_guidance_phases": _ui_defaults.get(
+            "guidance_phases", md.get("guidance_phases")
+        ),
+        "default_guidance2_scale": _ui_defaults.get(
+            "guidance2_scale", md.get("guidance2_scale")
+        ),
+        "default_switch_threshold": _ui_defaults.get(
+            "switch_threshold", md.get("switch_threshold")
+        ),
 
         # Boolean flags
         "sliding_window": md.get("sliding_window", False),
@@ -7192,6 +7291,7 @@ def get_model_options(model_type: str):
         "loras_disabled": md.get("loras_disabled", False),
         "experimental_loras_available": md.get("experimental_loras_available", False),
         "minimax_h3_runtime_advisory": _minimax_h3_runtime_advisory(md),
+        "hardware_requirements_unmet": _model_hardware_shortfalls(md),
         "minimax_h3_media_sources": md.get(
             "minimax_h3_media_sources", False
         ),
@@ -7201,6 +7301,7 @@ def get_model_options(model_type: str):
         "resolution_presets": md.get("resolution_presets"),
         "resolution_preset_order": md.get("resolution_preset_order"),
         "default_resolution_preset": md.get("default_resolution_preset"),
+        "fixed_resolution_presets": bool(md.get("fixed_resolution_presets")),
         "supports_auto_aspect": md.get("supports_auto_aspect", False),
 
         # Choice configs
@@ -7257,6 +7358,7 @@ def get_model_options(model_type: str):
         "frames_minimum": md.get("frames_minimum", 5),
         "frames_steps": md.get("frames_steps", 4),
         "frames_maximum": md.get("frames_maximum"),
+        "video_length_locked": md.get("video_length_locked") if md.get("fixed_resolution_presets") else None,
 
         # Model defaults (sent to frontend so UI can apply them on model selection)
         # Check model def first, then fall back to ui_defaults from the handler
@@ -7322,22 +7424,42 @@ def _save_presets(presets: list[dict]):
 
 
 def _bundled_generation_presets():
-    """Expose shipped VDN profiles alongside the user's saved Studio presets."""
+    """Expose shipped H3 profiles alongside the user's saved Studio presets."""
+    profiles_dir = os.path.join(os.path.dirname(__file__), "profiles")
     presets = []
+
+    def add_preset(model_type, key, name, recipe):
+        loras = recipe["activated_loras"]
+        presets.append({
+            "id": f"builtin-{model_type}-{key}",
+            "name": name,
+            "mode": "video",
+            "model_type": model_type,
+            "prompt": "",
+            "builtin": True,
+            "activated_loras": loras,
+            "loras_multipliers": recipe["loras_multipliers"],
+            "lora_weights": {lora: [1.0] for lora in loras},
+            "created_at": 0,
+            "params": {**recipe, "minimax_h3_turbo_mode": False, "minimax_h3_turbo_preset": ""},
+        })
+
     for model_type in ("minimax_h3_vdn", "minimax_h3_vdn_full"):
-        path = os.path.join(os.path.dirname(__file__), "profiles", model_type, "VDN Turbo 8 Steps.json")
+        path = os.path.join(profiles_dir, model_type, "VDN Turbo 8 Steps.json")
         with open(path, encoding="utf-8") as reader:
             turbo = json.load(reader)
-        for key, name, recipe in (
-            ("standard", "VDN Standard 50 Steps", {**turbo, "activated_loras": [], "loras_multipliers": "", "num_inference_steps": 50}),
-            ("turbo8", "VDN Turbo 8 Steps", turbo),
-        ):
-            loras = recipe["activated_loras"]
-            presets.append({"id": f"builtin-{model_type}-{key}", "name": name,
-                "mode": "video", "model_type": model_type, "prompt": "", "builtin": True,
-                "activated_loras": loras, "loras_multipliers": recipe["loras_multipliers"],
-                "lora_weights": {lora: [1.0] for lora in loras}, "created_at": 0,
-                "params": {**recipe, "minimax_h3_turbo_mode": False, "minimax_h3_turbo_preset": ""}})
+        standard = {**turbo, "activated_loras": [], "loras_multipliers": "", "num_inference_steps": 50}
+        add_preset(model_type, "standard", "VDN Standard 50 Steps", standard)
+        add_preset(model_type, "turbo8", "VDN Turbo 8 Steps", turbo)
+
+    for steps in (2, 4):
+        name = f"pi-H3 FL2VA {steps} Steps"
+        path = os.path.join(profiles_dir, "minimax_h3_fl2va", f"{name}.json")
+        with open(path, encoding="utf-8") as reader:
+            recipe = json.load(reader)
+        for model_type in ("minimax_h3", "minimax_h3_full"):
+            add_preset(model_type, f"pi-h3-{steps}", name, recipe)
+
     return presets
 
 
@@ -7398,12 +7520,35 @@ def _read_app_version() -> str:
 _APP_VERSION = _read_app_version()
 
 
+@api.post("/api/v1/system-config/clear-triton-cache")
+def clear_triton_cache():
+    """Remove only the on-disk cache that belongs to this Maestro install."""
+    root = Path(_app_dir).resolve()
+    managed = root / "cache" / "triton"
+    configured = Path(os.environ["TRITON_CACHE_DIR"]).resolve()
+    if configured != managed or Path(_managed_triton_cache).resolve() != managed:
+        raise HTTPException(409, "Maestro is using a custom Triton cache.")
+    if not _gen_lock.acquire(blocking=False):
+        raise HTTPException(409, "Wait for the current generation to finish.")
+    try:
+        import shutil
+
+        if managed.is_dir():
+            shutil.rmtree(managed)
+        return {"status": "ok"}
+    except OSError as error:
+        raise HTTPException(500, "Could not clear the Triton cache.") from error
+    finally:
+        _gen_lock.release()
+
+
 @api.get("/api/v1/system-config")
 def get_system_config():
     """Return system-level settings for the UI System tab."""
     cfg = wgp.server_config
     from services.memory_settings import memory_settings_snapshot
     from services.memory_runtime import active_runtime_selection, runtime_snapshot
+    from shared import attention_kit
     from shared.cuda_memory import allocator_status
     runtime_selection = active_runtime_selection(
         _app_dir, getattr(wgp, "memory_runtime_selection", None)
@@ -7414,6 +7559,8 @@ def get_system_config():
         **runtime_snapshot(runtime_selection, cfg),
         "app_version": _APP_VERSION,
         "attention_mode": cfg.get("attention_mode", "auto"),
+        attention_kit.CHUNKER_CONFIG_KEY: attention_kit.current_chunker(),
+        "sagegp_first_step_precise": cfg.get("sagegp_first_step_precise", True),
         "transformer_quantization": cfg.get("transformer_quantization", "int8"),
         "vae_config": cfg.get("vae_config", 0),
         "compile": cfg.get("compile", ""),
@@ -7422,6 +7569,8 @@ def get_system_config():
         "audio_profile": cfg.get("audio_profile", 3.5),
         "generation_preview": configured_preview_mode(cfg.get("generation_preview")),
         "video_output_codec": cfg.get("video_output_codec", "libx264_8"),
+        "background_video_save": cfg.get("background_video_save") is True,
+        "keep_loras_loaded": cfg.get("keep_loras_loaded") is True,
         "image_output_codec": cfg.get("image_output_codec", "jpeg_95"),
         "enhancer_enabled": cfg.get("enhancer_enabled", 0),
         "prompt_enhancer_quantization": cfg.get("prompt_enhancer_quantization", "quanto_int8"),
@@ -7538,6 +7687,16 @@ async def update_system_config(request: Request):
 
     if "attention_mode" in body and body["attention_mode"] not in wgp.attention_modes_supported:
         raise HTTPException(status_code=400, detail="Invalid attention mode")
+    if "sagegp_first_step_precise" in body and not isinstance(body["sagegp_first_step_precise"], bool):
+        raise HTTPException(status_code=400, detail="SageGP first-step precision must be a boolean")
+    from shared import attention_kit
+    from shared.attention_chunking import normalize_mode as normalize_chunker_mode
+    chunker_key = attention_kit.CHUNKER_CONFIG_KEY
+    if chunker_key in body:
+        try:
+            body[chunker_key] = normalize_chunker_mode(body[chunker_key])
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
     if "transformer_quantization" in body and body["transformer_quantization"] not in ("int8", "fp8", "bf16"):
         raise HTTPException(status_code=400, detail="Invalid transformer quantization")
     if "vae_config" in body and (
@@ -7546,8 +7705,13 @@ async def update_system_config(request: Request):
         raise HTTPException(status_code=400, detail="Invalid VAE tiling setting")
     if "compile" in body and body["compile"] not in ("", "transformer"):
         raise HTTPException(status_code=400, detail="Invalid compile setting")
+    if "keep_loras_loaded" in body and not isinstance(body["keep_loras_loaded"], bool):
+        raise HTTPException(status_code=400, detail="LoRA cache setting must be true or false")
+    if "background_video_save" in body and not isinstance(body["background_video_save"], bool):
+        raise HTTPException(status_code=400, detail="Background video save must be true or false")
     if "video_output_codec" in body and body["video_output_codec"] not in (
         "libx264_8", "libx264_10", "libx264_lossless", "libx265_8", "libx265_28",
+        "h264_nvenc", "hevc_nvenc",
     ):
         raise HTTPException(status_code=400, detail="Invalid video output codec")
     if "image_output_codec" in body and body["image_output_codec"] not in (
@@ -7569,9 +7733,9 @@ async def update_system_config(request: Request):
             raise HTTPException(status_code=400, detail="VRAM safety coefficient must be from 0.50 to 0.95")
 
     ALLOWED_KEYS = {
-        "attention_mode", "transformer_quantization", "vae_config",
+        "attention_mode", chunker_key, "sagegp_first_step_precise", "transformer_quantization", "vae_config",
         "compile", "video_profile", "image_profile", "audio_profile",
-        "video_output_codec", "image_output_codec",
+        "video_output_codec", "image_output_codec", "keep_loras_loaded", "background_video_save",
         "enhancer_enabled", "prompt_enhancer_quantization",
         "vram_safety_coefficient", "generation_preview",
     } | MEMORY_KEYS | {"memory_runtime"}
@@ -7648,6 +7812,8 @@ async def update_system_config(request: Request):
     # Apply runtime side effects where possible
     if "attention_mode" in updated:
         wgp.attention_mode = updated["attention_mode"]
+    if chunker_key in updated:
+        attention_kit.configure_chunker(updated[chunker_key])
     if "vae_config" in updated:
         wgp.vae_config = updated["vae_config"]
     if "compile" in updated:
@@ -8192,12 +8358,13 @@ def get_recipe_route(rid: str):
 
 
 @api.get("/api/v1/recipes/{rid}/thumbnail")
-def get_recipe_thumbnail_route(rid: str):
+def get_recipe_thumbnail_route(rid: str, preview: bool = False):
     from services import recipes
-    path = recipes.get_recipe_thumbnail_path(rid)
+    get_recipe_route(rid)
+    path = recipes.get_recipe_preview_path(rid) if preview else recipes.get_recipe_thumbnail_path(rid)
     if not path:
-        raise HTTPException(status_code=404, detail="No thumbnail")
-    return FileResponse(path, media_type="image/jpeg")
+        raise HTTPException(status_code=404, detail="No recipe preview" if preview else "No thumbnail")
+    return FileResponse(path, media_type="video/mp4" if preview else "image/jpeg")
 
 
 @api.post("/api/v1/recipes/save-from-output")
@@ -8449,16 +8616,19 @@ def _enhancement_settings_snapshot() -> dict:
 @api.get("/api/v1/services-config")
 def get_services_config():
     """Return services settings with API keys masked."""
+    from services import llm_service
+
     services = wgp.server_config.get("services", {})
     provider = services.get("llm_provider", "local")
     # Enforce: NSFW must be off when using a public provider
     nsfw = services.get("nsfw_mode", False) and provider not in _PUBLIC_LLM_PROVIDERS
     return {
-        "llm_model_id": services.get("llm_model_id", _DEFAULT_LLM_REPO),
+        "llm_model_id": llm_service.provider_model_id(provider, services),
         "llm_device": services.get("llm_device", _llm_default_device()),
         "llm_provider": provider,
         "llm_mtp_acceleration": services.get("llm_mtp_acceleration", False) is True,
         "llm_remote_url": services.get("llm_remote_url", ""),
+        "llm_openai_base_url": llm_service.provider_base_url("openai", services),
         "llm_remote_api_key": _mask_key(services.get("llm_remote_api_key", "")),
         "llm_remote_api_key_set": bool(services.get("llm_remote_api_key", "")),
         "enhance_llm_model_id": services.get("enhance_llm_model_id", ""),
@@ -8557,7 +8727,7 @@ async def update_services_config(request: Request):
         raise HTTPException(status_code=400, detail="Worlds visibility must be true or false.")
 
     ALLOWED_KEYS = {
-        "llm_model_id", "llm_device", "llm_provider", "llm_remote_url",
+        "llm_model_id", "llm_device", "llm_provider", "llm_remote_url", "llm_openai_base_url",
         "llm_mtp_acceleration",
         "enhance_llm_model_id", "enhance_llm_device",
         "enhance_fidelity_retries", "enhance_fidelity_auto_continue",
@@ -8586,6 +8756,10 @@ async def update_services_config(request: Request):
             raise HTTPException(status_code=400, detail="FlashVSR model must be v1_1 or plus_turbo.")
         if key == "llm_mtp_acceleration" and type(value) is not bool:
             raise HTTPException(status_code=400, detail="MTP acceleration must be true or false.")
+        if key in {"llm_model_id", "llm_remote_url", "llm_openai_base_url"} and not isinstance(value, str):
+            raise HTTPException(status_code=400, detail="LLM model and server URL settings must be text.")
+        if key == "llm_provider" and value not in ("local", "remote", "openai", "anthropic"):
+            raise HTTPException(status_code=400, detail="Unknown LLM provider.")
         if key.endswith("_api_key"):
             if not isinstance(value, str):
                 raise HTTPException(status_code=400, detail="API keys must be text.")
@@ -8600,6 +8774,30 @@ async def update_services_config(request: Request):
 
     # Enforce: cannot enable NSFW with a public LLM provider
     provider = services.get("llm_provider", "local")
+    previous_provider = previous_services.get("llm_provider", "local")
+    if provider != previous_provider or "llm_model_id" in updated:
+        from services import llm_service
+
+        saved_models = previous_services.get("llm_model_ids")
+        saved_models = dict(saved_models) if isinstance(saved_models, dict) else {}
+        if provider != previous_provider:
+            previous_model = llm_service.provider_model_id(previous_provider, previous_services)
+            if previous_model:
+                saved_models[previous_provider] = previous_model
+            if "llm_model_id" not in updated:
+                model_id = saved_models.get(provider, _DEFAULT_LLM_REPO if provider == "local" else "")
+                services["llm_model_id"] = updated["llm_model_id"] = model_id
+            if previous_provider == "openai" and "llm_openai_base_url" not in services:
+                services["llm_openai_base_url"] = llm_service.provider_base_url("openai", previous_services)
+                if "llm_remote_url" not in updated:
+                    services["llm_remote_url"] = updated["llm_remote_url"] = ""
+        model_id = services.get("llm_model_id", "")
+        if model_id:
+            saved_models[provider] = model_id
+        else:
+            saved_models.pop(provider, None)
+        services["llm_model_ids"] = saved_models
+
     if services.get("nsfw_mode") and provider in _PUBLIC_LLM_PROVIDERS:
         services["nsfw_mode"] = False
         updated["nsfw_mode"] = False
@@ -9298,10 +9496,10 @@ async def llm_load(request: Request):
         body = await request.json()
 
     services = wgp.server_config.get("services", {})
-    model_id = body.get("model_id", services.get("llm_model_id", _DEFAULT_LLM_REPO))
     device = body.get("device", services.get("llm_device", _llm_default_device()))
     provider = body.get("provider", services.get("llm_provider", "local"))
-    remote_url = body.get("remote_url", services.get("llm_remote_url", ""))
+    model_id = body.get("model_id", llm_service.provider_model_id(provider, services))
+    remote_url = body.get("remote_url", llm_service.provider_base_url(provider, services))
     api_key = llm_service.provider_api_key(provider, services)
 
     def _load():
@@ -9321,6 +9519,8 @@ async def llm_load(request: Request):
         return await asyncio.to_thread(_load)
     except HTTPException:
         raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
@@ -9346,7 +9546,7 @@ def list_llm_models(provider: str = ""):
     from services import llm_service
     services = wgp.server_config.get("services", {})
     p = provider or services.get("llm_provider", "local")
-    remote_url = services.get("llm_remote_url", "")
+    remote_url = llm_service.provider_base_url(p, services)
     api_key = llm_service.provider_api_key(p, services)
     return {"models": llm_service.get_available_models(provider=p, remote_url=remote_url, api_key=api_key)}
 
@@ -9416,10 +9616,10 @@ def _ensure_llm_loaded(model_id=None, device=None):
     """Auto-load LLM if not already loaded. Reloads if configured model changed."""
     from services import llm_service
     services = enhancement_settings(wgp.server_config.get("services", {}))
-    desired = model_id or services.get("llm_model_id", _DEFAULT_LLM_REPO)
     desired_device = device or services.get("llm_device", _llm_default_device())
     desired_provider = services.get("llm_provider", "local")
-    desired_remote_url = services.get("llm_remote_url", "")
+    desired = model_id or llm_service.provider_model_id(desired_provider, services)
+    desired_remote_url = llm_service.provider_base_url(desired_provider, services)
     desired_api_key = llm_service.provider_api_key(
         desired_provider,
         services,
@@ -10282,8 +10482,17 @@ async def _llm_enhance_prompt_payload(body: dict):
     needs_flux3_image_guide = (
         model_type.lower().startswith("flux3") and generation_mode == "image"
     )
-    from services.enhance_guides import is_minimax_h3_image_model, moss_image_enhancement_kind
+    from services.enhance_guides import (
+        is_ideogram46_image_model,
+        is_ideogram4_image_model,
+        is_ming_image_design_model,
+        is_minimax_h3_image_model,
+        moss_image_enhancement_kind,
+    )
     needs_h3_image_guide = generation_mode == "image" and is_minimax_h3_image_model(model_type)
+    needs_ming_image_guide = generation_mode == "image" and is_ming_image_design_model(model_type)
+    needs_ideogram4_guide = generation_mode == "image" and is_ideogram4_image_model(model_type)
+    needs_ideogram46_guide = generation_mode == "image" and is_ideogram46_image_model(model_type)
     moss_enhancement_kind = moss_image_enhancement_kind(model_type, generation_mode)
     needs_moss_image_guide = moss_enhancement_kind == "layout"
     needs_moss_image_edit_guide = moss_enhancement_kind == "edit"
@@ -10306,17 +10515,17 @@ async def _llm_enhance_prompt_payload(body: dict):
     enhancer_enabled = int(wgp.server_config.get("enhancer_enabled", 0) or 0)
     lora_hint_text = _active_lora_hint(model_type, body.get("activated_loras"))
 
-    # The generic Wan2GP cinematic enhancer cannot produce MiniMax H3's
-    # required Context-IR fields, speaker IDs, or <d> dialogue tags. Route H3
-    # through Maestro's model-specific guide even when the legacy enhancer is
-    # enabled. FLUX 3 also needs its own caption/edit dialect and ordered
-    # reference bindings rather than the generic cinematic enhancer.
+    # Workflows with native output validation and recovery use Maestro's
+    # writer. The WanGP writer can apply the same model guides to other jobs.
     if (
         enhancer_enabled > 0
         and not needs_h3_context_ir
         and not needs_ltx_window_plan
         and not needs_flux3_image_guide
         and not needs_h3_image_guide
+        and not needs_ming_image_guide
+        and not needs_ideogram4_guide
+        and not needs_ideogram46_guide
         and not needs_moss_image_guide
         and not needs_moss_image_edit_guide
         and not needs_speech_writer
@@ -10327,7 +10536,11 @@ async def _llm_enhance_prompt_payload(body: dict):
             image_paths = body.get("image_paths") or []
             if not image_paths and body.get("image_path"):
                 image_paths = [body["image_path"]]
-            return await _enhance_with_wangp(prompt, generation_mode, enhancer_enabled, image_paths=image_paths, lora_system_hint=lora_hint_text)
+            return await _enhance_with_wangp(
+                prompt, generation_mode, enhancer_enabled,
+                model_type=model_type, image_paths=image_paths,
+                reference_context=body.get("reference_context"), lora_system_hint=lora_hint_text,
+            )
         except Exception as e:
             print(f"[Enhance] Wan2GP enhancer failed, falling back to LLM: {e}")
             # Fall through to LLM
@@ -10343,6 +10556,12 @@ async def _llm_enhance_prompt_payload(body: dict):
             print("[Enhance] FLUX 3 uses native image captions and reference bindings; using Maestro's model-specific LLM guide")
         elif needs_h3_image_guide:
             print("[Enhance] MiniMax H3 Image uses its model-specific image guide")
+        elif needs_ming_image_guide:
+            print("[Enhance] Ming Image preserves its native structured layout through Maestro's writer")
+        elif needs_ideogram4_guide:
+            print("[Enhance] Ideogram 4 uses a validated JSON layout through Maestro's writer")
+        elif needs_ideogram46_guide:
+            print("[Enhance] Ideogram 4.6 uses its native edit and layout captions")
         elif needs_moss_image_guide:
             print("[Enhance] MOSS Image uses native captions and centered-pixel layouts; using Maestro's model-specific LLM guide")
         elif needs_moss_image_edit_guide:
@@ -10471,7 +10690,10 @@ async def llm_enhance_prompt(request: Request):
     return await _llm_enhance_prompt_payload(await request.json())
 
 
-async def _enhance_with_wangp(prompt: str, mode: str, enhancer_enabled: int, image_paths: list = None, lora_system_hint: str = ""):
+async def _enhance_with_wangp(
+    prompt: str, mode: str, enhancer_enabled: int, image_paths: list = None, lora_system_hint: str = "",
+    *, model_type: str = "", reference_context: str | None = None,
+):
     """Run the Wan2GP prompt enhancer using wgp's built-in offload system."""
     import secrets
     from PIL import Image
@@ -10520,12 +10742,23 @@ async def _enhance_with_wangp(prompt: str, mode: str, enhancer_enabled: int, ima
             post_image_caption_hook = wgp.enhancer_offloadobj.unload_all
 
     instructions = None
-    if lora_system_hint:
+    if model_type and mode in {"image", "video", "avatar"}:
+        from services.authoring_guides import enhancement_supplements
+        from services.enhance_guides import get_enhance_guide
+
+        instructions = "\n\n".join(filter(None, [
+            get_enhance_guide(model_type, mode, has_images=bool(image_paths)),
+            *enhancement_supplements(mode, model_type),
+            lora_system_hint,
+        ]))
+    elif lora_system_hint:
         base_instructions = (
             (IT2V_CINEMATIC_PROMPT if is_video else IT2I_VISUAL_PROMPT)
             if prompt_images else (T2V_CINEMATIC_PROMPT if is_video else T2I_VISUAL_PROMPT)
         )
         instructions = base_instructions + "\n\n" + lora_system_hint
+
+    writer_prompt = f"Reference context:\n{reference_context}\n\nUser brief:\n{prompt}" if reference_context else prompt
 
     def _run():
         return generate_cinematic_prompt(
@@ -10533,12 +10766,12 @@ async def _enhance_with_wangp(prompt: str, mode: str, enhancer_enabled: int, ima
             wgp.prompt_enhancer_image_caption_processor,
             wgp.prompt_enhancer_llm_model,
             wgp.prompt_enhancer_llm_tokenizer,
-            [prompt],
+            [writer_prompt],
             prompt_images,
             video_prompt=is_video,
             text_prompt=False,
             prompt_enhancer_instructions=instructions,
-            max_new_tokens=512,
+            max_new_tokens=1024 if model_type.lower().startswith("magi2") else 512,
             do_sample=True,
             temperature=temperature,
             top_p=top_p,
@@ -10987,6 +11220,11 @@ async def analyze_audio(request: Request):
     from services import audio_analysis
     body = await request.json()
 
+    try:
+        expected_singers = audio_analysis.validate_expected_singers(body.get("expected_singers"))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
     audio_path = body.get("audio_path", "")
     if not audio_path:
         raise HTTPException(status_code=400, detail="audio_path is required")
@@ -11026,6 +11264,7 @@ async def analyze_audio(request: Request):
             extract_vocals_for_transcription=body.get("extract_vocals", True),
             # Known written lyrics (generated tracks) → Whisper initial_prompt
             lyrics_hint=body.get("lyrics_hint") or None,
+            expected_singers=expected_singers,
         )
         return result
     except ImportError as e:
@@ -12099,6 +12338,7 @@ def _enqueue_deferred_generation_preparation(body: dict) -> dict:
         "progress": 0,
         "step": 0,
         "total_steps": 0,
+        "seconds_per_step": None,
         "phase": "",
         "generation_engine_snapshot": engine_snapshot,
         "message": (
@@ -12238,6 +12478,54 @@ def _reviewed_h3_runtime_geometry_error(
     )
 
 
+def _h3_ref2va_queue_speaker_error(queue: list[dict]) -> str | None:
+    """Validate prepared Omni windows across all tasks before any rendering."""
+    from models.minimax_h3.reference_handoff import validate_ref2va_window_prompts
+    from models.minimax_h3.speakers import H3SpeakerBindingError
+
+    window_count = 0
+    for task in queue:
+        params = task["params"]
+        model_def = wgp.get_model_def(params.get("model_type")) or {}
+        if (
+            not str(model_def.get("architecture") or "").startswith("minimax_h3")
+            or not model_def.get("omni_reference")
+            or model_def.get("minimax_h3_viggle")
+            or model_def.get("minimax_h3_audio_only")
+        ):
+            continue
+
+        window_prompts = params.get("h3_window_prompts")
+        if not isinstance(window_prompts, (list, tuple)):
+            continue
+        prompts = [
+            prompt.strip()
+            for prompt in window_prompts
+            if isinstance(prompt, str) and prompt.strip()
+        ]
+        if not prompts:
+            continue
+
+        references = params.get("minimax_h3_runtime_references")
+        if references is None:
+            references = params.get("minimax_h3_references")
+        audio_flags = str(params.get("audio_prompt_type") or "")
+        try:
+            validate_ref2va_window_prompts(
+                prompts,
+                references,
+                first_window=window_count + 1,
+                exact_drive_audio="D" in audio_flags and any(flag in audio_flags for flag in "AK"),
+                drive_audio_ordinal=params.get("minimax_h3_exact_drive_audio_ordinal"),
+            )
+        except H3SpeakerBindingError as error:
+            return f"{error} No windows were rendered."
+        window_count += len(prompts)
+    if window_count > 1:
+        print(f"[MiniMax H3 Ref2VA] Validated speaker bindings for all {window_count} planned windows.")
+    return None
+
+
 def _generation_sidecar_params(
     params: dict,
     *,
@@ -12248,12 +12536,18 @@ def _generation_sidecar_params(
 
     from services.director_clip_settings import json_safe_generation_params
 
-    return json_safe_generation_params(
+    safe_params = json_safe_generation_params(
         params,
         path_params=path_params,
         attachment_keys=attachment_keys,
-        omit_keys={"_reviewed_h3_runtime_geometry"},
+        omit_keys={"_reviewed_h3_runtime_geometry", "_h3_output_audio_path"},
     )
+    # Per-clip runtime audio paths live inside this scheduling record. The
+    # source-shaped H3 manifest is already preserved separately for retries.
+    multi_clip = safe_params.get("multi_clip_info")
+    if params.get("_h3_output_audio_path") and isinstance(multi_clip, dict):
+        multi_clip.pop("concat_audio_path", None)
+    return safe_params
 
 
 def _director_clip_sidecar_timing(
@@ -12361,6 +12655,9 @@ async def _prepare_generation_submission(
     """Normalize/plan a request, then submit it or return prepared params."""
 
     body = dict(body)
+    # This path is created only from a validated H3 reference below. Never
+    # trust a caller-supplied internal output-audio path.
+    body.pop("_h3_output_audio_path", None)
     # Only the generation worker may supply recognized source text to the
     # runtime. Clients select opt-in flags and a driver, never internal ASR data.
     body.pop("source_audio_transcript_data", None)
@@ -12420,6 +12717,15 @@ async def _prepare_generation_submission(
     if not body.get("model_type"):
         raise HTTPException(status_code=400, detail="model_type is required")
     _generation_model_def = wgp.get_model_def(body["model_type"]) or {}
+    if _generation_model_def.get("fixed_resolution_presets"):
+        sizes = _generation_model_def["resolutions"]
+        resolution = body.get("resolution") or sizes[0]
+        if resolution not in sizes:
+            raise HTTPException(400, f"Choose a supported resolution ({', '.join(sizes)}).")
+        body["resolution"] = resolution
+        locked_frames = _generation_model_def.get("video_length_locked")
+        if locked_frames:
+            body.update(video_length=locked_frames, force_fps="")
     try:
         if _generation_model_def.get("minimax_h3_viggle"):
             from models.minimax_h3.viggle import normalize_settings
@@ -12428,7 +12734,12 @@ async def _prepare_generation_submission(
         elif _generation_model_def.get("minimax_h3_viggle_remake"):
             from models.minimax_h3.viggle_remake import normalize_request
 
-            normalize_request(body)
+            normalize_request(
+                body,
+                aligned_guide=bool(
+                    _generation_model_def.get("minimax_h3_aligned_guide")
+                ),
+            )
         elif _generation_model_def.get("minimax_h3_regenerate_ic"):
             from models.minimax_h3.regenerate_ic import normalize_request
 
@@ -12440,6 +12751,18 @@ async def _prepare_generation_submission(
     # SFX virtual models (mmaudio_*) are frontend-only; skip backend model validation
     if not is_sfx and wgp.get_model_def(body["model_type"]) is None:
         raise HTTPException(status_code=400, detail=f"Unknown model: {body['model_type']}")
+    if _generation_model_def.get("ideogram4"):
+        from models.ideogram4.ideogram4_handler import family_handler as ideogram4_handler
+
+        error = ideogram4_handler.validate_generative_settings(body["model_type"], _generation_model_def, body)
+        if error:
+            raise HTTPException(status_code=400, detail=error)
+    if _generation_model_def.get("ideogram46"):
+        from models.ideogram46.ideogram46_handler import family_handler as ideogram46_handler
+
+        error = ideogram46_handler.validate_generative_settings(body["model_type"], _generation_model_def, body)
+        if error:
+            raise HTTPException(status_code=400, detail=error)
     try:
         _base_model_type = wgp.get_base_model_type(body["model_type"])
     except Exception:
@@ -12511,7 +12834,10 @@ async def _prepare_generation_submission(
             )
     source_audio_transcript = (await _source_audio_enhancement_transcript(body)
                                if body.get("source_audio_transcript_for_enhancement") is True else None)
-    if _generation_model_def.get("omni_reference"):
+    if (
+        _generation_model_def.get("omni_reference")
+        and not _generation_model_def.get("minimax_h3_aligned_guide")
+    ):
         from models.minimax_h3.ref2va import (
             normalize_reference_detail,
             validate_reference_manifest,
@@ -12539,16 +12865,82 @@ async def _prepare_generation_submission(
                     body.get("minimax_h3_references"),
                     require_files=True,
                 )
-            from services.h3_reference_audio import measure_video_audio_metadata
+            from services.h3_reference_audio import (
+                measure_video_audio_metadata,
+                resolve_output_only_audio_path,
+            )
             if per_clip_references is not None:
                 body["per_clip_minimax_h3_references"] = [
                     await asyncio.to_thread(measure_video_audio_metadata, manifest)
                     for manifest in body["per_clip_minimax_h3_references"]
                 ]
+                output_audio_manifests = body["per_clip_minimax_h3_references"]
             else:
                 body["minimax_h3_references"] = await asyncio.to_thread(
                     measure_video_audio_metadata, body["minimax_h3_references"]
                 )
+                output_audio_manifests = body["minimax_h3_references"]
+            output_only_audio_path = await asyncio.to_thread(
+                resolve_output_only_audio_path,
+                output_audio_manifests,
+            )
+            if output_only_audio_path:
+                # The selected reference soundtrack is an output-only source.
+                # Keep its extracted WAV private to this request; the original
+                # source-shaped references remain the saved/retry contract.
+                audio_flags = str(body.get("audio_prompt_type") or "").strip()
+                if audio_flags == "AD" and bool(
+                    body.get("audio_guide") or body.get("input_waveform")
+                ):
+                    selected_source_paths = {
+                        os.path.normcase(os.path.realpath(output_only_audio_path)),
+                    }
+                    source_manifests = (
+                        output_audio_manifests
+                        if output_audio_manifests and isinstance(output_audio_manifests[0], list)
+                        else [output_audio_manifests]
+                    )
+                    for manifest in source_manifests:
+                        for reference in manifest:
+                            if not isinstance(reference, dict):
+                                continue
+                            if (
+                                str(reference.get("type") or reference.get("kind") or "").strip().lower()
+                                != "video"
+                                or str(reference.get("video_audio_role") or "").strip().lower()
+                                != "output_only"
+                            ):
+                                continue
+                            for source_key in ("path", "audio_path"):
+                                source_path = str(reference.get(source_key) or "").strip()
+                                if source_path:
+                                    selected_source_paths.add(
+                                        os.path.normcase(os.path.realpath(source_path))
+                                    )
+                    guide_path = str(body.get("audio_guide") or "").strip()
+                    same_selected_source = bool(
+                        guide_path
+                        and os.path.normcase(os.path.realpath(guide_path)) in selected_source_paths
+                    )
+                    if not same_selected_source:
+                        raise ValueError(
+                            "Keep source audio (output only) cannot be combined with "
+                            "a separate Frames Music / performance soundtrack. Choose one output soundtrack."
+                        )
+                    # Older saved Drive settings can leave this exact same
+                    # reference in the canonical Frames guide. Drop only that
+                    # stale copy so it does not enter H3 conditioning; a
+                    # different explicit soundtrack above remains an error.
+                    body.pop("audio_guide", None)
+                    body.pop("input_waveform", None)
+                    body["audio_prompt_type"] = ""
+                # The reference-selected track is authoritative for this
+                # request. A stale concat soundtrack from older settings must
+                # not override it or be retained alongside its derived path.
+                body.pop("multi_clip_concat_audio", None)
+                body["_h3_output_audio_path"] = output_only_audio_path
+            else:
+                body.pop("_h3_output_audio_path", None)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
     if (
@@ -12636,6 +13028,40 @@ async def _prepare_generation_submission(
             resolve_h3_long_sequence_discard_frames,
             validate_pika_flex_single_pass_request,
         )
+
+        if (
+            _generation_model_def.get("omni_reference")
+            and not _generation_model_def.get("minimax_h3_aligned_guide")
+        ):
+            from models.minimax_h3.reference_manifest import (
+                split_exact_drive_audio_reference,
+            )
+
+            try:
+                _, typed_drive_path, _ = await asyncio.to_thread(
+                    split_exact_drive_audio_reference,
+                    body.get("minimax_h3_references") or [],
+                )
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
+            if typed_drive_path:
+                # Typed References media is authoritative over any stale
+                # Frames soundtrack or legacy audio flag in the request.
+                body["audio_prompt_type"] = "AD"
+                body["audio_guide"] = typed_drive_path
+                body.pop("input_waveform", None)
+            else:
+                legacy_exact_drive = (
+                    str(body.get("audio_prompt_type") or "").strip() == "AD"
+                    and bool(body.get("audio_guide") or body.get("input_waveform"))
+                )
+                if not legacy_exact_drive:
+                    # References use the typed manifest. A leftover Frames
+                    # soundtrack is not a valid source unless the caller
+                    # explicitly supplied the legacy AD exact-drive contract.
+                    body.pop("audio_guide", None)
+                    body.pop("input_waveform", None)
+                    body["audio_prompt_type"] = ""
 
         try:
             # Reject unsupported explicit continuation requests before the
@@ -13182,7 +13608,10 @@ async def _prepare_generation_submission(
                     f"{unload_error}"
                 )
 
-        if _generation_model_def.get("omni_reference"):
+        if (
+            _generation_model_def.get("omni_reference")
+            and not _generation_model_def.get("minimax_h3_aligned_guide")
+        ):
             from models.minimax_h3.reference_manifest import (
                 split_exact_drive_audio_reference,
             )
@@ -13852,8 +14281,10 @@ async def _prepare_generation_submission(
     job_out_dir = _workspace_dir(workspace)
 
     if prepare_only:
+        prepared_params = dict(body)
+        prepared_params.pop("_h3_output_audio_path", None)
         return {
-            "params": body,
+            "params": prepared_params,
             "workspace": workspace,
             "out_dir": job_out_dir,
             "h3_window_plan": h3_window_plan_response,
@@ -13864,6 +14295,10 @@ async def _prepare_generation_submission(
     initial_status = "held" if hold_for_queue else "queued"
     try:
         engine_snapshot = _comfy_adapter.capture_engine(body)
+        if engine_snapshot.get("engine") != "comfyui":
+            shortfalls = _model_hardware_shortfalls(wgp.get_model_def(str(body.get("model_type") or "")))
+            if shortfalls:
+                raise HTTPException(400, " ".join(shortfalls))
         existing_comfy = _comfy_adapter.attach_native(body, workspace, job_id, client_submission_id, engine_snapshot=engine_snapshot)
     except _ComfyServiceError as error:
         raise HTTPException(error.status, str(error)) from error
@@ -13876,6 +14311,7 @@ async def _prepare_generation_submission(
         "progress": 0,
         "step": 0,
         "total_steps": 0,
+        "seconds_per_step": None,
         "phase": "",
         "generation_engine_snapshot": engine_snapshot,
         "message": (
@@ -14238,6 +14674,28 @@ for _turbo_preset in MINIMAX_H3_TURBO_PRESETS:
             or f"https://huggingface.co/{_turbo_repo_id}"
         ),
     }
+
+
+from models.minimax_h3.viggle_remake import (
+    ALIGNED_GUIDE_LORA_FILE,
+    ALIGNED_GUIDE_LORA_REPO,
+    ALIGNED_GUIDE_LORA_REVISION,
+    ALIGNED_GUIDE_LORA_SHA256,
+    ALIGNED_GUIDE_LORA_SIZE,
+)
+
+_MANAGED_LORAS[ALIGNED_GUIDE_LORA_FILE] = {
+    "repo_id": ALIGNED_GUIDE_LORA_REPO,
+    "revision": ALIGNED_GUIDE_LORA_REVISION,
+    "remote_path": f"loras/{ALIGNED_GUIDE_LORA_FILE}",
+    "sha256": ALIGNED_GUIDE_LORA_SHA256,
+    "size": ALIGNED_GUIDE_LORA_SIZE,
+    "label": "BFS Aligned Swap character adapter",
+    "support_url": (
+        f"https://huggingface.co/{ALIGNED_GUIDE_LORA_REPO}/blob/"
+        f"{ALIGNED_GUIDE_LORA_REVISION}/loras/{ALIGNED_GUIDE_LORA_FILE}"
+    ),
+}
 
 
 def _ensure_managed_loras_present(activated_loras, model_type, progress=None):
@@ -26840,12 +27298,19 @@ def _run_tool_revoice(job_id: str):
                     abort_check=lambda: bool(abort_state.get("abort")) or is_cancel_requested(job),
                 )
 
+            singing = bool(params.get("singing"))
             mode = params.get("mode", "single")
             voice_refs = []
             for ref in (params.get("voice_ref_paths") or []):
                 resolved = _resolve_tool_clip_path(ref, workspace)
                 if resolved:
                     voice_refs.append(resolved)
+            if singing and len(voice_refs) != len(params.get("voice_ref_paths") or []):
+                finish_job(
+                    job, "failed", error="A selected singer's voice sample was not found",
+                    message="Attach the missing voice sample and try again",
+                )
+                return False
             if not voice_refs:
                 finish_job(
                     job, "failed", error="No voice reference found",
@@ -26855,11 +27320,13 @@ def _run_tool_revoice(job_id: str):
 
             # Copy source -> new output, then revoice the copy in place so the
             # original gallery clip is never modified.
-            src_ext = os.path.splitext(original_video_source or video_source)[1] or ".mp4"
-            final_path = wgp.get_available_filename(out_dir, source_name, "_revoiced", force_extension=src_ext)
+            src_ext = ".wav" if singing else os.path.splitext(original_video_source or video_source)[1] or ".mp4"
+            suffix = "_sung" if singing else "_revoiced"
+            final_path = wgp.get_available_filename(out_dir, source_name, suffix, force_extension=src_ext)
             if is_cancel_requested(job):
                 return False
-            shutil.copyfile(video_source, final_path)
+            if not singing:
+                shutil.copyfile(video_source, final_path)
             if is_cancel_requested(job):
                 try:
                     os.remove(final_path)
@@ -26869,7 +27336,7 @@ def _run_tool_revoice(job_id: str):
 
             if not update_job(
                 job,
-                message="Replacing voice (SeedVC)...",
+                message="Converting singing and preserving the instrumental..." if singing else "Replacing voice (SeedVC)...",
                 phase="Voice Conversion",
                 progress=10,
             ):
@@ -26881,9 +27348,10 @@ def _run_tool_revoice(job_id: str):
 
             from postprocessing.voice_clone import apply_voice_clone_to_file
             ok = apply_voice_clone_to_file(
-                final_path, voice_refs, mode=mode,
+                video_source if singing else final_path, voice_refs, mode=mode,
                 diffusion_steps=int(params.get("diffusion_steps", 25)),
                 cfg_rate=float(params.get("cfg_rate", 0.5)),
+                **({"singing_output": final_path} if singing else {}),
             )
             if is_cancel_requested(job):
                 try:
@@ -26918,6 +27386,7 @@ def _run_tool_revoice(job_id: str):
                 tool="revoice",
                 params={
                     "mode": mode,
+                    "singing": singing,
                     "voice_ref_paths": voice_refs,
                     "diffusion_steps": int(params.get("diffusion_steps", 25)),
                     "cfg_rate": float(params.get("cfg_rate", 0.5)),
@@ -27072,6 +27541,7 @@ async def tools_face_refiner(request: Request):
 
 
 def _run_media_flow(job_id):
+    from services import kandinsky_sr
     from services.media_flow import process_video
     from services.media_processing import neural_render
     job = _jobs[job_id]
@@ -27115,11 +27585,15 @@ def _run_media_flow(job_id):
             def progress(phase, step=None, total=None, *_extra):
                 update_job(job, phase=phase, message=phase, step=int(step or 0),
                     total_steps=int(total or 0), progress=min(95, int(100 * (step or 0) / max(1, total or 1))))
+            method = params["spatial_upsampling"]
             wgp.release_model()
-            if is_image:
+            if method in kandinsky_sr.METHODS:
+                kandinsky_sr.upscale(
+                    source, final_path, method, options=params, abort=abort, progress=progress,
+                )
+            elif is_image:
                 from PIL import Image
                 import numpy as np
-                method = params["spatial_upsampling"]
                 with Image.open(source) as original:
                     alpha = original.convert("RGBA").getchannel("A") if "A" in original.getbands() or "transparency" in original.info else None
                     mode = "RGB" if method.startswith("relayvsr") else "RGBA"
@@ -27152,7 +27626,6 @@ def _run_media_flow(job_id):
                     image = Image.fromarray(frame[:, 0].permute(1, 2, 0).numpy())
                     image.resize((round(image.width * scale), round(image.height * scale)), Image.Resampling.LANCZOS).save(final_path)
             else:
-                method = params["spatial_upsampling"]
                 temporal = params["temporal_upsampling"]
                 if method.startswith("relayvsr"):
                     relay_source = source
@@ -27218,6 +27691,7 @@ def _run_media_flow(job_id):
 
 
 def _enqueue_media_flow(body):
+    from services import kandinsky_sr
     from services.media_processing import validate_methods
     correlation = _pop_editor_submission(body, expected_tool="upscale")
     files = body.get("files")
@@ -27230,8 +27704,13 @@ def _enqueue_media_flow(body):
     temporal = str(body.get("temporal_upsampling") or "")
     if not spatial and not temporal:
         raise HTTPException(400, "Select Neural Rendering, a spatial scale, or temporal upsampling")
-    if spatial and not spatial.startswith(("dlss5*", "lanczos", "relayvsr")):
-        raise HTTPException(400, "Media Flow supports RelayVSR, DLSS Neural Rendering and Lanczos scaling")
+    kandinsky = spatial in kandinsky_sr.METHODS
+    if spatial and not kandinsky and not spatial.startswith(("dlss5*", "lanczos", "relayvsr")):
+        raise HTTPException(400, "Media Flow supports Kandinsky SR, RelayVSR, DLSS Neural Rendering and Lanczos scaling")
+    if kandinsky:
+        custom_settings = body.get("custom_settings")
+        if isinstance(custom_settings, dict) and "kandinsky_creativity" in custom_settings:
+            body = {**body, "kandinsky_creativity": custom_settings["kandinsky_creativity"]}
     resolved_files = []
     for item in files:
         path = item.get("path") if isinstance(item, dict) else item
@@ -27242,13 +27721,16 @@ def _enqueue_media_flow(body):
             raise HTTPException(400, f"Media not found: {path}")
         is_image = wgp.has_image_file_extension(resolved)
         try:
-            options = validate_methods(spatial, temporal, image=is_image, options=body)
+            if kandinsky:
+                options = kandinsky_sr.normalize_options(spatial, temporal, image=is_image, options=body)
+            else:
+                options = validate_methods(spatial, temporal, image=is_image, options=body)
         except (ValueError, TypeError) as error:
             raise HTTPException(400, str(error)) from error
-        resolved_files.append((resolved, is_image))
+        resolved_files.append((resolved, is_image, options))
     batch_id = uuid.uuid4().hex[:12]
     ids = []
-    for index, (path, is_image) in enumerate(resolved_files):
+    for index, (path, is_image, options) in enumerate(resolved_files):
         job_id = uuid.uuid4().hex[:8]
         job = {
             "id": job_id, "status": "queued", "progress": 0, "step": 0, "total_steps": 0,
@@ -27282,6 +27764,16 @@ async def media_flow_capabilities(refresh: bool = False):
 @api.post("/api/v1/media-flow")
 async def media_flow_submit(request: Request):
     return _enqueue_media_flow(await request.json())
+
+
+from services.director_showrunner import create_director_showrunner_router
+
+api.include_router(create_director_showrunner_router(
+    authorize_pipeline=_agent_require_director_pipeline,
+    initialize_pipeline=_init_pipeline,
+    get_output_dir=lambda: wgp.server_config.get("save_path", "outputs"),
+    enqueue_media_flow=_enqueue_media_flow,
+))
 
 
 @api.post("/api/v1/media-flow/outpaint")
@@ -27348,6 +27840,8 @@ async def tools_upscale(request: Request):
     if existing_editor_job:
         return {"job_id": existing_editor_job["id"], "status": existing_editor_job["status"]}
     method = str(body.get("method") or "")
+    from services.kandinsky_sr import METHODS as kandinsky_methods
+
     if method == "h3_regenerate_ic":
         if body.get("media_type") == "image":
             raise HTTPException(400, "H3 Regenerate 2K IC requires a video draft.")
@@ -27368,7 +27862,7 @@ async def tools_upscale(request: Request):
             "_client_submission_id": body.get("_client_submission_id"),
             "_editor_operation_id": body.get("_editor_operation_id"),
         }, expected_editor_tool="upscale")
-    if method.startswith("dlss5*") or body.get("temporal_upsampling"):
+    if method in kandinsky_methods or method.startswith("dlss5*") or body.get("temporal_upsampling"):
         return _enqueue_media_flow({**body,
             "files": [body.get("media_path") or body.get("video_path")],
             "spatial_upsampling": body.get("method") or ""})
@@ -27482,8 +27976,9 @@ async def tools_revoice(request: Request):
     """Replace the voice(s) in an existing clip via SeedVC. Returns a job_id.
 
     Body: { video_path: str, voice_ref_paths: [str, ...],
-            mode?: "single"|"two", diffusion_steps?: int, cfg_rate?: float,
-            workspace?: str }
+            mode?: "single"|"two", singing?: bool, diffusion_steps?: int,
+            cfg_rate?: float, workspace?: str }
+    With singing=true, video_path is an audio file and the job saves a new WAV.
     """
     body = await request.json()
     existing_editor_job = _existing_editor_operation_job(body, expected_tool="revoice")
@@ -27504,8 +27999,18 @@ async def tools_revoice(request: Request):
     if not voice_refs:
         raise HTTPException(status_code=400, detail="At least one voice_ref_path is required")
 
-    mode = body.get("mode", "single")
-    if mode not in ("single", "two"):
+    singing = body.get("singing", False)
+    if not isinstance(singing, bool):
+        raise HTTPException(status_code=400, detail="singing must be a boolean")
+    if singing:
+        if correlation:
+            raise HTTPException(status_code=400, detail="Use a soundtrack to convert singing in Director")
+        if os.path.splitext(resolved)[1].lower() not in {".wav", ".mp3", ".m4a", ".ogg", ".aac", ".flac", ".opus"}:
+            raise HTTPException(status_code=400, detail="Choose an uploaded or generated song")
+        if not isinstance(voice_refs, list) or not 1 <= len(voice_refs) <= 2:
+            raise HTTPException(status_code=400, detail="Choose one singer or two singers in first-heard order")
+    mode = "two" if singing and len(voice_refs) == 2 else body.get("mode", "single")
+    if (singing and len(voice_refs) == 1) or mode not in ("single", "two"):
         mode = "single"
 
     job_id = uuid.uuid4().hex[:8]
@@ -27518,8 +28023,9 @@ async def tools_revoice(request: Request):
             "video_path": resolved,
             "voice_ref_paths": voice_refs,
             "mode": mode,
-            "diffusion_steps": body.get("diffusion_steps", 25),
-            "cfg_rate": body.get("cfg_rate", 0.5),
+            "singing": singing,
+            "diffusion_steps": body.get("diffusion_steps", 10 if singing else 25),
+            "cfg_rate": body.get("cfg_rate", 0.7 if singing else 0.5),
         },
         "output_files": [], "error": None,
         "workspace": workspace, "out_dir": _workspace_dir(workspace),
@@ -27837,11 +28343,37 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
 
     # Internal image preparation runs inside its parent's existing slot.
     # Keeping one job identity preserves cancellation and avoids a second queue.
-    with ExitStack() as media_resources, (nullcontext(True) if _slot_owned else generation_slot(_gen_lock, job)) as acquired:
+    with ExitStack() as media_resources, ExitStack() as generation_resources:
+        acquired = generation_resources.enter_context(
+            nullcontext(True) if _slot_owned else generation_slot(_gen_lock, job)
+        )
         if not acquired:
             return False
+        pending_save = None
+        if finalize and not _slot_owned and wgp.server_config.get("background_video_save") is True:
+            from services.background_video_save import BackgroundVideoSave
+
+            pending_save = BackgroundVideoSave(job_id)
+            media_resources.callback(pending_save.close)
         performance_monitor = None
         performance_completed = False
+
+        def release_generation_resources():
+            if abort_state is not None:
+                unregister_abort_state(job_id, _active_gen_states, abort_state)
+            _generation_previews.clear(job_id)
+            _finish_per_job_performance(job, performance_monitor, performance_completed)
+            # Restore the runtime memory plan before yielding to the next job.
+            _restore_base_coefficient()
+            from shared.cuda_memory import release_ram_cache
+
+            release_ram_cache()
+            if not _active_gen_states:
+                active_dir = _workspace_dir()
+                wgp.save_path = active_dir
+                wgp.image_save_path = active_dir
+
+        generation_resources.callback(release_generation_resources)
         try:
             if _slot_owned:
                 if is_cancel_requested(job) or job.get("status") != "running":
@@ -27852,6 +28384,12 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
             if job["params"].get("model_type") == "comfyui_workflow":
                 return _comfy_adapter.execute(job, finalize=finalize)
             _comfy_adapter.service.assert_native_idle()
+            if (job.get("generation_engine_snapshot") or {}).get("engine") != "comfyui":
+                shortfalls = _model_hardware_shortfalls(wgp.get_model_def(job["params"].get("model_type", "")))
+                if shortfalls:
+                    error = " ".join(shortfalls)
+                    finish_job(job, "failed", error=error, message=error)
+                    return False
 
             # Automatic H3/LTX window planners are intentionally part of the
             # queued job. They must never load before this worker owns the
@@ -27941,6 +28479,10 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
             # after the generation lock is held. No model-specific generation
             # work or memory budgeting starts until the prompt LLM is gone.
             raw_params = job["params"].copy()
+            # Internal Studio and Director submissions can enter the live
+            # worker directly. Give them the same settings boundary as HTTP
+            # generation, while retaining explicit older schema versions.
+            _stamp_live_generation_settings_version(raw_params)
             reviewed_runtime_geometry = raw_params.pop(
                 "_reviewed_h3_runtime_geometry",
                 None,
@@ -27953,7 +28495,13 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                 from functools import partial
                 from models.minimax_h3.viggle_remake import prepare_remake_media
 
-                prepare_media = partial(prepare_remake_media, mode=media_definition["minimax_h3_viggle_remake"])
+                prepare_media = partial(
+                    prepare_remake_media,
+                    mode=media_definition["minimax_h3_viggle_remake"],
+                    aligned_guide=bool(
+                        media_definition.get("minimax_h3_aligned_guide")
+                    ),
+                )
             elif media_definition.get("minimax_h3_regenerate_ic"):
                 from models.minimax_h3.regenerate_ic import prepare_media
             if prepare_media is not None:
@@ -28313,8 +28861,15 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                 per_clip_continuations = raw_params.pop(
                     "per_clip_continue_from_previous", None,
                 )
-                multi_clip_concat_audio = raw_params.pop(
+                configured_multi_clip_audio = raw_params.pop(
                     "multi_clip_concat_audio", None,
+                )
+                # Rejoin per-clip H3 outputs against the complete output-only
+                # reference soundtrack. Individual clip renders already slice
+                # this same WAV by audio_frame_offset for their own muxes.
+                multi_clip_concat_audio = (
+                    raw_params.get("_h3_output_audio_path")
+                    or configured_multi_clip_audio
                 )
                 multi_clip_audio_start_sec = raw_params.pop("multi_clip_audio_start_sec", 0.0)
                 omni_sequence_continuity = bool(
@@ -28675,8 +29230,8 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                     reviewed_runtime_geometry,
                     queue[0].get("params") or {},
                 )
-                if error:
-                    queue = []
+                if not error:
+                    error = _h3_ref2va_queue_speaker_error(queue)
 
             if error:
                 finish_job(
@@ -28854,7 +29409,7 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                     "total_generation_seconds": total_generation_seconds,
                 }
 
-            def _write_output_sidecars(file_names):
+            def _write_output_sidecars(file_names, *, directory=None, strict=False):
                 """Stamp every produced media file, including abort leftovers.
 
                 Director only exposes the final sliding-window file for each
@@ -28916,6 +29471,8 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                     "job_elapsed_time": round(time.time() - start_time),
                     "created_at": time.time(),
                 }
+                if job.get("performance_measurements") is not None:
+                    sidecar["performance_measurements"] = job["performance_measurements"]
                 dpid = job["params"].get("_director_pipeline_id")
                 if dpid:
                     sidecar["director_pipeline_id"] = dpid
@@ -29034,7 +29591,8 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                         file_sidecar.pop("director_clip_index", None)
                     file_sidecar["output_filename"] = fname
                     meta_path = os.path.join(
-                        out_dir, os.path.splitext(fname)[0] + ".meta.json",
+                        directory if directory is not None else out_dir,
+                        os.path.splitext(fname)[0] + ".meta.json",
                     )
                     existing_sidecar = None
                     active_seconds = active_generation_seconds_by_output.get(
@@ -29151,7 +29709,8 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                         with open(meta_path, "w", encoding="utf-8") as f:
                             json.dump(file_sidecar, f, indent=2)
                     except Exception:
-                        pass
+                        if strict:
+                            raise
 
             is_multiclip = total_tasks > 1 and any(t.get('params', {}).get('multi_clip_info') for t in queue)
             omni_sequence_temp_files = []
@@ -29219,6 +29778,19 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                 gen["prompt_no"] = task_no
                 gen["prompts_max"] = total_tasks
 
+                if (
+                    pending_save is not None
+                    and total_tasks == 1
+                    and gen_mode == "video"
+                    and wgp.get_base_model_type(validated_params.get("model_type")) == "minimax_h3"
+                    and not (defer_output_publication or shot_manifest or pp_face_refiner["enabled"])
+                    and not (pp_film_grain_intensity or pp_spatial_upsampling or pp_media_spatial or pp_media_temporal)
+                    and not (pp_voice_clone_enabled or raw_params.get("video_source") or raw_params.get("retake_video"))
+                    and not (raw_params.get("_director_pipeline_id") or raw_params.get("_outpaint_source_video")
+                             or raw_params.get("_recast_source_video") or raw_params.get("tts_dynaudnorm"))
+                ):
+                    task["_background_video_save"] = pending_save
+
                 params = validated_params.copy()
                 params['state'] = state
 
@@ -29257,6 +29829,9 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                 # Process stream — update job dict with live progress
                 task_error = False
                 task_generation_time = None
+                from services.studio_step_timing import StudioStepTiming
+
+                step_timing = StudioStepTiming()
                 task_window_generation_seconds: list[int] = []
                 task_window_total = 1
                 task_last_cumulative_generation_seconds = 0
@@ -29281,6 +29856,9 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                             if isinstance(data[0], tuple):
                                 step, total = data[0]
                                 msg = data[1] if len(data) > 1 else ""
+                                progress_updates["seconds_per_step"] = step_timing.observe(
+                                    step, total, msg, now=time.monotonic(),
+                                )
                                 # For TTS: extract progress from message
                                 # Multi-speaker: "Segment 26/51" — use segment count
                                 # Single-speaker: "45/600 s" — show seconds, use indeterminate progress
@@ -29345,7 +29923,10 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                                 step = 0
                                 msg = data[1] if len(data) > 1 else str(data[0])
                                 total = 0
-                                progress_updates.update(step=0, total_steps=0)
+                                step_timing.reset()
+                                progress_updates.update(
+                                    step=0, total_steps=0, seconds_per_step=None,
+                                )
                                 if generation_eta is not None:
                                     progress_updates.update(_eta_job_updates(
                                         generation_eta.observe_status(
@@ -29361,11 +29942,13 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                             last_msg_len = len(status_line)
                             in_status_line = True
                     elif cmd == "status":
+                        step_timing.reset()
                         status_updates = {
                             "message": str(data),
                             "phase": str(data),
                             "step": 0,
                             "total_steps": 0,
+                            "seconds_per_step": None,
                             "progress": 0,
                         }
                         if generation_eta is not None:
@@ -29858,6 +30441,19 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                         os.remove(temp_path)
                 except OSError:
                     pass
+            if success and pending_save is not None and pending_save.write_video is not None:
+                if not update_job(job, phase="Saving video", message="Saving video", progress=99):
+                    return False
+                performance_completed = True
+                # Close in LIFO order. Clear the active model callback and
+                # restore the memory plan before releasing the generation slot.
+                generation_resources.close()
+                return pending_save.finish(
+                    job,
+                    lambda staged_path: _write_output_sidecars(
+                        [staged_path.name], directory=staged_path.parent, strict=True,
+                    ),
+                )
             # Publish any files that finished before an abort. Director waits
             # for this worker to settle and persists these partial outputs.
             new_files = []
@@ -29869,6 +30465,7 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                     allow_legacy_fallback=not bool(
                         job["params"].get("_director_pipeline_id")
                     ),
+                    job_id=job_id,
                 )
                 record_job_outputs(
                     job,
@@ -30601,24 +31198,6 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                 pass
             finish_job(job, "failed", **failure_updates)
             return False
-        finally:
-            if abort_state is not None:
-                unregister_abort_state(job_id, _active_gen_states, abort_state)
-            _generation_previews.clear(job_id)
-            _finish_per_job_performance(job, performance_monitor, performance_completed)
-            # Restore the base coefficient and transformer budget so the
-            # next job starts with its own memory plan.
-            _restore_base_coefficient()
-            # Return freed CPU blocks after this Studio job; live model tensors
-            # remain available for the next job. Never clear between its windows.
-            from shared.cuda_memory import release_ram_cache
-            release_ram_cache()
-            # If no other jobs are running, sync save_path to the current active
-            # workspace (which may have changed while this job was running).
-            if not _active_gen_states:
-                active_dir = _workspace_dir()
-                wgp.save_path = active_dir
-                wgp.image_save_path = active_dir
 
 
 def _recast_video_frame_count(video_path):
@@ -31504,6 +32083,10 @@ def get_status(job_id: str):
         raise HTTPException(status_code=404, detail="Job not found")
     j = snapshot_job(_jobs[job_id])
     params = j.get("params") if isinstance(j.get("params"), dict) else {}
+    scene_report = j.get("reconstruction_report")
+    if params.get("model_type") == "lingbot_map2":
+        from services.worlds_runtime import reconstruction_report
+        scene_report = reconstruction_report(j)
     return {
         "job_id": j["id"],
         "client_submission_id": j.get("client_submission_id"),
@@ -31514,11 +32097,12 @@ def get_status(job_id: str):
         "progress": j["progress"],
         "step": j.get("step", 0),
         "total_steps": j.get("total_steps", 0),
+        "seconds_per_step": j.get("seconds_per_step"),
         "phase": j.get("phase", ""),
         "message": j["message"],
         "output_files": j.get("output_files", []),
         "finishing_warnings": j.get("finishing_warnings", []),
-        "reconstruction_report": j.get("reconstruction_report"),
+        "reconstruction_report": scene_report,
         "error": j.get("error"),
         "generation_details": public_generation_details(j),
         "viggle_preparation": j.get("viggle_preparation"),
@@ -31854,6 +32438,7 @@ def list_jobs():
                 "progress": j["progress"],
                 "step": j.get("step", 0),
                 "total_steps": j.get("total_steps", 0),
+                "seconds_per_step": j.get("seconds_per_step"),
                 "phase": j.get("phase", ""),
                 "message": j["message"],
                 "output_files": j["output_files"],
@@ -32031,6 +32616,39 @@ def _resolve_gallery_media_file(filename: str, workspace: str = "") -> str:
     if filepath and os.path.isfile(filepath):
         return filepath
     raise HTTPException(status_code=404, detail="File not found")
+
+
+@api.post("/api/v1/image-edit/segment")
+def studio_image_edit_segment(body: dict):
+    """Return local SAM 3.1 masks for a managed Studio image source."""
+    from services.studio_image_selection import (
+        StudioImageSelectionError,
+        parse_managed_source_url,
+        segment_image,
+        validate_segment_request,
+    )
+
+    try:
+        source_ref = parse_managed_source_url(body.get("source_url"))
+        mode, points = validate_segment_request(body)
+    except StudioImageSelectionError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+
+    if source_ref.kind == "file":
+        source_path = _resolve_gallery_media_file(source_ref.filename, source_ref.workspace or "")
+    else:
+        # Match /api/v1/uploads/{filename}: check uploads first, then retain
+        # its managed file fallback for existing workspace image references.
+        upload_path = _safe_join(os.path.join(os.getcwd(), "uploads"), source_ref.filename)
+        if upload_path and os.path.isfile(upload_path):
+            source_path = upload_path
+        else:
+            source_path = _resolve_gallery_media_file(source_ref.filename)
+
+    try:
+        return segment_image(source_path, mode, points, gpu_lock=_gen_lock)
+    except StudioImageSelectionError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
 
 
 @api.post("/api/v1/viggle/source-info")
@@ -32339,6 +32957,123 @@ def get_group_clips(group_id: str, workspace: str = ""):
     return {"group_id": group_id, "clips": clips}
 
 
+def _generated_image_companion_names(name: str) -> tuple[str, ...]:
+    """Return candidate companion names for a gallery image basename."""
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in {".", ".."}
+        or any(separator in name for separator in ("/", "\\", "\0"))
+    ):
+        return ()
+    stem, extension = os.path.splitext(name)
+    if not stem or extension.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+        return ()
+    return (f"{stem}_critique.txt", f"{stem}.lingbot.zip")
+
+
+def _trusted_image_companion_names(directory: str, name: str) -> tuple[str, ...]:
+    """Associate companions only through their generated sidecar metadata."""
+    candidates = _generated_image_companion_names(name)
+    if not candidates:
+        return ()
+    stem = os.path.splitext(name)[0]
+    metadata_name = f"{stem}.meta.json"
+    metadata_candidate = os.path.join(directory, metadata_name)
+    if os.path.islink(metadata_candidate):
+        return ()
+    metadata_path = _safe_join(directory, metadata_name)
+    if metadata_path is None or not os.path.isfile(metadata_path):
+        return ()
+    try:
+        with open(metadata_path, "r", encoding="utf-8") as stream:
+            metadata = json.load(stream)
+    except (OSError, ValueError, TypeError):
+        return ()
+    if not isinstance(metadata, dict):
+        return ()
+    params = metadata.get("params")
+    params = params if isinstance(params, dict) else {}
+    details = metadata.get("model_details")
+    details = details if isinstance(details, dict) else {}
+    model_type = params.get("model_type") or params.get("architecture")
+
+    associated = []
+    critique_name = f"{stem}_critique.txt"
+    if (
+        model_type == "sensenova_u1_6_8b_mot"
+        and details.get("image_review") == critique_name
+    ):
+        associated.append(critique_name)
+    lingbot_name = f"{stem}.lingbot.zip"
+    if model_type == "lingbot_map2":
+        associated.append(lingbot_name)
+    return tuple(companion for companion in associated if companion in candidates)
+
+
+def _copy_output_file_exclusive(source: str, destination: str) -> None:
+    """Copy to a new destination without ever truncating an existing file."""
+    import shutil
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    descriptor = None
+    created = False
+    try:
+        descriptor = os.open(destination, flags, 0o666)
+        created = True
+        with os.fdopen(descriptor, "wb") as output:
+            descriptor = None
+            with open(source, "rb") as input_file:
+                shutil.copyfileobj(input_file, output, length=1024 * 1024)
+            output.flush()
+            os.fsync(output.fileno())
+        shutil.copystat(source, destination)
+    except Exception:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        if created:
+            try:
+                os.remove(destination)
+            except OSError:
+                pass
+        raise
+
+
+def _stage_generated_image_companion(source: str, destination: str) -> None:
+    """Stage an exclusive hardlink, falling back to an exclusive copy."""
+    try:
+        os.link(source, destination)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        # Workspaces normally share a volume, making a hardlink immediate and
+        # cheap. Cross-volume moves and filesystems without hardlinks use a
+        # destination opened with O_EXCL instead.
+        _copy_output_file_exclusive(source, destination)
+
+
+def _cleanup_staged_companions(staged) -> None:
+    """Remove only the destination links/copies created by this move attempt."""
+    from services.win_safe_files import safe_delete
+
+    for companion_name, _source, destination in reversed(staged):
+        try:
+            os.remove(destination)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            try:
+                result = safe_delete(destination)
+                if not result.get("deleted") and not result.get("deferred"):
+                    print(f"[Move] Could not clean staged companion {companion_name}")
+            except Exception as error:
+                print(f"[Move] Could not clean staged companion {companion_name}: {error}")
+
+
 @api.post("/api/v1/outputs/{name:path}/move")
 async def move_output(name: str, request: Request, workspace: str = ""):
     """Move an output file and its sidecar metadata to another workspace."""
@@ -32368,45 +33103,105 @@ async def move_output(name: str, request: Request, workspace: str = ""):
         raise HTTPException(status_code=400, detail="Invalid filename")
     if os.path.exists(dst_file):
         raise HTTPException(status_code=409, detail="That folder already contains a file with this name")
+
+    # A critique belongs only to its SenseNova image according to sidecar
+    # metadata; a LingBot archive belongs only to a LingBot preview. Stage
+    # those known companions before touching the primary, keeping originals
+    # in place until the primary move succeeds.
+    companion_names = _trusted_image_companion_names(src_dir, name)
+    companions_to_stage = []
+    for companion_name in companion_names:
+        src_companion_candidate = os.path.join(src_dir, companion_name)
+        if os.path.islink(src_companion_candidate):
+            raise HTTPException(status_code=400, detail="Invalid generated companion file")
+        src_companion = _safe_join(src_dir, companion_name)
+        if src_companion is None:
+            raise HTTPException(status_code=400, detail="Invalid generated companion filename")
+        if not os.path.isfile(src_companion):
+            continue
+        dst_companion_candidate = os.path.join(dst_dir, companion_name)
+        if os.path.lexists(dst_companion_candidate):
+            raise HTTPException(
+                status_code=409,
+                detail=f"That folder already contains the companion file {companion_name}",
+            )
+        dst_companion = _safe_join(dst_dir, companion_name)
+        if dst_companion is None:
+            raise HTTPException(status_code=400, detail="Invalid generated companion filename")
+        companions_to_stage.append((companion_name, src_companion, dst_companion))
+
+    staged_companions = []
+    for companion_name, src_companion, dst_companion in companions_to_stage:
+        try:
+            _stage_generated_image_companion(src_companion, dst_companion)
+            staged_companions.append((companion_name, src_companion, dst_companion))
+        except FileExistsError as error:
+            _cleanup_staged_companions(staged_companions)
+            raise HTTPException(
+                status_code=409,
+                detail=f"That folder already contains the companion file {companion_name}",
+            ) from error
+        except Exception as error:
+            _cleanup_staged_companions(staged_companions)
+            print(f"[Move] Could not stage companion {companion_name}: {error}")
+            traceback.print_exc()
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to stage generated companion {companion_name}: {error}",
+            ) from error
+
     print(f"[Move] {name} -> {target_ws}")
 
     try:
-        shutil.move(src_file, dst_file)
-    except PermissionError:
-        # File locked by browser — copy to destination, then deferred cleanup of source
-        import gc
-        gc.collect()
         try:
-            # Copy may have already happened during shutil.move's internal copy+delete
-            if not os.path.isfile(dst_file):
-                shutil.copy2(src_file, dst_file)
-            # Source is locked — schedule background deletion
-            def _deferred_source_delete(path):
-                for _ in range(30):
-                    time.sleep(3)
+            shutil.move(src_file, dst_file)
+        except PermissionError:
+            # File locked by browser — copy to destination, then deferred cleanup of source
+            import gc
+            gc.collect()
+            try:
+                # Copy may have already happened during shutil.move's internal copy+delete
+                if not os.path.isfile(dst_file):
+                    shutil.copy2(src_file, dst_file)
+                # Source is locked — schedule background deletion
+                def _deferred_source_delete(path):
+                    for _ in range(30):
+                        time.sleep(3)
+                        try:
+                            gc.collect()
+                            os.remove(path)
+                            print(f"[Move] Deferred source cleanup: {os.path.basename(path)}")
+                            return
+                        except Exception:
+                            pass
+                    # Last resort: rename to hidden trash
                     try:
-                        gc.collect()
-                        os.remove(path)
-                        print(f"[Move] Deferred source cleanup: {os.path.basename(path)}")
-                        return
+                        trash = os.path.join(os.path.dirname(path), f".trash_{int(time.time())}_{os.path.basename(path)}")
+                        os.rename(path, trash)
                     except Exception:
-                        pass
-                # Last resort: rename to hidden trash
-                try:
-                    trash = os.path.join(os.path.dirname(path), f".trash_{int(time.time())}_{os.path.basename(path)}")
-                    os.rename(path, trash)
-                except Exception:
-                    print(f"[Move] Warning: could not clean up source: {os.path.basename(path)}")
-            threading.Thread(target=_deferred_source_delete, args=(src_file,), daemon=True).start()
-            print(f"[Move] File copied to {target_ws}, source cleanup deferred")
-        except Exception as e:
-            print(f"[Move] Copy failed: {e}")
-            traceback.print_exc()
-            raise HTTPException(status_code=500, detail=f"Failed to move file: {e}")
-    except Exception as e:
-        print(f"[Move] Failed: {e}")
+                        print(f"[Move] Warning: could not clean up source: {os.path.basename(path)}")
+                threading.Thread(target=_deferred_source_delete, args=(src_file,), daemon=True).start()
+                print(f"[Move] File copied to {target_ws}, source cleanup deferred")
+            except Exception as e:
+                print(f"[Move] Copy failed: {e}")
+                traceback.print_exc()
+                raise HTTPException(status_code=500, detail=f"Failed to move file: {e}") from e
+    except Exception as error:
+        _cleanup_staged_companions(staged_companions)
+        if isinstance(error, HTTPException):
+            raise
+        print(f"[Move] Failed: {error}")
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Failed to move file: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to move file: {error}") from error
+
+    from services.win_safe_files import safe_delete
+    for companion_name, src_companion, _dst_companion in staged_companions:
+        try:
+            cleanup = safe_delete(src_companion)
+            if not cleanup.get("deleted") and not cleanup.get("deferred"):
+                print(f"[Move] Source companion cleanup failed for {companion_name}: {cleanup.get('reason', 'unknown')}")
+        except Exception as error:
+            print(f"[Move] Source companion cleanup failed for {companion_name}: {error}")
 
     # Move sidecar metadata
     meta_name = os.path.splitext(name)[0] + ".meta.json"
@@ -32465,6 +33260,22 @@ def delete_output(name: str, workspace: str = ""):
         pass  # immediate success, no log needed
     else:
         print(f"[Delete] {name}: {result.get('reason', 'unknown')} — UI will still treat as deleted")
+
+    for companion_name in _trusted_image_companion_names(out_dir, name):
+        companion_candidate = os.path.join(out_dir, companion_name)
+        if os.path.islink(companion_candidate):
+            continue
+        companion_path = _safe_join(out_dir, companion_name)
+        if companion_path is None or not os.path.isfile(companion_path):
+            continue
+        try:
+            companion_result = safe_delete(companion_path)
+            if companion_result.get("deferred"):
+                print(f"[Delete] {companion_name}: deferred — file renamed for background cleanup")
+            elif not companion_result.get("deleted"):
+                print(f"[Delete] {companion_name}: {companion_result.get('reason', 'unknown')} — companion remains")
+        except Exception as e:
+            print(f"[Delete] Could not remove generated companion {companion_name}: {e}")
 
     # Delete sidecar metadata (small JSON, virtually never locked)
     meta_path = os.path.join(out_dir, os.path.splitext(name)[0] + ".meta.json")
@@ -33120,7 +33931,7 @@ def _run_editor_export(job_id: str) -> bool:
                 "width": int(round(export_width * upscale_factor)),
                 "height": int(round(export_height * upscale_factor)),
                 "fps": export_fps,
-                "codec": "prores4444" if export_settings.get("format") == "prores4444" else export_settings.get("codec") or "h264",
+                "codec": export_settings["format"] if export_settings.get("format") in {"prores422", "prores4444"} else export_settings.get("codec") or "h264",
                 "format": export_settings.get("format") or "mp4",
                 **({"source_item_ids": job["params"]["source_item_ids"]} if job["params"].get("source_item_ids") else {}),
                 "quality": export_settings.get("quality") or "high",
@@ -33404,6 +34215,11 @@ async def editor_project_import(request: Request):
                 await upload.close()
             except Exception:
                 pass
+
+
+from services.web_media_routes import create_web_media_router
+
+api.include_router(create_web_media_router(_editor_save_root))
 
 
 @api.post("/api/v1/media/trim")

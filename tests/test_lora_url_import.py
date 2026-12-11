@@ -16,9 +16,19 @@ from unittest.mock import Mock, patch
 import uuid
 
 import requests
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'app'))
+
+from services.checkpoint_compatibility import (
+    CheckpointCompatibilityError,
+    checkpoint_targets_for_base,
+    checkpoint_template_model_type,
+    ensure_allowed_checkpoint_target,
+)
+from services.civitai_catalog import (
+    ACE_ARCHITECTURES, adapter_architectures, model_base_labels, model_filters, supported_file,
+)
+from fastapi import HTTPException
 
 from services.download_control import create_download_control, download_scope
 
@@ -41,9 +51,9 @@ class TestLoraUrlImport(unittest.TestCase):
                  '_new_download_record', '_civitai_lora_arch', '_import_civitai_lora_by_url',
                  '_update_download_record', '_start_import_download_worker', '_fail_download_record',
                  'civitai_download', '_is_safe_civitai_url', 'civitai_model_detail',
-                 'civitai_search', 'civitai_base_models'}
+                 'civitai_search', 'civitai_base_models', '_civitai_adapter_targets', '_ckpt_slugify', '_register_checkpoint_finetune'}
         constants = {'HF_BASE_TO_LOCAL_DIR', '_GENERIC_HF_LORA_FILENAMES',
-                     'CIVIT_TO_LOCAL_ARCH', 'CIVITAI_MODEL_FILTERS', '_CIVITAI_ALLOWED_HOSTS'}
+                     'CIVITAI_MODEL_FILTERS', '_CIVITAI_ALLOWED_HOSTS'}
         nodes = []
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
@@ -69,7 +79,8 @@ class TestLoraUrlImport(unittest.TestCase):
         lora_dir = Mock(side_effect=lambda arch: str(self.app_dir / 'loras' / {
             'qwen_image_21_7B': 'qwen21', 'qwen_image_20B': 'qwen',
             'flux3_klein': 'flux3_klein',
-            'moss_image': 'moss_image', 'krea2': 'krea2',
+            'moss_image': 'moss_image', 'krea2_raw': 'krea2', 'krea2_turbo': 'krea2',
+            'h3_image': 'minimax_h3_image', 'ltx2_25': 'ltx2', 'ace_step_v1_5': 'ace_step_v1_5',
         }[arch]))
         self.namespace = {
             'os': os, 'PureWindowsPath': PureWindowsPath, 'time': time,
@@ -77,7 +88,23 @@ class TestLoraUrlImport(unittest.TestCase):
             'Request': object, 'JSONResponse': Response,
             '__file__': str(self.app_dir / 'launch.py'), 'requests': self.http,
             'create_download_control': create_download_control, 'download_scope': download_scope,
-            'wgp': SimpleNamespace(server_config={}, get_lora_dir=lora_dir),
+            'wgp': SimpleNamespace(server_config={}, get_lora_dir=lora_dir, models_def={}),
+            'HTTPException': HTTPException, 'ACE_ARCHITECTURES': ACE_ARCHITECTURES,
+            'adapter_architectures': adapter_architectures, 'model_base_labels': model_base_labels,
+            'model_filters': model_filters, 'supported_file': supported_file,
+            'checkpoint_targets_for_base': checkpoint_targets_for_base,
+            'checkpoint_template_model_type': checkpoint_template_model_type,
+            'ensure_allowed_checkpoint_target': ensure_allowed_checkpoint_target,
+            'CheckpointCompatibilityError': CheckpointCompatibilityError,
+            '_list_checkpoint_architectures': lambda base: [
+                target.as_dict() for target in checkpoint_targets_for_base(base)
+            ],
+            '_checkpoint_download_dir': lambda: str(self.app_dir / 'ckpts'),
+            '_DEFAULTS_DIR': str(ROOT / 'app' / 'defaults'),
+            '_FINETUNES_DIR': str(self.app_dir / 'finetunes'),
+            'validate_checkpoint_file': Mock(side_effect=lambda path, base, arch, **fields: {
+                'architecture': arch, 'target_id': fields.get('target_id') or arch, 'status': 'verified',
+            }),
             '_civitai_downloads': {}, '_civitai_download_lock': threading.Lock(),
             'CIVITAI_BASE_URL': 'https://civitai.com/api/v1',
             '_civitai_headers': lambda: {}, '_civitai_cache_get': lambda key: None,
@@ -189,7 +216,7 @@ class TestLoraUrlImport(unittest.TestCase):
         selected = next(f for f in filters if f['label'] == 'Qwen Image 2.1')
         result = self.namespace['civitai_search'](baseModels=selected['civitai_base'], cursor='page-2')
         params = self.http.get.call_args.kwargs['params']
-        self.assertEqual(params['baseModels'], 'Qwen 2')
+        self.assertEqual(params['baseModels'], ['Qwen 2', 'Qwen 2.1'])
         self.assertEqual(params['cursor'], 'page-2')
         self.assertEqual(params['types'], 'LORA')
         self.assertEqual(result['metadata']['nextCursor'], 'next-page')
@@ -334,6 +361,108 @@ class TestLoraUrlImport(unittest.TestCase):
                     'target_arch': 'qwen_image_20B'}
         result = asyncio.run(self.namespace['civitai_download'](SimpleNamespace(json=body)))
         self.assert_destination(result, self.app_dir / 'loras/qwen21')
+
+    def test_compatibility_scope_prunes_wrong_versions(self):
+        definition = {'name': 'Qwen 2.1', 'architecture': 'qwen_image_21_7B'}
+        self.namespace['wgp'].models_def['qwen_image_21_7B_turbo'] = definition
+        context = self.namespace['civitai_base_models']('qwen_image_21_7B_turbo')['context']
+        self.assertEqual(context['lora_bases'], ['Qwen 2', 'Qwen 2.1'])
+        result = self.namespace['civitai_search'](compatible_model='qwen_image_21_7B_turbo')
+        self.assertEqual([version['id'] for version in result['items'][0]['modelVersions']], [21])
+        self.assertEqual(result['metadata']['nextCursor'], 'next-page')
+        empty = self.namespace['civitai_search'](
+            compatible_model='qwen_image_21_7B_turbo', baseModels='MiniMax H3',
+        )
+        self.assertEqual(empty['items'], [])
+
+    def test_h3_image_ltx25_and_second_qwen_label_use_native_folders(self):
+        for base, expected in [
+            ('MiniMax H3 Image', 'minimax_h3_image'),
+            ('LTXV 2.5', 'ltx2'),
+            ('Qwen 2.1', 'qwen21'),
+        ]:
+            with self.subTest(base=base):
+                self.worker.reset_mock()
+                async def body():
+                    return {
+                        'download_url': 'https://civitai.com/api/download/models/21',
+                        'filename': 'film.safetensors', 'base_model': base,
+                        'target_arch': 'minimax_h3',
+                    }
+                started = asyncio.run(self.namespace['civitai_download'](SimpleNamespace(json=body)))
+                self.assert_destination(started, self.app_dir / 'loras' / expected)
+        self.assertFalse((self.app_dir / 'loras' / 'minimax_h3').exists())
+
+    def test_ace_step_requires_a_version_and_records_it_for_validation(self):
+        async def body(target=''):
+            return {
+                'download_url': 'https://civitai.com/api/download/models/21',
+                'filename': 'track.safetensors', 'base_model': 'ACE Audio', 'target_arch': target,
+            }
+        with self.assertRaises(HTTPException) as error:
+            asyncio.run(self.namespace['civitai_download'](SimpleNamespace(json=body)))
+        self.assertIn('ACE-Step', error.exception.detail)
+        result = asyncio.run(self.namespace['civitai_download'](
+            SimpleNamespace(json=lambda: body('ace_step_v1_5'))
+        ))
+        self.assert_destination(result, self.app_dir / 'loras' / 'ace_step_v1_5')
+        record = self.namespace['_civitai_downloads'][result['download_id']]
+        self.assertEqual(record['_selected_ace_architecture'], 'ace_step_v1_5')
+
+    def test_verified_h3_gguf_reaches_the_download_worker(self):
+        async def body():
+            return {
+                'kind': 'checkpoint', 'base_model': 'MiniMax H3',
+                'target_architecture': 'minimax_h3', 'filename': 'H3-Q4.gguf',
+                'download_url': 'https://civitai.com/api/download/models/21',
+            }
+        with patch('services.civitai_checkpoints.inspect_remote_h3', return_value=(
+            {'filename': 'H3-Q4.gguf', 'url': 'https://civitai.com/api/download/models/21',
+             'name': 'H3 GGUF', 'nsfw': False},
+            {'status': 'verified', 'file_format': 'gguf', 'architectures': ['minimax_h3']},
+        )):
+            result = asyncio.run(self.namespace['civitai_download'](SimpleNamespace(json=body)))
+        self.assert_destination(result, self.app_dir / 'ckpts')
+        record = self.namespace['_civitai_downloads'][result['download_id']]
+        self.assertEqual(record['_h3_import']['profile']['file_format'], 'gguf')
+
+    def test_new_checkpoint_recipes_and_companion_weights_survive_registration(self):
+        examples = [
+            ('Ming Image Design 0.2', 'ming_image_0_1_design', 'ming_image_0_2_design'),
+            ('Ideogram 4.0', 'ideogram4_fp8', 'ideogram4_fp8'),
+            ('LTXV 2.5', 'ltx2_25', 'ltx2_25_dev'),
+        ]
+        for index, (base, architecture, target_id) in enumerate(examples, start=1):
+            with self.subTest(base=base):
+                template = json.loads((ROOT / 'app' / 'defaults' / f'{target_id}.json').read_text(encoding='utf-8'))
+                sidecar = {'baseModel': base, 'modelId': index, 'versionId': 3, 'name': base}
+                filename = f'creator-{index}.safetensors'
+                model_id, finetune = self.namespace['_register_checkpoint_finetune'](
+                    str(self.app_dir / filename), sidecar, architecture, auto_quantize=True, target_id=target_id,
+                )
+                definition = json.loads(Path(finetune).read_text(encoding='utf-8'))
+                model = definition['model']
+                self.assertTrue(model_id.startswith(f'civitai_{index}_'))
+                self.assertEqual(model['URLs'], [filename])
+                self.assertEqual(model['civitai']['target_id'], target_id)
+                self.assertEqual(model['architecture'], architecture)
+                self.assertFalse(model.get('auto_quantize', False))
+                for key in ('URLs2', 'ming_release', 'ltx2_pipeline'):
+                    self.assertEqual(model.get(key), template['model'].get(key))
+
+    def test_new_checkpoint_keeps_stock_weight_filename_separate(self):
+        async def body():
+            return {
+                'kind': 'checkpoint', 'base_model': 'Ideogram 4.0', 'target_architecture': 'ideogram4_fp8',
+                'target_id': 'ideogram4_fp8', 'filename': 'ideogram4_fp8_scaled.safetensors',
+                'model_id': 4, 'version_id': 5, 'file_id': 6,
+                'download_url': 'https://civitai.com/api/download/models/5',
+            }
+        result = asyncio.run(self.namespace['civitai_download'](SimpleNamespace(json=body)))
+        record = self.namespace['_civitai_downloads'][result['download_id']]
+        self.assertEqual(record['source_filename'], 'ideogram4_fp8_scaled.safetensors')
+        self.assertEqual(record['filename'], 'civitai_4_5_6_ideogram4_fp8_scaled.safetensors')
+        self.assertTrue(record['_keep_download_filename'])
 
     def test_qwen21_manual_destination_still_wins(self):
         self.repo['cardData']['base_model'] = 'Qwen/Qwen-Image-2.1'

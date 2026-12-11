@@ -1,0 +1,38 @@
+{
+  "model": {
+    "name": "LingBot-Map 2.0 Base Streaming",
+    "architecture": "lingbot_map2",
+    "description": "Reconstructs a coloured 3D scene and camera path from at least eight overlapping views of one static scene. Accepts ordered photos and/or an evenly sampled reference video. Output scale is relative.",
+    "selector_help": "Official checkpoint: 4.63 GB. Model weights are CC BY-NC 4.0; use only under those terms. The first run converts the official safe-load .pt weights to BF16 safetensors.",
+    "group": "recon3d",
+    "dtype": "bf16",
+    "URLs": [
+      "lingbot_map2_model_weights.pt"
+    ],
+    "download_sources": {
+      "lingbot_map2_model_weights.pt": {
+        "url": "https://huggingface.co/robbyant/lingbot-map-v2-base-streaming/resolve/49d6f80be737cdedfb59240b2739fdd71d1cda0a0/model_weights.pt",
+        "sha256": "d3ae62a09d3caaeb0947c4372f6fb23a4c0e85304867fa9702948ba030310e27",
+        "size_bytes": 4627630248,
+        "anonymous": true
+      }
+    },
+    "source_repo": "https://huggingface.co/robbyant/lingbot-map-v2-base-streaming",
+    "source_revision": "49d6f80be737cdedfb59240b2739fdd71d1cda0a0",
+    "source_sha256": "d3ae62a09d3caaeb0947c4372f6fb23a4c0e85304867fa9702948ba030310e27",
+    "license_name": "CC BY-NC 4.0 (model weights; see third-party notices for additional restrictions)",
+    "license_url": "https://creativecommons.org/licenses/by-nc/4.0/",
+    "model_size_gb": 4.63
+  },
+  "prompt": "Courtyard walk",
+  "batch_size": 1,
+  "image_mode": 1,
+  "video_prompt_type": "I",
+  "num_inference_steps": 1,
+  "custom_settings": {
+    "max_frames": 32,
+    "max_points": 1000000,
+    "confidence": 1.5,
+    "export_depth": 0
+  }
+}

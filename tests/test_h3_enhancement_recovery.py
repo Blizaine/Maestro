@@ -143,6 +143,10 @@ class H3EnhancementRecoveryTests(unittest.TestCase):
             "(S2) says in a calm voice to (S3) <d>[English] Almost.</d>\n"
             "(S3) replies <d>[English] Now.</d>"
         )
+        self.assertEqual(
+            llm_service._h3_source_speaker_marker_for_dialogue(source, source.index("<d>")),
+            1,
+        )
         entries = llm_service._extract_h3_source_dialogue_entries(source)
         self.assertEqual([entry["speaker_id"] for entry in entries], [1, 2, 3])
         compiled = llm_service._compile_h3_explicit_dialogue(source)

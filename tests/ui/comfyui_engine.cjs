@@ -107,7 +107,10 @@ async function createBrowserHarness() {
     // The harness has no package entry HTML for Vite's scanner to discover.
     // Optimize the app's CJS dependencies explicitly so React exports proper
     // browser ESM bindings during the test.
-    optimizeDeps: {noDiscovery: true, include: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom/client', 'lucide-react', 'zustand']},
+    optimizeDeps: {
+      noDiscovery: true,
+      include: ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom', 'react-dom/client', 'lucide-react', 'zustand'],
+    },
     resolve: {
       alias: [
         {find: /^react$/, replacement: path.join(uiRoot, 'node_modules/react/index.js')},

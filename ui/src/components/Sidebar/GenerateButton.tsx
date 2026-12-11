@@ -3,8 +3,10 @@ import { AlertTriangle, ListPlus, Loader2, Play } from 'lucide-react'
 import { getModelVisibilityScope, isModelEnabledInScope } from '../../lib/modelVisibility'
 import { isLongCatAvatarModel } from '../../lib/avatarWorkflow'
 import { viggleSourceReady } from '../../lib/viggle'
+import { activeImageEditSession, useStudioImageEdit } from '../../stores/useStudioImageEdit'
 import {
   studioAvatarInputError,
+  studioRemakeInputError,
   modelSupportsImageWorkflow,
   modelSupportsStudioVideoMediaIntent,
   useStore,
@@ -29,6 +31,7 @@ interface GenerateButtonProps {
 
 interface GenerateButtonPresentationProps {
   stretch: boolean
+  actionLabel: string
   blockedLabel?: string
   blockedTitle?: string
   pendingAction: 'generate' | 'queue' | null
@@ -44,6 +47,7 @@ interface GenerateButtonPresentationProps {
 /** Shared split-button markup for ordinary Studio generation and controlled flows. */
 function GenerateButtonPresentation({
   stretch,
+  actionLabel,
   blockedLabel,
   blockedTitle,
   pendingAction,
@@ -88,13 +92,13 @@ function GenerateButtonPresentation({
         type="button"
         onClick={onGenerate}
         disabled={busy || generateDisabled}
-        title={generateDisabledReason || 'Generate now'}
+        title={generateDisabledReason || actionLabel}
         className="flex items-center justify-center gap-1.5 whitespace-nowrap px-2 py-2 text-xs transition-colors hover:bg-white/10 disabled:cursor-wait disabled:hover:bg-transparent"
       >
         {pendingAction === 'generate' || (busy && pendingAction === null)
           ? <Loader2 size={13} className="animate-spin" />
           : <Play size={13} fill="currentColor" />}
-        Generate
+        {actionLabel}
       </button>
       <button
         type="button"
@@ -178,35 +182,7 @@ export function GenerateButton({ stretch = false, submission }: GenerateButtonPr
       || (s.params.audio_prompt_type === 'A' && !s.params.audio_guide)))
   const viggleSourcePending = useStore(s => s.generationMode === 'video' && s.studioVideoWorkflow === 'animate'
     && !!s.params.video_guide && !viggleSourceReady(s.params, s.activeWorkspace))
-  const remakeInputError = useStore(s => {
-    const modelType = s.params.model_type
-    const requiredSubMode = modelType === 'viggle_remake_swap' ? 'recast'
-      : modelType === 'viggle_remake_edit' ? 'edit_anything' : null
-    if (!requiredSubMode) return null
-    if (s.generationMode !== 'avatar' || s.editSubMode !== requiredSubMode) {
-      return requiredSubMode === 'recast'
-        ? 'Choose Replace People for the selected Remake model.'
-        : 'Choose Edit Scene → Prompt Edit for the selected Remake model.'
-    }
-    if (!String(s.params.prompt || '').trim()) return 'Describe the changes you want in the edited clip.'
-    const paths = Array.isArray(s.params.image_refs) ? s.params.image_refs.filter(Boolean) : []
-    const times = Array.isArray(s.params.viggle_remake_frame_times) ? s.params.viggle_remake_frame_times : []
-    if (!s.editVideoPath || !s.params.video_guide) return 'Add a source video for the Remake edit.'
-    if (paths.length < 1 || paths.length > 4) return 'Add 1–4 edited reference frames.'
-    if (times.length !== paths.length) return 'Set a timestamp for each reference frame.'
-    if (!Number.isFinite(s.editVideoDuration) || s.editVideoDuration <= 0) {
-      return 'Wait for the source video duration to load.'
-    }
-    if (s.editVideoDuration < 3.75) return 'Choose a source video at least 3.75 seconds long.'
-    const start = Number(s.params.viggle_trim_start ?? 0)
-    const end = Number(s.params.viggle_trim_end ?? (345 / 24))
-    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0
-      || end - start < 3.75 || end > Math.min(s.editVideoDuration, 345 / 24) + 0.000001
-      || times.some(time => !Number.isFinite(Number(time)) || Number(time) < start || Number(time) > end)) {
-      return 'Keep every frame timestamp inside the selected source range.'
-    }
-    return null
-  })
+  const remakeInputError = useStore(studioRemakeInputError)
   const createWorkflow = studioVideoWorkflow === 'references' ? 'references'
     : studioVideoWorkflow === 'avatar' ? 'avatar' : 'frames'
   const studioMediaIntent = {
@@ -247,6 +223,9 @@ export function GenerateButton({ stretch = false, submission }: GenerateButtonPr
   )
   const needsOutpaintArea = isOutpaint && !!editVideoPath && !hasOutpaintArea
   const imageWorkflow = useStore(s => s.studioImageWorkflow)
+  const isImageEdit = generationMode === 'image' && imageWorkflow === 'image_edit'
+  const hasEditSource = useStudioImageEdit(s => Boolean(activeImageEditSession(s)?.sourceId))
+  const editMaskPending = useStudioImageEdit(s => s.maskPending)
   const imageSourcePath = useStore(s => s.imageWorkflowSourcePath)
   const imageMaskPath = useStore(s => s.imageWorkflowMaskPath)
   const imageRefs = useStore(s => s.imageRefs)
@@ -256,8 +235,7 @@ export function GenerateButton({ stretch = false, submission }: GenerateButtonPr
     && currentModel?.requires_image_reference === true
     && imageRefs.length === 0
   const needsImageWorkflowSource = generationMode === 'image'
-    && (imageWorkflow === 'inpaint' || imageWorkflow === 'outpaint')
-    && !imageSourcePath
+    && (isImageEdit ? !hasEditSource : (imageWorkflow === 'inpaint' || imageWorkflow === 'outpaint') && !imageSourcePath)
   const needsImageMask = generationMode === 'image'
     && imageWorkflow === 'inpaint'
     && !imageMaskPath
@@ -280,7 +258,7 @@ export function GenerateButton({ stretch = false, submission }: GenerateButtonPr
   const queueSupported = submission ? true : studioQueueSupported
   const queueDisabled = Boolean(submission?.queueDisabled) || !queueSupported
   const generateDisabled = Boolean(submission?.disabled)
-  const busy = pendingAction !== null || controlledBusy
+  const busy = pendingAction !== null || controlledBusy || (isImageEdit && editMaskPending)
 
   const submit = async (action: 'generate' | 'queue') => {
     if (blocked || busy || (action === 'generate' && generateDisabled) || (action === 'queue' && queueDisabled)) return
@@ -330,7 +308,8 @@ export function GenerateButton({ stretch = false, submission }: GenerateButtonPr
       : needsOutpaintSource
         ? 'Need source'
         : 'Choose canvas'
-    blockedTitle = controlsPending ? 'Waiting for model controls. Use Retry above if Maestro has restarted.' : needsEnabledModel
+    blockedTitle = controlsPending ? 'Waiting for model controls. Use Retry above if Maestro has restarted.'
+      : needsEnabledModel
       ? 'Enable or select a model for this mode using Manage models.'
       : needsOutpaintArea
       ? 'Choose a larger output aspect or resize the source to create an area for Outpaint to generate.'
@@ -359,6 +338,7 @@ export function GenerateButton({ stretch = false, submission }: GenerateButtonPr
   return (
     <GenerateButtonPresentation
       stretch={stretch}
+      actionLabel={isImageEdit && !submission ? 'Apply Edit' : 'Generate'}
       blockedLabel={blockedLabel}
       blockedTitle={blockedTitle}
       pendingAction={pendingAction}

@@ -22,6 +22,7 @@ import { useEditorMediaPreview } from './editorMediaPreview'
 import { useEditorStore } from './useEditorStore'
 import { EditorSourceViewer } from './EditorSourceViewer'
 import { EditorAnimatedTitleDialog } from './EditorAnimatedTitleDialog'
+import { MediaUrlImportButton } from '../components/shared/MediaUrlImportButton'
 
 type Filter = 'all' | 'favorites' | 'director' | EditorMediaType
 const MEDIA_BATCH_SIZE = 80
@@ -176,9 +177,14 @@ export function EditorMediaBin({ compact = false }: { compact?: boolean }) {
   useEffect(() => {
     if (!textMenuOpen) return
     const closeMenu = (event: PointerEvent) => {
-      if (event.target instanceof Node && !textMenuRef.current?.contains(event.target)) setTextMenuOpen(false)
+      if (!(event.target instanceof Node)) return
+      if (!textMenuRef.current?.contains(event.target)) setTextMenuOpen(false)
     }
-    const closeForEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') setTextMenuOpen(false) }
+    const closeForEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setTextMenuOpen(false)
+      }
+    }
     document.addEventListener('pointerdown', closeMenu)
     document.addEventListener('keydown', closeForEscape)
     return () => {
@@ -186,6 +192,17 @@ export function EditorMediaBin({ compact = false }: { compact?: boolean }) {
       document.removeEventListener('keydown', closeForEscape)
     }
   }, [textMenuOpen])
+
+  const recordWebClip = async (asset: EditorAsset) => {
+    await refreshLibrary()
+    const workspace = asset.workspace || projectWorkspace
+    useEditorStore.setState(state => ({
+      library: [asset, ...state.library.filter(candidate => candidate.id !== asset.id
+        && !(candidate.name === asset.name && candidate.workspace === workspace))],
+      libraryWorkspaces: state.libraryWorkspaces.includes(workspace)
+        ? state.libraryWorkspaces : [...state.libraryWorkspaces, workspace],
+    }))
+  }
 
   const createGraphic = (layout: EditorGraphicLayout) => {
     addGraphicOverlay(layout, undefined, selectedTrackId || undefined)
@@ -267,12 +284,28 @@ export function EditorMediaBin({ compact = false }: { compact?: boolean }) {
             <span className="pointer-events-none absolute right-2 text-[10px] text-text-muted">▾</span>
           </label>
         </div>
-        <div data-testid="editor-media-bin-toolbar" className="grid grid-cols-3 gap-1">
-          <button type="button" aria-label="Upload media" title="Upload media" onClick={() => inputRef.current?.click()}
-            disabled={uploading}
-            className="flex min-h-9 min-w-0 items-center justify-center gap-1 rounded-lg border border-dashed border-border-light bg-bg-tertiary px-1.5 text-[11px] font-medium text-text-secondary hover:border-accent-blue/50 hover:text-accent-blue disabled:opacity-50">
-            {uploading ? <Loader2 size={12} className="shrink-0 animate-spin" /> : <Upload size={12} className="shrink-0" />}<span className="truncate">Upload</span>
-          </button>
+        <div data-testid="editor-media-bin-toolbar" className="grid grid-cols-[1.4fr_1fr_1fr] gap-1">
+          <div className="relative flex min-w-0 gap-0.5">
+            <button type="button" aria-label="Upload media" title="Upload media" onClick={() => inputRef.current?.click()}
+              disabled={uploading}
+              className="flex min-h-9 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border border-dashed border-border-light bg-bg-tertiary px-1.5 text-[11px] font-medium text-text-secondary hover:border-accent-blue/50 hover:text-accent-blue disabled:opacity-50">
+              {uploading ? <Loader2 size={12} className="shrink-0 animate-spin" /> : <Upload size={12} className="shrink-0" />}<span className="truncate">Upload</span>
+            </button>
+            <MediaUrlImportButton disabled={!project || uploading} workspace={project?.workspace}
+              className="grid min-h-9 min-w-8 shrink-0 place-items-center rounded-lg border border-border bg-bg-tertiary text-text-secondary hover:border-accent-blue/40 hover:text-accent-blue disabled:opacity-40"
+              actionLabel="Import to Media" onAsset={recordWebClip}
+              secondaryAction={{ label: 'Add to Timeline', apply: async asset => {
+                await recordWebClip(asset)
+                const current = useEditorStore.getState()
+                if (!project || current.project?.id !== project.id || current.project.workspace !== project.workspace) {
+                  throw new Error('The clip was imported to the project workspace. Open that project to add it to the timeline.')
+                }
+                await addMedia(asset, undefined, current.selectedTrackId || undefined)
+                const error = useEditorStore.getState().error
+                if (error) throw new Error(error)
+              } }}
+            />
+          </div>
           <div ref={textMenuRef} className="relative min-w-0">
             <button type="button" aria-label="Add text or graphic overlay" title="Add text or graphic overlay" aria-expanded={textMenuOpen}
               onClick={() => setTextMenuOpen(value => !value)}

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import struct
+from urllib.parse import urlsplit
 
 from shared.checkpoint_downloads import _authenticated_request
 
@@ -47,6 +48,86 @@ def _positive_id(value, label):
     if isinstance(value, bool) or result <= 0:
         raise CivitaiCheckpointError(f"Select a CivitAI {label} before importing this checkpoint.")
     return result
+
+
+def civitai_download_identity(model_id, version_id, file_id, filename, *, kind="model") -> dict:
+    """Build a credential-free identity for resuming this exact CivitAI file."""
+    def optional_id(value):
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return parsed if parsed > 0 and not isinstance(value, bool) else None
+
+    return {
+        "provider": "civitai",
+        "model_id": optional_id(model_id),
+        "version_id": optional_id(version_id),
+        "file_id": optional_id(file_id),
+        "filename": os.path.basename(str(filename or "")),
+        "kind": str(kind or "model"),
+    }
+
+
+def refresh_civitai_download_url(model_id, version_id, file_id, *, api_key="", get=None):
+    """Resolve a fresh download URL for the same CivitAI file after link expiry.
+
+    Returns ``None`` when CivitAI cannot confirm that exact item. The caller
+    can then keep its original actionable HTTP failure without exposing any
+    transient URL or credential.
+    """
+    if get is None:
+        import requests
+        get = requests.get
+    try:
+        version_id = _positive_id(version_id, "version")
+        file_id = _positive_id(file_id, "file")
+        model_id = _positive_id(model_id, "model") if model_id is not None else None
+    except CivitaiCheckpointError:
+        return None
+    headers = {"User-Agent": "Maestro/CheckpointImport", "Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    response = None
+    try:
+        response = get(
+            f"https://civitai.com/api/v1/model-versions/{version_id}",
+            headers=headers,
+            timeout=20,
+        )
+        if response.status_code != 200:
+            return None
+        version = response.json()
+        if not isinstance(version, dict) or version.get("id") != version_id:
+            return None
+        returned_model_id = version.get("modelId")
+        if model_id is not None and returned_model_id is not None and returned_model_id != model_id:
+            return None
+        file = next((entry for entry in version.get("files", [])
+                     if isinstance(entry, dict) and entry.get("id") == file_id), None)
+        url = file.get("downloadUrl") if isinstance(file, dict) else None
+        if not isinstance(url, str):
+            return None
+        try:
+            parsed = urlsplit(url)
+            hostname = (parsed.hostname or "").lower().rstrip(".")
+            _ = parsed.port
+        except ValueError:
+            return None
+        if parsed.scheme.lower() != "https" or not (
+            hostname in {"civitai.com", "www.civitai.com", "civitai.red"}
+            or hostname.endswith((".civitai.com", ".civitai.red"))
+            or hostname == "civitai-delivery-worker-prod.5ac0637cfd0766c97916cefa3764fbdf.r2.cloudflarestorage.com"
+        ):
+            return None
+        return url
+    except Exception:
+        return None
+    finally:
+        if response is not None:
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
 
 
 def resolve_h3_source(body: dict, *, api_key="", get=None) -> dict:

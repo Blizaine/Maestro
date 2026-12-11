@@ -20,6 +20,8 @@ import torch
 from PIL import Image, ImageOps
 from .speakers import (
     H3SpeakerBindingError,
+    Ref2VASpeakerAliases,
+    build_ref2va_speaker_aliases,
     is_h3_spoken_quote,
     is_h3_production_label,
     _REF2VA_CLIP_HEADING_RE,
@@ -286,22 +288,34 @@ def _build_ref2va_character_bindings(items: list[dict]):
 
     Saved-character media may be interleaved (or contain both an image and a
     video), but one library character must always remain one Subject.  The
-    returned alias table contains only unambiguous names.
+    role table pairs media by exact labels. The speech table additionally
+    recognizes first names and tracks ambiguous cues.
     """
 
     key_subjects: dict[str, int] = {}
     reference_subjects: dict[int, int] = {}
     character_subjects: dict[str, int] = {}
     alias_candidates: dict[str, set[int]] = {}
+    visual_names: list[tuple[int, str]] = []
+    group_owners = {
+        item["_h3_visual_group"]: str(item["library_character_id"]).strip()
+        for item in items
+        if _ref2va_character_visual(item) and type(item.get("_h3_visual_group")) is int
+        and item.get("library_character_id")
+    }
 
     for reference_index, item in enumerate(items):
         if not _ref2va_character_visual(item):
             continue
-        library_id = str(item.get("library_character_id") or "").strip()
+        group = item.get("_h3_visual_group")
+        group = group if type(group) is int else None
+        library_id = str(item.get("library_character_id") or group_owners.get(group) or "").strip()
         aliases = _ref2va_alias_values(item)
         identity_key = (
             f"library:{library_id}"
             if library_id
+            else f"group:{group}"
+            if group is not None
             else f"name:{aliases[0]}"
             if aliases
             else f"reference:{reference_index}"
@@ -315,6 +329,7 @@ def _build_ref2va_character_bindings(items: list[dict]):
             character_subjects[library_id] = subject
         for alias in aliases:
             alias_candidates.setdefault(alias, set()).add(subject)
+        visual_names.append((subject, str(item.get("character_name") or item.get("role") or "")))
 
     # Audio references often appear before their paired visual reference.
     # Register their names after all visual subjects have been allocated.
@@ -333,12 +348,12 @@ def _build_ref2va_character_bindings(items: list[dict]):
             for alias in _ref2va_alias_values(item):
                 alias_candidates.setdefault(alias, set()).add(mapped_subject)
 
-    speaker_aliases = {
+    role_subjects = {
         alias: next(iter(subjects))
         for alias, subjects in alias_candidates.items()
         if len(subjects) == 1
     }
-    role_subjects = dict(speaker_aliases)
+    speaker_aliases = build_ref2va_speaker_aliases(visual_names, alias_candidates)
     return (
         reference_subjects,
         character_subjects,
@@ -470,7 +485,7 @@ def canonicalize_ref2va_reference_order(
 
 def _ref2va_dialogue_subject_order(
     text: str,
-    speaker_aliases: dict[str, int],
+    speaker_aliases: Ref2VASpeakerAliases,
     character_subject_count: int,
 ) -> list[int]:
     """Resolve target speakers in first-vocal-event order.
@@ -781,6 +796,49 @@ def _ref2va_identity_alias_targets(source: str, aliases: dict[str, set[int | Non
     return targets
 
 
+def _ref2va_subject_identity_alias_targets(
+    clause: str,
+    aliases: dict[str, set[int | None]],
+) -> tuple[bool, set[int | None]]:
+    """Resolve the name immediately following an explicit ``Subject is`` cue.
+
+    Descriptive prose after the declared name may mention other saved
+    characters. Those incidental names must not compete with the identity the
+    definition assigns to the subject. When aliases share the same explicit
+    name, retain all candidates so the normal ambiguity checks still apply.
+    """
+
+    declaration = re.match(
+        r"^\s*<Subject\s+\d+>\s+is\s+",
+        str(clause or ""),
+        re.IGNORECASE,
+    )
+    if declaration is None:
+        return False, set()
+
+    identity = str(clause or "")[declaration.end():]
+    matches: list[tuple[int, set[int | None]]] = []
+    for alias, candidates in aliases.items():
+        if not alias or is_h3_production_label(alias):
+            continue
+        alias_pattern = r"[\s_-]*".join(re.escape(char) for char in alias)
+        match = re.match(rf"{alias_pattern}(?!\w)", identity, re.IGNORECASE)
+        if match:
+            matches.append((match.end(), candidates))
+
+    if not matches:
+        return True, set()
+    # Prefer the longest name at the declared identity position (e.g. "Bob
+    # Smith" over the alias "Bob"), while retaining every target for an
+    # exact alias collision.
+    longest = max(end for end, _targets in matches)
+    targets: set[int | None] = set()
+    for end, candidates in matches:
+        if end == longest:
+            targets.update(candidates)
+    return True, targets
+
+
 def _ref2va_subject_definition_end(source: str, start: int, limit: int) -> int:
     """Find a declaration boundary without splitting common name titles."""
 
@@ -791,6 +849,84 @@ def _ref2va_subject_definition_end(source: str, start: int, limit: int) -> int:
                 continue
         return start + match.start()
     return limit
+
+
+def _ref2va_subject_clauses(prompt: str):
+    field = _REF2VA_SUBJECT_DEFINITIONS_RE.search(str(prompt or ""))
+    if field:
+        body = field.group(1)
+        declarations = list(re.finditer(r"<Subject\s+(\d+)>", body, re.IGNORECASE))
+        for index, declaration in enumerate(declarations):
+            subject = int(declaration.group(1))
+            limit = declarations[index + 1].start() if index + 1 < len(declarations) else len(body)
+            end = _ref2va_subject_definition_end(body, declaration.end(), limit)
+            yield subject, body[declaration.start():end]
+
+
+def _ref2va_subject_media(clause: str):
+    for kind in ("Picture", "Video"):
+        for match in re.finditer(
+            rf"(?:<{kind}\s+(\d+)>|\b{kind}\s+(\d+)\b)", clause, re.IGNORECASE,
+        ):
+            yield kind, int(match.group(1) or match.group(2))
+
+
+def resolve_ref2va_visual_groups(prompts: list[str], references: list[dict]) -> list[dict]:
+    """Group complementary visual cards explicitly assigned to the same Subject."""
+    media_indexes = {
+        (label, ordinal): index
+        for label, kind in (("Picture", "image"), ("Video", "video"))
+        for ordinal, index in enumerate(
+            (index for index, item in enumerate(references) if item.get("type") == kind),
+            start=1,
+        )
+    }
+    prior_groups: dict[int, set[int]] = {}
+    for index, item in enumerate(references):
+        group = item.get("_h3_visual_group")
+        if type(group) is int and _ref2va_character_visual(item):
+            prior_groups.setdefault(group, set()).add(index)
+    explicit_groups: list[set[int]] = list(prior_groups.values())
+    for prompt in prompts:
+        declarations = list(_ref2va_subject_clauses(prompt))
+        ownership: dict[int, set[int]] = {}
+        for subject, clause in declarations:
+            for media in _ref2va_subject_media(clause):
+                index = media_indexes.get(media)
+                if index is not None and _ref2va_character_visual(references[index]):
+                    ownership.setdefault(index, set()).add(subject)
+        for subject, clause in declarations:
+            media = set(_ref2va_subject_media(clause))
+            indexes = {media_indexes[key] for key in media if key in media_indexes}
+            if len(indexes) < 2 or len(indexes) != len(media):
+                continue
+            if any(ownership.get(index) != {subject} for index in indexes):
+                continue
+            explicit_groups.append(indexes)
+
+    if not explicit_groups:
+        return references
+    groups: list[set[int]] = []
+    for indexes in explicit_groups:
+        overlaps = [group for group in groups if group & indexes]
+        merged = set.union(indexes, *overlaps)
+        owners = {
+            str(references[index].get("library_character_id") or "").strip()
+            for index in merged
+        } - {""}
+        if len(owners) > 1:
+            raise H3SpeakerBindingError(
+                "MiniMax H3 reference binding conflict: one Subject names visual media "
+                "from different saved characters."
+            )
+        groups = [group for group in groups if group not in overlaps]
+        groups.append(merged)
+
+    items = [dict(item) for item in references]
+    for indexes in groups:
+        for index in indexes:
+            items[index]["_h3_visual_group"] = min(indexes)
+    return items
 
 
 def _ref2va_subject_definition_bindings(
@@ -806,35 +942,23 @@ def _ref2va_subject_definition_bindings(
     reference. If both forms of evidence are present they must agree.
     """
 
-    field = _REF2VA_SUBJECT_DEFINITIONS_RE.search(str(prompt or ""))
-    if not field:
-        return {}
-    body = field.group(1)
-    declarations = list(re.finditer(r"<Subject\s+(\d+)>", body, re.IGNORECASE))
     bindings: dict[int, int | None] = {}
-
-    for index, declaration in enumerate(declarations):
-        subject = int(declaration.group(1))
-        limit = declarations[index + 1].start() if index + 1 < len(declarations) else len(body)
-        end = _ref2va_subject_definition_end(body, declaration.end(), limit)
-        clause = body[declaration.start():end]
-
+    for subject, clause in _ref2va_subject_clauses(prompt):
         media_targets: set[int | None] = set()
-        for kind, targets in (("Picture", picture_targets), ("Video", video_targets)):
-            for media_match in re.finditer(
-                rf"(?:<{kind}\s+(\d+)>|\b{kind}\s+(\d+)\b)",
-                clause,
-                re.IGNORECASE,
-            ):
-                ordinal = int(media_match.group(1) or media_match.group(2))
-                if ordinal not in targets:
-                    raise H3SpeakerBindingError(
-                        "MiniMax H3 reference binding conflict: "
-                        f"<Subject {subject}> names missing <{kind} {ordinal}> media."
-                    )
-                media_targets.add(targets[ordinal])
+        for kind, ordinal in _ref2va_subject_media(clause):
+            targets = picture_targets if kind == "Picture" else video_targets
+            if ordinal not in targets:
+                raise H3SpeakerBindingError(
+                    "MiniMax H3 reference binding conflict: "
+                    f"<Subject {subject}> names missing <{kind} {ordinal}> media."
+                )
+            media_targets.add(targets[ordinal])
 
-        name_targets = _ref2va_identity_alias_targets(clause, aliases)
+        explicit_identity, name_targets = _ref2va_subject_identity_alias_targets(
+            clause, aliases,
+        )
+        if not explicit_identity:
+            name_targets = _ref2va_identity_alias_targets(clause, aliases)
         if len(media_targets) > 1:
             raise H3SpeakerBindingError(
                 "MiniMax H3 reference binding conflict: "
@@ -949,7 +1073,7 @@ def _ref2va_reconcile_voice_audio_labels(
 
 def _validate_ref2va_named_subject_cues(
     prompt: str,
-    speaker_aliases: dict[str, int],
+    speaker_aliases: Ref2VASpeakerAliases,
     character_subject_count: int,
 ) -> None:
     """Reject a dialogue name that conflicts with its explicit Subject cue."""
@@ -986,7 +1110,7 @@ def _validate_ref2va_named_subject_cues(
                 owner_subjects = {
                     speaker_aliases[alias]
                     for alias in _ref2va_alias_values({"character_name": owner})
-                    if alias in speaker_aliases
+                    if speaker_aliases.get(alias) is not None
                 }
                 if len(owner_subjects) == 1:
                     owner_subject = next(iter(owner_subjects))
@@ -1020,6 +1144,7 @@ def align_ref2va_voice_reference_order(
     source, items, ordinal_maps = canonicalize_ref2va_reference_order(
         prompt, references,
     )
+    items = resolve_ref2va_visual_groups([source], items)
     (
         reference_subjects,
         picture_targets,
@@ -1081,7 +1206,7 @@ def _ref2va_event_speaker_marker(
 
 def _canonicalize_ref2va_tagged_dialogue(
     text: str,
-    speaker_aliases: dict[str, int],
+    speaker_aliases: Ref2VASpeakerAliases,
     character_subject_count: int,
     audio_by_subject: dict[int, int] | None = None,
 ) -> str:

@@ -1,9 +1,14 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+from functools import lru_cache
 import torch
 from importlib.metadata import version
 from mmgp import offload
 import torch.nn.functional as F
 import warnings
+
+from shared import sagegp_runtime
+
+sagegp_runtime.activate_overlay()
 
 
 def _cuda_capability(device=None):
@@ -67,7 +72,7 @@ except ImportError:
     block_sparse_sage2_attn_cuda = None
     if not triton_installed: 
         try:
-            sg2_version = version("sageattention")
+            sg2_version = sagegp_runtime.sageattention_version()
             print("Sage Attention has been detected but it won't work until Triton is installed.")
         except ImportError:
             pass
@@ -85,7 +90,7 @@ except ImportError:
     _sage2_staged_settings = None
     if not triton_installed: 
         try:
-            sg2_version = version("sageattention")
+            sg2_version = sagegp_runtime.sageattention_version()
             if not triton_installed: print("Sage Attention 2 has been detected but it won't work until Triton is installed.")
         except ImportError:
             pass
@@ -179,6 +184,8 @@ def sdpa_wrapper(
         attention_length,
         attention_mask = None,
         causal = False,
+        softmax_scale = None,
+        dropout_p = 0.,
     ):
     q, k, v = qkv_list
 
@@ -201,7 +208,10 @@ def sdpa_wrapper(
                 dtype=q.dtype,
             )
         attention_mask = attention_mask.transpose(1,2)
-    o = F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask, is_causal=causal).transpose(1,2)
+    o = F.scaled_dot_product_attention(
+        q, k, v, attn_mask=attention_mask, is_causal=causal,
+        scale=softmax_scale, dropout_p=dropout_p,
+    ).transpose(1,2)
     del q, k ,v
     qkv_list.clear()
 
@@ -268,15 +278,15 @@ def get_attention_modes():
         ret.append("xformers")
     if sageattn_varlen_wrapper != None:
         ret.append("sage")
-    if sageattn2 != None and version("sageattention").startswith("2") :
+    if sageattn2 is not None and sagegp_runtime.sageattention_version().startswith("2"):
         ret.append("sage2")
-    if block_sparse_sage2_attn_cuda != None and version("sageattention").startswith("2") :
+    if block_sparse_sage2_attn_cuda is not None and sagegp_runtime.sageattention_version().startswith("2"):
         ret.append("radial")
 
     if sageattn3 != None: # and version("sageattention").startswith("3") :
         ret.append("sage3")
         
-    return ret
+    return ret + list(sagegp_runtime.available_modes())
 
 def get_supported_attention_modes():
     ret = get_attention_modes()
@@ -421,6 +431,10 @@ def get_override_attention_modes():
     modes = get_attention_modes()
     if get_sol_attention_status()["installed"]:
         modes.append("sol")
+    from importlib.util import find_spec
+
+    if find_spec("sparsegp") is not None:
+        modes.append("sol3")
     if get_sla_attention_status()["installed"]:
         modes.append("sla")
     if get_veda_attention_status()["installed"]:
@@ -432,6 +446,10 @@ def get_supported_override_attention_modes():
     modes = get_supported_attention_modes()
     if get_sol_attention_status()["supported"]:
         modes.append("sol")
+    from importlib.util import find_spec
+
+    if torch.cuda.is_available() and find_spec("sparsegp") is not None:
+        modes.append("sol3")
     if get_sla_attention_status()["supported"]:
         modes.append("sla")
     if get_veda_attention_status()["supported"]:
@@ -446,6 +464,24 @@ def get_default_attention_mode():
     return "sdpa"
 
 
+@lru_cache(maxsize=8)
+def _sage2_runtime_ready(device):
+    # Dense Sage2 uses a Triton kernel on SM86 and CUDA kernels on SM89/SM120.
+    # An import alone cannot tell us whether a legacy Triton can build its driver.
+    if device.type != "cuda" or _cuda_capability(device) != (8, 6):
+        return True
+    from triton.runtime import driver
+
+    try:
+        driver.active.get_current_device()
+    except RuntimeError as error:
+        if "failed to find c compiler" not in str(error).casefold():
+            raise
+        print("[Runtime] SageAttention 2 on SM86 needs a C compiler; using SDPA for dense attention.")
+        return False
+    return True
+
+
 def sage2_staged_settings(device, force_attention=None):
     """Return staged SageAttention settings when this call would use unmasked Sage2."""
 
@@ -456,9 +492,9 @@ def sage2_staged_settings(device, force_attention=None):
         if force_attention is not None
         else offload.shared_state.get("_attention")
     )
-    if attention_mode in {"sol", "sla", "veda", "auto"}:
+    if attention_mode in {"sol", "sol3", "sla", "veda", "auto"}:
         attention_mode = get_default_attention_mode()
-    if attention_mode not in {"sage2", "radial"}:
+    if attention_mode not in {"sage2", "radial"} or not _sage2_runtime_ready(device):
         return None
     return _sage2_staged_settings(device)
 
@@ -506,6 +542,8 @@ def pay_attention(
     # format : torch.Size([batches, tokens, heads, head_features])
     # assume if q_lens is non null, each q is padded up to lq (one q out of two will need to be discarded or ignored)
     # assume if k_lens is non null, each k is padded up to lk (one k out of two will need to be discarded or ignored)
+    requested = offload.shared_state.get("_attention", "sdpa") if force_attention is None else force_attention
+    use_sagegp = requested in sagegp_runtime.MODES
     if attention_mask != None:
         force_attention = "sdpa"
         if  attention_mask.dtype == torch.bfloat16 and not bfloat16_supported:
@@ -515,7 +553,7 @@ def pay_attention(
     # Sol is a MiniMax-H3 main-DiT override, not a general attention mode.
     # H3's short token-refiner calls and any fail-safe recovery come through
     # this shared function and should use the fastest supported dense backend.
-    if attn in {"sol", "sla", "veda", "auto"}:
+    if attn in {"sol", "sol3", "sla", "veda", "auto"}:
         attn = get_default_attention_mode()
 
     q,k,v = qkv_list
@@ -533,10 +571,26 @@ def pay_attention(
     batch = len(q)
     if len(k) != batch: k = k.expand(batch, -1, -1, -1)
     if len(v) != batch: v = v.expand(batch, -1, -1, -1)
+    if use_sagegp:
+        dense_call = (
+            attention_mask is None and not causal and not dropout_p
+            and softmax_scale is None and window_size == (-1, -1)
+            and q_lens is None and k_lens is None
+        )
+        if dense_call:
+            result = sagegp_runtime.attend_dense(requested, q, k, v)
+            if result is not None:
+                return result.to(out_dtype)
+        if dense_call and q.is_cuda and sage2_supported and sageattn2 is not None:
+            attn = "sage2"
+        else:
+            attn = "flash" if window_size != (-1, -1) and attention_mask is None and flash_attn_kernels_available() else "sdpa"
     if attn == "chipmunk":
         from src.chipmunk.modules import SparseDiffMlp, SparseDiffAttn
         from src.chipmunk.util import LayerCounter, GLOBAL_CONFIG
     if attn == "radial": attn ="sage2"
+    if attn == "sage2" and not _sage2_runtime_ready(q.device):
+        attn = "sdpa"
 
     if b > 1 and k_lens != None and attn in ("sage2", "sage3", "sdpa"):
         assert attention_mask == None
@@ -632,7 +686,10 @@ def pay_attention(
     elif attn=="sdpa":
         qkv_list = [q, k, v]
         del q ,k ,v
-        x = sdpa_wrapper(qkv_list, lq, attention_mask=attention_mask, causal=causal) #.unsqueeze(0)
+        x = sdpa_wrapper(
+            qkv_list, lq, attention_mask=attention_mask, causal=causal,
+            softmax_scale=softmax_scale, dropout_p=dropout_p,
+        )
     elif attn=="flash" and version == 3:
         x = flash_attn_interface.flash_attn_varlen_func(
             q=q,

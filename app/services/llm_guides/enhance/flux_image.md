@@ -1,5 +1,7 @@
 FLUX.2 KLEIN 9B TEXT-TO-IMAGE PROMPT GUIDE
 
+This caption format also applies to FLUX.2 Klein 4B, Base, Dev, and pi-FLUX.2.
+
 GOAL
 Expand the user's brief into a clear caption of the complete intended image.
 Preserve their subjects, composition, medium, style, exclusions and exact

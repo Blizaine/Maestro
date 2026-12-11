@@ -15,6 +15,8 @@ export function ModelOptionsPanel() {
     lock_guidance_phases,
     self_refiner,
   } = modelOptions
+  const isFusedH3SelfRefiner = modelOptions.minimax_h3_fused_turbo === true
+    && self_refiner === true
 
   const hasAnyOption = sample_solvers ||
     flow_shift || (guidance_max_phases > 1 && !lock_guidance_phases) || self_refiner
@@ -85,13 +87,29 @@ export function ModelOptionsPanel() {
           </label>
           <select
             value={params.self_refiner_setting ?? 0}
-            onChange={e => setParam('self_refiner_setting', Number(e.target.value))}
+            onChange={e => {
+              const setting = Number(e.target.value)
+              setParam('self_refiner_setting', setting)
+              if (isFusedH3SelfRefiner) {
+                setParam(
+                  'sample_solver',
+                  setting > 0
+                    ? 'euler'
+                    : (modelOptions.minimax_h3_sampler || 'res_multistep'),
+                )
+              }
+            }}
             className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
           >
             <option value={0}>Disabled</option>
             <option value={1}>Enabled with P1-Norm</option>
             <option value={2}>Enabled with P2-Norm</option>
           </select>
+          {isFusedH3SelfRefiner && (
+            <p className="mt-1 text-[10px] text-text-muted">
+              Enabling this switches H3 Fused to Euler and requires No Skipping.
+            </p>
+          )}
         </div>
       )}
     </div>

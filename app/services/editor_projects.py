@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from services.workspace_paths import WorkspaceNameError, normalize_workspace_name
+from services.video_encoding import ffmpeg_encoder_available
 from services.editor_animation import (
     EditorAnimationError,
     KEYFRAME_VALUE_RANGES,
@@ -947,9 +948,9 @@ def normalize_editor_project(project: Mapping[str, Any], *, workspace: str | Non
         numeric_frame_rate = 0
     raw_format = export.get("format", "mp4")
     if not isinstance(raw_format, str) or raw_format.strip().lower() not in {
-        "mp4", "prores4444",
+        "mp4", "prores422", "prores4444",
     }:
-        raise EditorProjectError("Editor export format must be 'mp4' or 'prores4444'")
+        raise EditorProjectError("Editor export format must be MP4, ProRes 422, or ProRes 4444")
     export_format = raw_format.strip().lower()
     normalized["export"] = {
         "format": export_format,
@@ -978,12 +979,13 @@ def normalize_editor_project(project: Mapping[str, Any], *, workspace: str | Non
             min(1.0, _finite_number(export.get("film_grain_saturation"), 0.5)),
         ),
     }
-    if export_format == "prores4444" and (
+    if export_format in {"prores422", "prores4444"} and (
         normalized["export"]["spatial_upsampling"]
         or normalized["export"]["film_grain_intensity"] > 1e-6
     ):
+        profile = "ProRes 4444 alpha" if export_format == "prores4444" else "ProRes 422"
         raise EditorProjectError(
-            "ProRes 4444 alpha export does not support spatial upscaling or film grain"
+            f"{profile} export does not support spatial upscaling or film grain"
         )
     raw_exports = normalized.get("exports")
     export_history: list[dict[str, Any]] = []
@@ -999,10 +1001,10 @@ def normalize_editor_project(project: Mapping[str, Any], *, workspace: str | Non
             record_format = (
                 str(raw_record_format).strip().lower()
                 if isinstance(raw_record_format, str)
-                else "prores4444" if record_codec == "prores4444" else "mp4"
+                else record_codec if record_codec in {"prores422", "prores4444"} else "mp4"
             )
-            if record_format not in {"mp4", "prores4444"}:
-                record_format = "prores4444" if record_codec == "prores4444" else "mp4"
+            if record_format not in {"mp4", "prores422", "prores4444"}:
+                record_format = record_codec if record_codec in {"prores422", "prores4444"} else "mp4"
             record_quality = str(raw_record.get("quality") or "high").lower()
             record_encoder = str(raw_record.get("encoder") or "auto").lower()
             record_upscale = str(
@@ -1022,7 +1024,7 @@ def normalize_editor_project(project: Mapping[str, Any], *, workspace: str | Non
                 "height": max(0, int(_finite_number(raw_record.get("height"), 0))),
                 "fps": max(0.0, _finite_number(raw_record.get("fps"), 0.0)),
                 "codec": record_codec
-                if record_codec in {"h264", "h265", "prores4444"}
+                if record_codec in {"h264", "h265", "prores422", "prores4444"}
                 else "h264",
                 "format": record_format,
                 "quality": record_quality
@@ -1649,13 +1651,38 @@ def _editor_preview_id(path: str) -> str:
     return hashlib.sha256(identity.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
 
 
+def _normalized_path_key(path: str) -> str:
+    """Normalize equivalent Windows DOS and extended-length path spellings."""
+    normalized = os.path.normcase(os.path.normpath(path))
+    if os.name == "nt":
+        if normalized.startswith("\\\\?\\unc\\"):
+            return "\\\\" + normalized[8:]
+        if normalized.startswith("\\\\?\\"):
+            return normalized[4:]
+    return normalized
+
+
+def _same_real_path(path: str, expected: str) -> bool:
+    if _normalized_path_key(path) == _normalized_path_key(expected):
+        return True
+    try:
+        return os.path.samefile(path, expected)
+    except (OSError, ValueError):
+        return False
+
+
 def _editor_media_cache_root(save_root: str, workspace: str) -> str:
     requested_root = os.path.abspath(editor_media_cache_directory(save_root, workspace))
     project_root = os.path.realpath(editor_project_directory(save_root, workspace))
     if os.path.islink(requested_root):
         raise EditorProjectError("Invalid Editor preview cache root")
     resolved_root = os.path.realpath(requested_root)
-    if os.path.dirname(resolved_root) != project_root:
+    resolved_parent = os.path.dirname(resolved_root)
+    if not _same_real_path(resolved_parent, project_root):
+        # On Windows, realpath may return an extended-length (\\?\) path for
+        # a directory created by another preview worker while project_root was
+        # resolved before that directory existed. Compare filesystem identity
+        # for this alias case instead of rejecting a safe direct child.
         raise EditorProjectError("Editor preview cache must stay inside its project cache root")
     return resolved_root
 
@@ -1667,7 +1694,7 @@ def _editor_media_cache_entry_path(root: str, preview_id: str) -> str:
     if os.path.islink(candidate):
         raise EditorProjectError("Invalid Editor preview cache entry")
     resolved = os.path.realpath(candidate)
-    if os.path.dirname(resolved) != root:
+    if not _same_real_path(os.path.dirname(resolved), root):
         raise EditorProjectError("Editor preview cache entry escaped its cache root")
     return resolved
 
@@ -1677,7 +1704,7 @@ def _editor_media_cache_file_path(cache_dir: str, filename: str) -> str:
     if os.path.islink(candidate):
         raise EditorProjectError("Invalid Editor preview cache file")
     resolved = os.path.realpath(candidate)
-    if os.path.dirname(resolved) != cache_dir:
+    if not _same_real_path(os.path.dirname(resolved), cache_dir):
         raise EditorProjectError("Editor preview cache file escaped its cache entry")
     return candidate
 
@@ -1689,7 +1716,7 @@ def _safe_preview_cache_entry(root: str, entry_name: str) -> str | None:
     if os.path.islink(candidate) or not os.path.isdir(candidate):
         return None
     resolved = os.path.realpath(candidate)
-    if os.path.dirname(resolved) != root or resolved == root:
+    if not _same_real_path(os.path.dirname(resolved), root) or _same_real_path(resolved, root):
         return None
     return resolved
 
@@ -1750,7 +1777,11 @@ def _prune_editor_media_cache(
             # Re-resolve immediately before deletion. Never pass an unchecked or
             # nested target to rmtree, even when the directory has been replaced.
             resolved = _safe_preview_cache_entry(root, entry_name)
-            if resolved is None or resolved != cache_dir or resolved in active_entries:
+            if (
+                resolved is None
+                or not _same_real_path(resolved, cache_dir)
+                or _normalized_path_key(resolved) in active_entries
+            ):
                 return False
             try:
                 shutil.rmtree(resolved)
@@ -1760,7 +1791,7 @@ def _prune_editor_media_cache(
 
         candidates: list[tuple[str, str, float, int]] = []
         for entry_name, cache_dir, last_used, size in entries:
-            if cache_dir in active_entries or now - last_used < active_seconds:
+            if _normalized_path_key(cache_dir) in active_entries or now - last_used < active_seconds:
                 continue
             if now - last_used > ttl_seconds:
                 if remove_entry(entry_name, cache_dir):
@@ -1780,14 +1811,15 @@ def _prune_editor_media_cache(
 
 def _cleanup_editor_media_cache_if_due(root: str) -> None:
     root = os.path.realpath(os.path.abspath(root))
+    root_key = _normalized_path_key(root)
     now = time.time()
     with _preview_cache_cleanup_lock:
-        last_cleanup = _preview_cache_cleanup_times.get(root, 0.0)
+        last_cleanup = _preview_cache_cleanup_times.get(root_key, 0.0)
         if now - last_cleanup < EDITOR_MEDIA_PREVIEW_CLEANUP_INTERVAL_SECONDS:
             return
         _prune_editor_media_cache(root, now=now)
-        _preview_cache_cleanup_times[root] = now
-        _preview_cache_cleanup_times.move_to_end(root)
+        _preview_cache_cleanup_times[root_key] = now
+        _preview_cache_cleanup_times.move_to_end(root_key)
         while len(_preview_cache_cleanup_times) > 64:
             _preview_cache_cleanup_times.popitem(last=False)
 
@@ -1816,7 +1848,8 @@ def resolve_editor_media_cache_file(
     # as active for a conservative window. Keep cleanup and URL resolution from
     # racing over the same cache entry.
     with _preview_builds_lock:
-        if _safe_preview_cache_entry(root, preview_id) != cache_dir:
+        safe_entry = _safe_preview_cache_entry(root, preview_id)
+        if safe_entry is None or not _same_real_path(safe_entry, cache_dir):
             raise FileNotFoundError(filename)
         try:
             os.utime(cache_dir, None)
@@ -2029,17 +2062,18 @@ def build_editor_media_preview(
     needs_proxy = _editor_preview_needs_proxy(asset, include_proxy, profile)
     root = _editor_media_cache_root(save_root, workspace)
     cache_dir = _editor_media_cache_entry_path(root, preview_id)
+    cache_key = _normalized_path_key(cache_dir)
 
     while True:
         with _preview_builds_lock:
-            flight = _preview_builds.get(cache_dir)
+            flight = _preview_builds.get(cache_key)
             owner = flight is None
             if owner:
                 flight = _PreviewBuildFlight(
                     needs_proxy=needs_proxy,
                     proxy_profile=profile,
                 )
-                _preview_builds[cache_dir] = flight
+                _preview_builds[cache_key] = flight
         assert flight is not None
         if owner:
             try:
@@ -2066,8 +2100,8 @@ def build_editor_media_preview(
                 raise
             finally:
                 with _preview_builds_lock:
-                    if _preview_builds.get(cache_dir) is flight:
-                        del _preview_builds[cache_dir]
+                    if _preview_builds.get(cache_key) is flight:
+                        del _preview_builds[cache_key]
                     flight.event.set()
 
         flight.event.wait()
@@ -2130,13 +2164,13 @@ def _build_editor_media_preview(
     proxy_profile: str,
     ffmpeg: str,
 ) -> dict[str, Any]:
-    if _editor_media_cache_root(save_root, workspace) != cache_root:
+    if not _same_real_path(_editor_media_cache_root(save_root, workspace), cache_root):
         raise EditorProjectError("Editor preview cache root changed during build")
     os.makedirs(cache_root, exist_ok=True)
-    if _editor_media_cache_root(save_root, workspace) != cache_root:
+    if not _same_real_path(_editor_media_cache_root(save_root, workspace), cache_root):
         raise EditorProjectError("Editor preview cache root changed during build")
     os.makedirs(cache_dir, exist_ok=True)
-    if _editor_media_cache_entry_path(cache_root, preview_id) != cache_dir:
+    if not _same_real_path(_editor_media_cache_entry_path(cache_root, preview_id), cache_dir):
         raise EditorProjectError("Editor preview cache entry changed during build")
 
     metadata_path = _editor_media_cache_file_path(cache_dir, "preview.json")
@@ -2238,39 +2272,7 @@ def editor_export_capabilities(ffmpeg: str = "ffmpeg") -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError):
         listing = ""
     def runtime_available(name: str) -> bool:
-        if name not in listing:
-            return False
-        try:
-            probe = subprocess.run(
-                [
-                    ffmpeg,
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "color=c=black:s=64x64:r=1",
-                    "-frames:v",
-                    "1",
-                    "-an",
-                    "-c:v",
-                    name,
-                    "-f",
-                    "null",
-                    "-",
-                ],
-                capture_output=True,
-                timeout=6,
-                startupinfo=(
-                    subprocess.STARTUPINFO()
-                    if os.name == "nt"
-                    else None
-                ),
-            )
-            return probe.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+        return name in listing and ffmpeg_encoder_available(ffmpeg, name)
 
     encoders = {"software": True}
     for backend, h264, h265 in (
@@ -2292,6 +2294,7 @@ def editor_export_capabilities(ffmpeg: str = "ffmpeg") -> dict[str, Any]:
         # hardware backend probes above. Its listing is the additive feature
         # capability used by the transparent-overlay workflow.
         "prores4444": "prores_ks" in listing,
+        "prores422": "prores_ks" in listing,
     }
 
 
@@ -2408,11 +2411,14 @@ def resolve_editor_export_encoder(
     capabilities: Mapping[str, Any] | None = None,
 ) -> tuple[str, str, list[str]]:
     """Return the selected backend, FFmpeg codec, and quality arguments."""
-    if str(export_settings.get("format") or "mp4").lower() == "prores4444":
+    export_format = str(export_settings.get("format") or "mp4").lower()
+    if export_format == "prores4444":
         # ProRes 4444's alpha plane is only supported by the software encoder.
         # Keep this explicit so render retry logic never attempts a hardware
         # H.264/H.265 encoder for a transparent MOV.
         return "software", "prores_ks", ["-profile:v", "4"]
+    if export_format == "prores422":
+        return "software", "prores_ks", ["-profile:v", "2"]
     codec = str(export_settings.get("codec") or "h264")
     quality = str(export_settings.get("quality") or "high")
     requested = str(export_settings.get("encoder") or "auto")
@@ -2558,7 +2564,10 @@ def compile_editor_render(
     fps = float(canvas["fps"])
     export_width, export_height, export_fps = editor_export_dimensions(project)
     background = str(canvas["background"]).lstrip("#")
-    alpha_export = str((project.get("export") or {}).get("format") or "mp4") == "prores4444"
+    export_format = str((project.get("export") or {}).get("format") or "mp4")
+    alpha_export = export_format == "prores4444"
+    prores_export = export_format in {"prores422", "prores4444"}
+    pixel_format = "yuva444p10le" if alpha_export else "yuv422p10le" if prores_export else "yuv420p"
     assets = project["assets"]
 
     inputs: list[str] = []
@@ -3171,12 +3180,12 @@ def compile_editor_render(
         filters.append(
             f"[{base_label}]scale={export_width}:{export_height}:flags=lanczos,"
             f"{frame_rate_filter}"
-            f"{'format=yuva444p10le' if alpha_export else 'format=yuv420p'}[editor_video]"
+            f"format={pixel_format}[editor_video]"
         )
     else:
         filters.append(
             f"[{base_label}]{frame_rate_filter}"
-            f"{'format=yuva444p10le' if alpha_export else 'format=yuv420p'}[editor_video]"
+            f"format={pixel_format}[editor_video]"
         )
 
     audio_labels: list[str] = []
@@ -3262,9 +3271,9 @@ def compile_editor_render(
         "-t", f"{duration:.8f}",
         "-c:v", video_codec,
         *encoder_args,
-        "-pix_fmt", "yuva444p10le" if alpha_export else "yuv420p",
-        *(["-tag:v", "hvc1"] if codec == "h265" and not alpha_export else []),
-        *(["-c:a", "pcm_s16le"] if include_audio and alpha_export else ["-c:a", "aac", "-b:a", "192k"] if include_audio else ["-an"]),
+        "-pix_fmt", pixel_format,
+        *(["-tag:v", "hvc1"] if codec == "h265" and not prores_export else []),
+        *(["-c:a", "pcm_s16le"] if include_audio and prores_export else ["-c:a", "aac", "-b:a", "192k"] if include_audio else ["-an"]),
         "-movflags", "+faststart",
         "-progress", "pipe:1",
         "-nostats",
@@ -3322,7 +3331,7 @@ def render_editor_project(
     )
     output_extension = (
         ".mov"
-        if (project.get("export") or {}).get("format") == "prores4444"
+        if (project.get("export") or {}).get("format") in {"prores422", "prores4444"}
         else ".mp4"
     )
     output_path = os.path.join(output_dir, f"{stem}{output_extension}")

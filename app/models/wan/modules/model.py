@@ -20,7 +20,6 @@ from ..multitalk.multitalk_utils import get_attn_map_with_target
 from ..animate.motion_encoder import Generator
 from ..animate.face_blocks import FaceAdapter, FaceEncoder 
 from ..animate.model_animate import after_patch_embedding
-from ..scail.model_scail import build_scail_pose_tokens
 from ..scail2 import build_scail2_pose_tokens
 from ..steadydancer.small_archs import FactorConv3d, PoseRefNetNoBNV3
 from ..steadydancer.mobilenetv2_dcd import DYModule
@@ -277,7 +276,10 @@ class WanSelfAttention(nn.Module):
                         heads.start * self.head_dim:heads.stop * self.head_dim
                     ]
                 )
-            apply_rotary_emb_single([tensor], freqs, head_first=False)
+            local_freqs = freqs
+            if group.rows is not None:
+                local_freqs = tuple(value[group.rows] for value in freqs)
+            apply_rotary_emb_single([tensor], local_freqs, head_first=False)
 
 
     def text_cross_attention(self, xlist, context, return_q = False):
@@ -371,8 +373,10 @@ class WanSelfAttention(nn.Module):
                     query, key, group, freqs
                 ),
                 norm_spans_heads=isinstance(self.norm_q, WanRMSNorm),
+                out_proj=self.o,
+                norm_rope_rows=True,
             )
-            return self.o(attended.flatten(2)), None
+            return attended, None
 
         x = xlist[0]
         xlist.clear()
@@ -1685,6 +1689,9 @@ class WanModel(ModelMixin, ConfigMixin):
         pose_tokens = None
         scail2_pose_tokens = None
         if scail_pose_latents is not None:
+            # The SCAIL package loads pose-fitting dependencies used only by SCAIL.
+            from ..scail.model_scail import build_scail_pose_tokens
+
             pose_tokens = build_scail_pose_tokens(self, scail_pose_latents, modulation_dtype)
         if scail2_pose_latents is not None:
             scail2_pose_tokens = build_scail2_pose_tokens(self, scail2_pose_latents, scail2_driving_masks, modulation_dtype)

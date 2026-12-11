@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 import io
+from unittest.mock import patch
 
 
 _APP = Path(__file__).resolve().parents[1] / "app"
@@ -206,6 +207,77 @@ class AgentAccessBackendTests(unittest.TestCase):
                 pid_checker=lambda _pid: True,
             )
         self.assertEqual(journal.get_job("pending", "actor-a")["snapshot"]["status"], "running")
+
+    def test_reused_live_pid_recovers_current_and_legacy_registrations(self):
+        cases = (
+            ({"process_started_at": 900.0, "updated_at": 1000.0}, 901.0),
+            ({"updated_at": 1000.0}, 1000.051),
+        )
+        for index, (timestamps, current_start) in enumerate(cases):
+            with self.subTest(timestamps=timestamps):
+                directory = self.settings / f"reused-{index}"
+                journal = SubmissionJournal(directory)
+                journal.record_job({"id": "pending", "status": "running"}, "actor-a", "session-old")
+                journal.record_job({"id": "done", "status": "completed"}, "actor-a", "session-old")
+                pid = 42420 + index
+                runtime = FakeRuntime(directory, {
+                    "pid": pid, "session_id": "session-old", "url": "http://127.0.0.1:7860",
+                    **timestamps,
+                })
+
+                with patch(
+                    "services.agent_access.state._backend_process_start_time", return_value=current_start,
+                ) as start_time:
+                    AgentAccessBackend(
+                        runtime, self.app_root, session_id="session-new", journal=journal,
+                        asset_store=self.store, pid_checker=lambda checked_pid: checked_pid == pid,
+                    )
+
+                start_time.assert_called_once_with(pid)
+                for job_id, expected in (("pending", "interrupted"), ("done", "completed")):
+                    record = journal.get_job(job_id, "actor-a")
+                    self.assertEqual(record["snapshot"]["status"], expected)
+                    self.assertEqual(record["principal_id"], "actor-a")
+                    self.assertEqual(record["session_id"], "session-old")
+
+    def test_live_pid_with_matching_or_unknown_creation_time_refuses_takeover(self):
+        pid = 42422
+        cases = (
+            ("matching birth time", {"updated_at": 100.0, "process_started_at": 90.0}, 90.0),
+            ("unknown birth time", {"updated_at": 100.0, "process_started_at": 90.0}, None),
+            # Legacy birth times inside the 50 ms timestamp-resolution margin
+            # do not prove that the registration belongs to another process.
+            ("legacy clock margin", {"updated_at": 100.0}, 100.049),
+            ("legacy process predates registration", {"updated_at": 100.0}, 99.0),
+        )
+
+        for index, (label, registration_timing, current_start) in enumerate(cases):
+            with self.subTest(owner_check=label):
+                directory = self.settings / f"guard-{index}"
+                journal = SubmissionJournal(directory)
+                journal.record_job({"id": "pending", "status": "running"}, "actor-a", "session-live")
+                registration = {
+                    "pid": pid, "session_id": "session-live",
+                    "url": "http://127.0.0.1:7860", **registration_timing,
+                }
+                runtime = FakeRuntime(directory, registration)
+
+                with patch(
+                    "services.agent_access.state._backend_process_start_time",
+                    return_value=current_start,
+                ) as start_time:
+                    with self.assertRaises(RuntimeError):
+                        AgentAccessBackend(
+                            runtime, self.app_root, session_id="session-new", journal=journal,
+                            asset_store=self.store,
+                            pid_checker=lambda checked_pid: checked_pid == pid,
+                        )
+
+                start_time.assert_called_once_with(pid)
+                record = journal.get_job("pending", "actor-a")
+                self.assertEqual(record["snapshot"]["status"], "running")
+                self.assertEqual(record["principal_id"], "actor-a")
+                self.assertEqual(record["session_id"], "session-live")
 
     def test_windows_pid_presence_requires_complete_enumeration(self):
         pid = 14148

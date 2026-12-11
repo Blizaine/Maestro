@@ -27,6 +27,8 @@ export interface ApiModel {
   /** Per-workflow eligibility computed by the Director backend. */
   director?: DirectorModelCompatibility
   is_downloaded?: boolean
+  /** Server-computed hard hardware requirements that this workstation misses. */
+  hardware_requirements_unmet?: string[]
   // True when the model JSON declares `"nsfw_only": true` in its
   // model block. The UI hides it from selectors and the visibility
   // settings unless servicesConfig.nsfw_mode is enabled.
@@ -37,6 +39,16 @@ export interface ApiFamily {
   id: string
   label: string
   order: number
+}
+
+export class GenerationSubmissionError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+    this.name = 'GenerationSubmissionError'
+  }
 }
 
 export interface ApiResolution {
@@ -89,6 +101,8 @@ export interface ApiJobStatus {
   progress: number
   step: number
   total_steps: number
+  /** Average time per completed denoising step in the active pass. */
+  seconds_per_step?: number | null
   phase: string
   message: string
   output_files: string[]
@@ -97,6 +111,12 @@ export interface ApiJobStatus {
   /** Small job-specific preview; absent on older backends. */
   preview?: GenerationPreview | null
   preview_notice?: string | null
+  /** Trusted LingBot scene outputs, exposed after its archive is validated. */
+  reconstruction_report?: {
+    preview_url: string
+    archive_url: string
+    archive_filename: string
+  } | null
   viggle_preparation?: import('../types').VigglePreparedFrame | null
   error: string | null
   /** Present only on failed jobs that look like CUDA OOMs.
@@ -243,7 +263,7 @@ export async function submitGeneration(
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Generation failed' }))
-    throw new Error(err.detail || 'Generation failed')
+    throw new GenerationSubmissionError(err.detail || 'Generation failed', res.status)
   }
   return res.json()
 }
@@ -465,6 +485,7 @@ export async function submitToolUpscale(params: {
   dlss_depth?: string
   dlss_motion?: string
   temporal_upsampling?: string
+  custom_settings?: Record<string, unknown>
   _editor_operation_id?: string
   _client_submission_id?: string
 }): Promise<{ job_id: string }> {
@@ -504,6 +525,7 @@ export async function submitToolRevoice(params: {
   video_path: string
   voice_ref_paths: string[]
   mode?: 'single' | 'two'
+  singing?: boolean
   diffusion_steps?: number
   cfg_rate?: number
   workspace?: string
@@ -1227,6 +1249,17 @@ export interface RecipeLora {
   size_mb?: number
 }
 
+export type RecipeWorkflowStepType =
+  | 'prepare_prompt' | 'configure' | 'verify_requirements' | 'generate' | 'review' | 'iterate'
+
+export interface RecipeWorkflowStep {
+  type: RecipeWorkflowStepType
+  title: string
+  instruction: string
+  setting?: string
+  value?: string | number | boolean | null
+}
+
 export interface RecipeCard {
   id: string
   name: string
@@ -1238,11 +1271,17 @@ export interface RecipeCard {
   nsfw: boolean
   source: 'bundled' | 'user'
   thumbnail_url: string | null
+  preview_url: string | null
 }
 
 export interface Recipe extends RecipeCard {
   loras: RecipeLora[]
   params: Record<string, unknown>
+  requirements: string[]
+  model_guidance: string
+  prompt_guidance: string
+  workflow_guidance: string
+  workflow_steps: RecipeWorkflowStep[]
 }
 
 export async function fetchRecipes(): Promise<{ recipes: RecipeCard[] }> {
@@ -1332,6 +1371,7 @@ export async function updateClipPrompt(pid: string, clipIndex: number, update: {
   image_prompt?: string
   video_prompt?: string
   window_prompts?: string[]
+  shot_reference_cast?: string[] | null
 }): Promise<void> {
   const res = await fetch(`${BASE}/api/v1/director/pipelines/${encodeURIComponent(pid)}/clips/${clipIndex}/prompt`, {
     method: 'PUT',
@@ -2064,6 +2104,14 @@ export async function fetchSystemConfig(): Promise<import('../types').SystemConf
   return getJson(`${BASE}/api/v1/system-config`, 'Failed to fetch system config')
 }
 
+export async function clearTritonCache(): Promise<void> {
+  const response = await fetch(`${BASE}/api/v1/system-config/clear-triton-cache`, { method: 'POST' })
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not clear the Triton cache')
+  }
+}
+
 export async function scanModelFolders(): Promise<{ candidates: import('../types').ModelFolderCandidate[] }> {
   const res = await fetch(`${BASE}/api/v1/model-folders/scan`)
   if (!res.ok) throw new Error('Failed to scan for model folders')
@@ -2552,6 +2600,8 @@ export async function analyzeAudio(params: {
   audio_path: string
   transcribe?: boolean
   extract_vocals?: boolean
+  /** Expected number of singers for Music Video diarization. */
+  expected_singers?: number
   /** Known written lyrics (generated tracks) — seeds Whisper so the
    *  transcription snaps to the real words instead of mishearing
    *  sung vocals. Omit for uploads/unknown tracks. */
@@ -2788,16 +2838,33 @@ export interface CivitAIModelFilter {
   civitai_base: string
   search_query?: string
   default_dir?: string
+  media?: 'video' | 'image' | 'audio'
+  lora?: boolean
+  checkpoint?: boolean
 }
 
-export async function fetchCivitAIModelFilters(): Promise<{ filters: CivitAIModelFilter[] }> {
-  const res = await fetch(`${BASE}/api/v1/civitai/base-models`)
+export interface CivitAIModelContext {
+  model_type: string
+  architecture: string
+  name: string
+  lora_bases: string[]
+  checkpoint_bases: string[]
+}
+
+export async function fetchCivitAIModelFilters(modelType?: string): Promise<{
+  filters: CivitAIModelFilter[]
+  context?: CivitAIModelContext
+}> {
+  const query = modelType ? `?model_type=${encodeURIComponent(modelType)}` : ''
+  const res = await fetch(`${BASE}/api/v1/civitai/base-models${query}`)
   if (!res.ok) throw new Error('Failed to fetch model filters')
   return res.json()
 }
 
 export interface CheckpointArchitecture {
   architecture: string
+  target_id?: string
+  allow_auto_quantize?: boolean
   name: string
   family: string
   template_model_type: string
@@ -2881,7 +2948,7 @@ export async function checkCheckpointUpdates(force = false): Promise<{ checked: 
 export async function searchCivitAI(params: {
   query?: string; sort?: string; period?: string
   nsfw?: boolean; types?: string; baseModels?: string
-  limit?: number; cursor?: string
+  limit?: number; cursor?: string; compatible_model?: string
 }): Promise<import('../types').CivitAISearchResult> {
   const qs = new URLSearchParams()
   if (params.query) qs.set('query', params.query)
@@ -2890,6 +2957,7 @@ export async function searchCivitAI(params: {
   if (params.nsfw != null) qs.set('nsfw', String(params.nsfw))
   if (params.types) qs.set('types', params.types)
   if (params.baseModels) qs.set('baseModels', params.baseModels)
+  if (params.compatible_model) qs.set('compatible_model', params.compatible_model)
   if (params.limit) qs.set('limit', String(params.limit))
   if (params.cursor) qs.set('cursor', params.cursor)
   const res = await fetch(`${BASE}/api/v1/civitai/search?${qs}`)
@@ -2925,7 +2993,7 @@ export async function startCivitAIDownload(params: {
   // Checkpoint imports: kind='checkpoint' routes the file into ckpts/ and
   // registers a finetune for target_architecture instead of saving a LoRA.
   // auto_quantize=true sets the finetune to load-time int8 (mmgp).
-  kind?: string; target_architecture?: string; auto_quantize?: boolean
+  kind?: string; target_architecture?: string; target_id?: string; auto_quantize?: boolean
   file_id?: number; h3_sampling_profile?: string; h3_native_workflow?: string; h3_qkv_layout?: string
 }): Promise<{ download_id: string }> {
   const res = await fetch(`${BASE}/api/v1/civitai/download`, {

@@ -2,6 +2,8 @@
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
@@ -28,6 +30,20 @@ class FlashVSRSelections(unittest.TestCase):
     def test_unknown_version_is_not_silently_treated_as_plus(self):
         with self.assertRaisesRegex(ValueError, "Unknown spatial"):
             validate_methods(spatial="flashvsrplus99", check_runtime=False)
+
+    def test_sparsegp_falls_back_when_its_triton_driver_cannot_initialize(self):
+        from postprocessing.flashvsr import attention_backend as backends
+
+        sparsegp = SimpleNamespace(backend_for=lambda _device: "triton", block_sparse_sage2_attn_cuda=object())
+        fallback = (object(), "SpargeAttn", None)
+        with (
+            patch.dict(sys.modules, {"sparsegp": sparsegp}),
+            patch.object(backends.torch.cuda, "current_device", return_value=0),
+            patch.object(backends, "_initialize_triton_driver", side_effect=RuntimeError("missing compiler")),
+            patch.object(backends, "_backend_requirement_status", return_value=fallback) as resolve,
+        ):
+            self.assertEqual(backends._sparse_attention_requirement_status("sparsegp"), fallback)
+            resolve.assert_called_once_with("sparge")
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import symtable
 import sys
 import tempfile
 import unittest
@@ -20,29 +21,15 @@ FFPROBE = shutil.which("ffprobe")
 
 
 def _load_video_encoding_helper():
-    source_path = APP / "services" / "video_encoding.py"
-    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
-    names = {"get_imageio_codec_params", "get_video_encoding"}
-    nodes = [
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in names
-    ]
-    namespace = {}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source_path), "exec"), namespace)
-    return namespace["get_video_encoding"]
+    from services.video_encoding import get_video_encoding
+
+    return get_video_encoding
 
 
 def _load_imageio_codec_params():
-    source_path = APP / "services" / "video_encoding.py"
-    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
-    function = next(
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "get_imageio_codec_params"
-    )
-    namespace = {}
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(source_path), "exec"), namespace)
-    return namespace["get_imageio_codec_params"]
+    from services.video_encoding import get_imageio_codec_params
+
+    return get_imageio_codec_params
 
 
 def _load_native_codec_params():
@@ -83,6 +70,45 @@ class VideoEncodingCommandTests(unittest.TestCase):
         app_path = str(APP)
         if app_path not in sys.path:
             sys.path.insert(0, app_path)
+
+    def test_opt_in_nvenc_uses_probed_encoder_or_software(self):
+        from services import video_encoding
+
+        for requested, software in (("h264_nvenc", "libx264"), ("hevc_nvenc", "libx265")):
+            for supported, encoder in ((True, requested), (False, software)):
+                with mock.patch.object(video_encoding, "ffmpeg_encoder_available", return_value=supported) as probe:
+                    result = video_encoding.get_video_encoding(requested, "mkv", ffmpeg_bin="test-ffmpeg")
+                    self.assertEqual(result["ffmpeg_args"][:2], ["-c:v", encoder])
+                    self.assertEqual(result["extension"], ".mkv")
+                    probe.assert_called_once_with("test-ffmpeg", requested)
+
+    def test_native_nvenc_failure_retries_software_before_publish(self):
+        from shared.utils import audio_video
+
+        with tempfile.TemporaryDirectory() as work:
+            output = Path(work, "output.mp4")
+            encoders = []
+
+            def open_writer(path, *, codec, **_options):
+                self.assertFalse(output.exists())
+                encoders.append(codec)
+                writer = mock.Mock()
+                writer.close.side_effect = lambda: Path(path).write_bytes(
+                    b"" if codec == "h264_nvenc" else b"encoded",
+                )
+                return writer
+
+            with (
+                mock.patch.object(audio_video.imageio, "get_writer", side_effect=open_writer),
+                mock.patch.object(audio_video, "_get_codec_params", side_effect=[
+                    {"codec": "h264_nvenc"}, {"codec": "libx264"},
+                ]),
+            ):
+                result = audio_video.save_video([], str(output), codec_type="h264_nvenc")
+            self.assertEqual(result, str(output))
+            self.assertEqual(encoders, ["h264_nvenc", "libx264"])
+            self.assertEqual(output.read_bytes(), b"encoded")
+            self.assertEqual(list(Path(work).iterdir()), [output])
 
     def test_encoding_helper_matches_native_codec_and_container_choices(self):
         get_video_encoding = _load_video_encoding_helper()
@@ -265,6 +291,177 @@ class VideoEncodingCommandTests(unittest.TestCase):
                         check=True,
                         timeout=30,
                     )
+
+    @unittest.skipUnless(FFMPEG and FFPROBE, "ffmpeg and ffprobe are required")
+    def test_mixed_clip_dimensions_and_sample_aspect_join_with_soundtrack(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            clip_specs = (
+                ("red", 96, 54, "1/1"),
+                ("blue", 160, 90, "1/1"),
+                ("green", 128, 72, "1/1"),
+                ("yellow", 64, 96, "1/1"),
+                # The source pixels are 4:3, but its 2:1 SAR makes the
+                # displayed image 8:3. Re-join should preserve that shape.
+                ("magenta", 64, 48, "2/1"),
+            )
+            clip_paths = []
+            for index, (color, width, height, sar) in enumerate(clip_specs):
+                clip_path = Path(temp_dir) / f"clip{index}.mp4"
+                subprocess.run(
+                    [
+                        FFMPEG, "-y", "-f", "lavfi", "-i",
+                        f"color=c={color}:s={width}x{height}:r=4:d=0.5",
+                        "-vf", f"setsar={sar}", "-frames:v", "2", "-an",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        str(clip_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=30,
+                )
+                clip_paths.append(str(clip_path))
+
+            soundtrack = Path(temp_dir) / "soundtrack.wav"
+            subprocess.run(
+                [
+                    FFMPEG, "-y", "-f", "lavfi", "-i",
+                    "sine=frequency=440:sample_rate=44100:duration=2.5",
+                    "-c:a", "pcm_s16le", str(soundtrack),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+
+            output_path = Path(temp_dir) / "joined.mp4"
+            concatenate = _load_concat_function({})
+            with mock.patch.dict(
+                os.environ,
+                {"FFMPEG_BINARY": FFMPEG, "FFPROBE_BINARY": FFPROBE},
+            ):
+                self.assertTrue(
+                    concatenate(clip_paths, str(output_path), str(soundtrack))
+                )
+
+            probe = subprocess.run(
+                [
+                    FFPROBE, "-v", "error", "-count_frames", "-show_streams",
+                    "-show_entries",
+                    "stream=codec_type,width,height,sample_aspect_ratio,nb_read_frames",
+                    "-of", "json", str(output_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            streams = json.loads(probe.stdout)["streams"]
+            video = next(stream for stream in streams if stream["codec_type"] == "video")
+            self.assertEqual((video["width"], video["height"]), (160, 90))
+            self.assertEqual(video["sample_aspect_ratio"], "1:1")
+            self.assertEqual(int(video["nb_read_frames"]), 10)
+            self.assertTrue(any(stream["codec_type"] == "audio" for stream in streams))
+
+            last_frame = subprocess.run(
+                [
+                    FFMPEG, "-v", "error", "-i", str(output_path),
+                    "-vf", r"select=eq(n\,9)", "-vsync", "0", "-frames:v", "1",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+                ],
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(last_frame.returncode, 0, last_frame.stderr.decode(errors="replace"))
+            frame = last_frame.stdout
+            self.assertEqual(len(frame), 160 * 90 * 3)
+
+            def pixel(x, y):
+                offset = (y * 160 + x) * 3
+                return tuple(frame[offset:offset + 3])
+
+            self.assertLess(max(pixel(80, 10)), 30, "wide source should have top letterboxing")
+            red, green, blue = pixel(80, 45)
+            self.assertGreater(red, 150)
+            self.assertLess(green, 100)
+            self.assertGreater(blue, 100)
+
+
+@unittest.skipUnless(FFMPEG and FFPROBE, "requires FFmpeg")
+class SoundtrackConversionTests(unittest.TestCase):
+    def test_converted_song_preserves_exact_source_samples(self):
+        import soundfile as sf
+        import numpy as np
+
+        path = APP / "postprocessing" / "voice_clone.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        func = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == "_save_converted_song")
+        namespace = {"subprocess": subprocess}
+        exec(compile(ast.Module(body=[func], type_ignores=[]), str(path), "exec"), namespace)
+        with tempfile.TemporaryDirectory() as work:
+            source, converted, output = (Path(work) / (name + ".wav") for name in ("source", "converted", "output"))
+            sf.write(source, np.zeros((23456, 2)), 44_100)
+            sf.write(converted, np.zeros((7500, 2)), 24_000)
+            self.assertTrue(namespace["_save_converted_song"](source, str(converted), output))
+            self.assertEqual(sf.info(output).frames, 23456)
+            self.assertEqual(sf.info(output).samplerate, 44_100)
+            self.assertEqual(sf.info(output).channels, 2)
+
+    def test_stereo_instrumental_stays_stereo_after_vocal_remix(self):
+        import numpy as np
+        import soundfile as sf
+        from postprocessing.voice_clone import _remix_vocals_with_background
+
+        with tempfile.TemporaryDirectory() as work:
+            vocals, backing, output = (Path(work) / (name + ".wav") for name in ("vocals", "backing", "output"))
+            sf.write(vocals, np.full(128, 0.25), 24_000, subtype="FLOAT")
+            sf.write(backing, np.tile([0.125, -0.125], (128, 1)), 24_000, subtype="FLOAT")
+            _remix_vocals_with_background(vocals, backing, output, preserve_layout=True)
+            audio, _ = sf.read(output)
+            np.testing.assert_allclose(audio, np.tile([0.375, 0.125], (128, 1)))
+
+
+@unittest.skipUnless(FFMPEG and FFPROBE, "requires FFmpeg")
+class WindowVideoWriterTests(unittest.TestCase):
+    def test_generation_uses_module_shutil_for_ffmpeg_detection(self):
+        path = APP / "wgp.py"
+        symbols = symtable.symtable(path.read_text(encoding="utf-8"), str(path), "exec")
+        generate = next(table for table in symbols.get_children() if table.get_name() == "generate_video")
+        self.assertTrue(symbols.lookup("shutil").is_imported())
+        self.assertTrue(generate.lookup("shutil").is_global())
+
+    def test_cumulative_output_uses_every_window_without_reencoding_prior_frames(self):
+        from shared.utils.window_video_writer import WindowVideoWriter
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            writer = WindowVideoWriter(fps=24, directory=work, ffmpeg=FFMPEG)
+            encodes = []
+
+            def encode(frames, filename):
+                encodes.append(filename)
+                subprocess.run([
+                    FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=96x64:r=24",
+                    "-frames:v", str(frames.shape[1]), "-c:v", "libx264", "-pix_fmt", "yuv420p", filename,
+                ], capture_output=True, check=True, timeout=30)
+
+            for index, count in enumerate((7, 11, 9), 1):
+                writer.append(SimpleNamespace(shape=(3, count, 64, 96)), encode=encode)
+                writer.write_video(str(root / f"output-{index}.mp4"))
+            writer.close()
+            self.assertEqual(len(encodes), 3)
+            self.assertFalse(writer.root.exists())
+            probe = subprocess.run([
+                FFPROBE, "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=nb_frames,r_frame_rate", "-of", "json",
+                str(root / "output-3.mp4"),
+            ], capture_output=True, check=True, timeout=30)
+            stream = json.loads(probe.stdout)["streams"][0]
+            self.assertEqual(int(stream["nb_frames"]), 27)
+            self.assertEqual(stream["r_frame_rate"], "24/1")
 
 
 if __name__ == "__main__":

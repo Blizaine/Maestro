@@ -356,6 +356,21 @@ export function MiniMaxH3Optimizations() {
               </div>
             )}
 
+            {modelOptions?.sol_attention && !pikaFlex && (
+              <label className="flex cursor-pointer items-center gap-2.5 px-3 py-2 text-[11px] text-text-primary">
+                <input
+                  type="checkbox"
+                  className="accent-accent-blue"
+                  checked={params.override_attention === 'sol3'}
+                  onChange={event => setParam('override_attention', event.target.checked ? 'sol3' : '')}
+                />
+                <span>
+                  Sol3 · Experimental
+                  <span className="block text-[9px] text-text-muted">Uses SparseGP when available</span>
+                </span>
+              </label>
+            )}
+
             {modelOptions?.sla_attention && (
               <div className={`flex items-center gap-2 px-3 py-2 transition-colors ${
                 slaEnabled ? 'bg-accent-blue/10' : ''

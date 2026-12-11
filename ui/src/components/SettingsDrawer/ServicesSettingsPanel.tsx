@@ -227,6 +227,8 @@ export function ServicesSettingsPanel() {
   const isRemote = provider === 'remote'
   const isOpenAI = provider === 'openai'
   const isLocal = provider === 'local'
+  const writerUsesCuda = isLocal && llmModels.some(model => model.id === servicesConfig.llm_model_id && model.cuda_only)
+  const enhancerUsesCuda = llmModels.some(model => model.id === servicesConfig.enhance_llm_model_id && model.cuda_only)
   const mtpWriters = llmModels.filter(model => model.supports_mtp
     && (model.id === servicesConfig.llm_model_id || model.id === servicesConfig.enhance_llm_model_id))
   const supportsMtp = mtpWriters.length > 0
@@ -288,16 +290,15 @@ export function ServicesSettingsPanel() {
           </label>
           <select
             value={provider}
-            onChange={e => {
+            onChange={async e => {
               const newProvider = e.target.value
               const updates: Record<string, unknown> = { llm_provider: newProvider }
               // Auto-disable NSFW when switching to a public provider
               if (PUBLIC_PROVIDERS.has(newProvider) && servicesConfig.nsfw_mode) {
                 updates.nsfw_mode = false
               }
-              updateConfig(updates)
-              // Refresh model list for new provider
-              setTimeout(() => loadLlmModels(), 500)
+              await updateConfig(updates)
+              await loadLlmModels()
             }}
             className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
           >
@@ -317,8 +318,10 @@ export function ServicesSettingsPanel() {
               </label>
               <input
                 type="text"
-                value={servicesConfig.llm_remote_url}
-                onChange={e => updateConfig({ llm_remote_url: e.target.value })}
+                value={isOpenAI ? servicesConfig.llm_openai_base_url || '' : servicesConfig.llm_remote_url}
+                onChange={e => updateConfig(isOpenAI
+                  ? { llm_openai_base_url: e.target.value }
+                  : { llm_remote_url: e.target.value })}
                 placeholder={isRemote ? 'http://192.168.1.100:1234' : 'https://api.openai.com'}
                 className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
               />
@@ -370,6 +373,10 @@ export function ServicesSettingsPanel() {
             onChange={e => updateConfig({ llm_model_id: e.target.value })}
             className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
           >
+            <option value="" disabled>Choose an LLM model</option>
+            {servicesConfig.llm_model_id && !filteredModels.some(model => model.id === servicesConfig.llm_model_id) && (
+              <option value={servicesConfig.llm_model_id}>{servicesConfig.llm_model_id}</option>
+            )}
             {filteredModels.map(m => (
               <option key={m.id} value={m.id}>
                 {m.label} ({m.size_hint})
@@ -378,7 +385,9 @@ export function ServicesSettingsPanel() {
           </select>
           {isLocal && (
             <p className="text-[10px] text-text-muted mt-1">
-              Larger models produce more creative scene descriptions but use more RAM
+              {writerUsesCuda
+                ? 'Uses a supported NVIDIA GPU and system RAM. First use downloads the model and its runtime.'
+                : 'Larger models produce more creative scene descriptions but use more RAM'}
             </p>
           )}
         </div>
@@ -388,8 +397,8 @@ export function ServicesSettingsPanel() {
           modelId={servicesConfig.llm_model_id}
         />}
 
-        {/* Device selector (local only) */}
-        {isLocal && (
+        {/* Device selector for local writers with a CPU runtime */}
+        {isLocal && !writerUsesCuda && (
           <div>
             <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1.5 block">
               LLM Device
@@ -428,8 +437,10 @@ export function ServicesSettingsPanel() {
             </label>
             {llmStatus?.loaded && llmStatus.provider === 'local' && (
               <p className="pl-7 text-[10px] text-text-muted" data-testid="llm-mtp-active-state">
-                Loaded writer: MTP {llmStatus.mtp_acceleration ? 'on' : 'off'}.
-                {supportsMtp && (llmStatus.mtp_acceleration === true) !== mtpEnabled ? ' This preference applies when a compatible writer next loads.' : ''}
+                {llmStatus.runtime === 'wangp'
+                  ? `Loaded writer: ${llmStatus.quantization} · ${Math.round((llmStatus.context_tokens ?? 0) / 1024)}K context · ${llmStatus.speculative_decoding === 'dflash2' ? 'DFlash2' : llmStatus.mtp_acceleration ? 'MTP' : 'No drafts'}${llmStatus.fast_cpu_experts ? ' · Fast CPU experts' : ''}`
+                  : `Loaded writer: MTP ${llmStatus.mtp_acceleration ? 'on' : 'off'}.`}
+                {llmStatus.runtime !== 'wangp' && supportsMtp && (llmStatus.mtp_acceleration === true) !== mtpEnabled ? ' This preference applies when a compatible writer next loads.' : ''}
               </p>
             )}
           </div>
@@ -505,14 +516,16 @@ export function ServicesSettingsPanel() {
             ))}
           </select>
           <p className="text-[10px] text-text-muted mt-1">
-            {servicesConfig.enhance_llm_model_id
-              ? 'Separate LLM for Studio enhancement — lighter/faster than Director.'
+            {enhancerUsesCuda
+              ? 'Uses a supported NVIDIA GPU and system RAM.'
+              : servicesConfig.enhance_llm_model_id
+                ? 'Separate LLM for Studio enhancement.'
               : 'Using the Director LLM for enhancement (may be slower but more capable).'
             }
           </p>
         </div>
 
-        {servicesConfig.enhance_llm_model_id && (
+        {servicesConfig.enhance_llm_model_id && !enhancerUsesCuda && (
           <div>
             <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1.5 block">
               Enhance LLM Device
@@ -680,6 +693,7 @@ export function ServicesSettingsPanel() {
             <option value="auto">Auto (SpargeAttn if installed, else Triton)</option>
             <option value="triton_sparse">Triton Sparse (bundled)</option>
             <option value="sparge">SpargeAttn (best with motion — requires install)</option>
+            <option value="sparsegp">SparseGP (Experimental, Auto fallback)</option>
           </select>
           <p className="text-[10px] text-text-muted mt-1">
             SpargeAttn gives the best quality when there's motion but needs a separate install. Auto uses the bundled Triton kernels otherwise.

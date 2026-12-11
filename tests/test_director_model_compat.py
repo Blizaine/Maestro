@@ -18,6 +18,32 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from services import director_pipeline as pipeline  # noqa: E402
+
+
+def test_director_hyperflow_child_replaces_inherited_sampling_and_preserves_audio():
+    model = {"minimax_h3_hyperflow_flash": True}
+    generator_settings = {
+        "model_type": "minimax_h3_hyperflow_ref2va",
+        "num_inference_steps": 5,
+        "flow_shift": 3,
+        "audio_flow_shift": None,
+        "sample_solver": "res_multistep",
+        "minimax_h3_turbo_mode": True,
+        "audio_guide": "scene.wav",
+    }
+    with patch.object(pipeline, "_wgp", SimpleNamespace(get_model_def=lambda _: model)):
+        pipeline._prepare_director_generation_params(generator_settings)
+        assert generator_settings["num_inference_steps"] == 6
+        generator_settings["num_inference_steps"] = 4
+        pipeline._prepare_director_generation_params(generator_settings)
+    assert generator_settings["num_inference_steps"] == 4
+    assert generator_settings["flow_shift"] == 12.0
+    assert generator_settings["audio_flow_shift"] == 3.0
+    assert generator_settings["sample_solver"] == "euler"
+    assert generator_settings["minimax_h3_turbo_mode"] is False
+    assert generator_settings["audio_guide"] == "scene.wav"
+
+
 from services.director_model_compat import (  # noqa: E402
     assess_director_model,
     director_image_reference_mode,

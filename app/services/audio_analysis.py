@@ -585,7 +585,21 @@ def get_diarizer_pipeline(profile: str = "speech"):
         torch.load = _orig_torch_load
 
 
-def _diarize(audio_path: str, lyrics: List[LyricSegment]) -> List[LyricSegment]:
+def validate_expected_singers(value: object) -> Optional[int]:
+    """Accept Auto or a known singer count for Music Video analysis."""
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 6:
+        raise ValueError("Singer count must be Auto or a whole number from 1 to 6.")
+    return value
+
+
+def _diarize(
+    audio_path: str,
+    lyrics: List[LyricSegment],
+    *,
+    expected_singers: Optional[int] = None,
+) -> List[LyricSegment]:
     """Run pyannote speaker diarization and tag each lyric segment with a speaker.
 
     Uses temporal overlap to assign the dominant speaker to each segment.
@@ -628,11 +642,13 @@ def _diarize(audio_path: str, lyrics: List[LyricSegment]) -> List[LyricSegment]:
             "sample_rate": 16000,
         }
 
-        print("[Diarization] Running speaker diarization...")
-        # Hard cap as a backstop on top of the music profile's clustering:
-        # songs have 1-3 vocalists; anything beyond that is the embedding
-        # model mistaking a register/effect change for a new person.
-        segments = pipe(audio_data, min_speakers=1, max_speakers=3)
+        if expected_singers is None:
+            print("[Diarization] Running speaker diarization in Auto mode...")
+            # Limit false splits caused by singing register and vocal effects.
+            segments = pipe(audio_data, min_speakers=1, max_speakers=3)
+        else:
+            print(f"[Diarization] Running speaker diarization with {expected_singers} expected singer(s)...")
+            segments = pipe(audio_data, num_speakers=expected_singers)
 
         # Build DataFrame of speaker segments
         diarize_df = pd.DataFrame(
@@ -697,6 +713,7 @@ def analyze(
     transcribe: bool = False,
     extract_vocals_for_transcription: bool = True,
     lyrics_hint: Optional[str] = None,
+    expected_singers: Optional[int] = None,
 ) -> dict:
     """Analyze an audio file and return structured results.
 
@@ -706,6 +723,9 @@ def analyze(
     snaps to the real words → tighter lyric→clip timing. Ignored when
     transcribe=False; None (uploads, unknown tracks) keeps the previous
     behavior exactly.
+
+    expected_singers: a known singer count to constrain diarization. Auto
+    keeps the music profile's existing automatic clustering bounds.
 
     Updates the module-level _PROGRESS dict at each phase boundary
     so the frontend can poll /api/v1/audio/analyze/status during the
@@ -718,6 +738,7 @@ def analyze(
     "downloading" vs "loading from cache" — the parenthetical hint
     "first use downloads it" tells the user what to expect).
     """
+    expected_singers = validate_expected_singers(expected_singers)
     if not os.path.isfile(audio_path):
         raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
@@ -795,7 +816,9 @@ def analyze(
                 # _diarize loads pyannote on first call (~100MB cached).
                 _set_progress("loading_diarization_model", "Loading speaker-diarization model (first use downloads ~30MB)")
                 _set_progress("identifying_speakers", "Identifying speakers")
-                result.lyrics = _diarize(audio_path, result.lyrics)
+                result.lyrics = _diarize(
+                    audio_path, result.lyrics, expected_singers=expected_singers,
+                )
                 unload_diarizer()  # Free VRAM immediately
             unload_whisper()  # Free Whisper VRAM before LLM loads
         except ImportError as e:

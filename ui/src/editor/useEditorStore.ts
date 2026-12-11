@@ -2962,7 +2962,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
                 width: fallbackDimensions.width * fallbackUpscaleScale,
                 height: fallbackDimensions.height * fallbackUpscaleScale,
                 fps: editorExportFps(project),
-                codec: options || project.export.format === 'prores4444' ? 'prores4444' : project.export.codec,
+                codec: options || project.export.format === 'prores4444'
+                  ? 'prores4444'
+                  : project.export.format === 'prores422' ? 'prores422' : project.export.codec,
                 format: options?.format || project.export.format || 'mp4',
                 ...(options ? { source_item_ids: options.itemIds } : {}),
                 quality: project.export.quality,
