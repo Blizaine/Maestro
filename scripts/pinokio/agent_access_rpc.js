@@ -109,7 +109,14 @@ async function pinokioEndpoints(pinokioPackage) {
 }
 
 async function getPinokioStatus(pinokioHome, projectRoot) {
-  const ptermPackage = path.join(pinokioHome, "bin", "npm", "node_modules", "pterm");
+  // npm puts global packages in <prefix>/lib/node_modules on Linux/macOS and
+  // in <prefix>/node_modules on Windows.
+  const candidates = [
+    path.join(pinokioHome, "bin", "npm", "lib", "node_modules", "pterm"),
+    path.join(pinokioHome, "bin", "npm", "node_modules", "pterm"),
+  ];
+  const ptermPackage = candidates.find(dir => fs.existsSync(path.join(dir, "endpoint.js")));
+  if (!ptermPackage) throw new Error(`Pinokio pterm package not found in: ${candidates.join(", ")}`);
   const endpoints = await pinokioEndpoints(ptermPackage);
   const status = await getStatus(endpoints.http, path.basename(projectRoot));
   if (!status || typeof status.path !== "string" || canonical(status.path) !== canonical(projectRoot)) {
