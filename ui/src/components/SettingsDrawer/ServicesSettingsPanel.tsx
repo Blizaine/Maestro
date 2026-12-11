@@ -213,6 +213,8 @@ export function ServicesSettingsPanel() {
   const llmModels = useStore(s => s.llmModels)
   const loadLlmModels = useStore(s => s.loadLlmModels)
   const [refreshing, setRefreshing] = useState(false)
+  const [worldsSaving, setWorldsSaving] = useState(false)
+  const [worldsSaveError, setWorldsSaveError] = useState<string | null>(null)
 
   if (servicesConfigLoading && !servicesConfig) {
     return <div className="text-xs text-text-muted py-4 text-center">Loading...</div>
@@ -225,6 +227,8 @@ export function ServicesSettingsPanel() {
   const isRemote = provider === 'remote'
   const isOpenAI = provider === 'openai'
   const isLocal = provider === 'local'
+  const writerUsesCuda = isLocal && llmModels.some(model => model.id === servicesConfig.llm_model_id && model.cuda_only)
+  const enhancerUsesCuda = llmModels.some(model => model.id === servicesConfig.enhance_llm_model_id && model.cuda_only)
   const mtpWriters = llmModels.filter(model => model.supports_mtp
     && (model.id === servicesConfig.llm_model_id || model.id === servicesConfig.enhance_llm_model_id))
   const supportsMtp = mtpWriters.length > 0
@@ -234,6 +238,18 @@ export function ServicesSettingsPanel() {
     setRefreshing(true)
     await loadLlmModels()
     setRefreshing(false)
+  }
+
+  const toggleWorlds = async () => {
+    setWorldsSaving(true)
+    setWorldsSaveError(null)
+    try {
+      await updateConfig({ worlds_enabled: servicesConfig.worlds_enabled !== true }, { throwOnError: true })
+    } catch (error) {
+      setWorldsSaveError(error instanceof Error ? error.message : 'Could not save the Worlds setting.')
+    } finally {
+      setWorldsSaving(false)
+    }
   }
 
   // Filter models by current provider (show local + remote of current provider)
@@ -274,16 +290,15 @@ export function ServicesSettingsPanel() {
           </label>
           <select
             value={provider}
-            onChange={e => {
+            onChange={async e => {
               const newProvider = e.target.value
               const updates: Record<string, unknown> = { llm_provider: newProvider }
               // Auto-disable NSFW when switching to a public provider
               if (PUBLIC_PROVIDERS.has(newProvider) && servicesConfig.nsfw_mode) {
                 updates.nsfw_mode = false
               }
-              updateConfig(updates)
-              // Refresh model list for new provider
-              setTimeout(() => loadLlmModels(), 500)
+              await updateConfig(updates)
+              await loadLlmModels()
             }}
             className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
           >
@@ -303,8 +318,10 @@ export function ServicesSettingsPanel() {
               </label>
               <input
                 type="text"
-                value={servicesConfig.llm_remote_url}
-                onChange={e => updateConfig({ llm_remote_url: e.target.value })}
+                value={isOpenAI ? servicesConfig.llm_openai_base_url || '' : servicesConfig.llm_remote_url}
+                onChange={e => updateConfig(isOpenAI
+                  ? { llm_openai_base_url: e.target.value }
+                  : { llm_remote_url: e.target.value })}
                 placeholder={isRemote ? 'http://192.168.1.100:1234' : 'https://api.openai.com'}
                 className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
               />
@@ -356,6 +373,10 @@ export function ServicesSettingsPanel() {
             onChange={e => updateConfig({ llm_model_id: e.target.value })}
             className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
           >
+            <option value="" disabled>Choose an LLM model</option>
+            {servicesConfig.llm_model_id && !filteredModels.some(model => model.id === servicesConfig.llm_model_id) && (
+              <option value={servicesConfig.llm_model_id}>{servicesConfig.llm_model_id}</option>
+            )}
             {filteredModels.map(m => (
               <option key={m.id} value={m.id}>
                 {m.label} ({m.size_hint})
@@ -364,7 +385,9 @@ export function ServicesSettingsPanel() {
           </select>
           {isLocal && (
             <p className="text-[10px] text-text-muted mt-1">
-              Larger models produce more creative scene descriptions but use more RAM
+              {writerUsesCuda
+                ? 'Uses a supported NVIDIA GPU and system RAM. First use downloads the model and its runtime.'
+                : 'Larger models produce more creative scene descriptions but use more RAM'}
             </p>
           )}
         </div>
@@ -374,8 +397,8 @@ export function ServicesSettingsPanel() {
           modelId={servicesConfig.llm_model_id}
         />}
 
-        {/* Device selector (local only) */}
-        {isLocal && (
+        {/* Device selector for local writers with a CPU runtime */}
+        {isLocal && !writerUsesCuda && (
           <div>
             <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1.5 block">
               LLM Device
@@ -414,8 +437,10 @@ export function ServicesSettingsPanel() {
             </label>
             {llmStatus?.loaded && llmStatus.provider === 'local' && (
               <p className="pl-7 text-[10px] text-text-muted" data-testid="llm-mtp-active-state">
-                Loaded writer: MTP {llmStatus.mtp_acceleration ? 'on' : 'off'}.
-                {supportsMtp && (llmStatus.mtp_acceleration === true) !== mtpEnabled ? ' This preference applies when a compatible writer next loads.' : ''}
+                {llmStatus.runtime === 'wangp'
+                  ? `Loaded writer: ${llmStatus.quantization} · ${Math.round((llmStatus.context_tokens ?? 0) / 1024)}K context · ${llmStatus.speculative_decoding === 'dflash2' ? 'DFlash2' : llmStatus.mtp_acceleration ? 'MTP' : 'No drafts'}${llmStatus.fast_cpu_experts ? ' · Fast CPU experts' : ''}`
+                  : `Loaded writer: MTP ${llmStatus.mtp_acceleration ? 'on' : 'off'}.`}
+                {llmStatus.runtime !== 'wangp' && supportsMtp && (llmStatus.mtp_acceleration === true) !== mtpEnabled ? ' This preference applies when a compatible writer next loads.' : ''}
               </p>
             )}
           </div>
@@ -491,14 +516,16 @@ export function ServicesSettingsPanel() {
             ))}
           </select>
           <p className="text-[10px] text-text-muted mt-1">
-            {servicesConfig.enhance_llm_model_id
-              ? 'Separate LLM for Studio enhancement — lighter/faster than Director.'
+            {enhancerUsesCuda
+              ? 'Uses a supported NVIDIA GPU and system RAM.'
+              : servicesConfig.enhance_llm_model_id
+                ? 'Separate LLM for Studio enhancement.'
               : 'Using the Director LLM for enhancement (may be slower but more capable).'
             }
           </p>
         </div>
 
-        {servicesConfig.enhance_llm_model_id && (
+        {servicesConfig.enhance_llm_model_id && !enhancerUsesCuda && (
           <div>
             <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1.5 block">
               Enhance LLM Device
@@ -615,7 +642,7 @@ export function ServicesSettingsPanel() {
       <div className="space-y-3">
         <h3 className="text-[11px] text-text-secondary uppercase tracking-wider font-medium">FlashVSR Upscaling</h3>
         <p className="text-[10px] text-text-muted -mt-1">
-          DiT super-resolution. Pick it per generation in Post Processing → Spatial Upsampling. First use downloads ~4 GB of weights.
+          Choose FlashVSR v1.1 or FlashVSR+ Turbo in Post Processing, Tools, or Editor export. Saved selections keep their model version. Weights download on first use.
         </p>
 
         <div>
@@ -652,7 +679,7 @@ export function ServicesSettingsPanel() {
             onChange={e => updateConfig({ flashvsr_topk_ratio: parseFloat(e.target.value) })}
           />
           <p className="text-[10px] text-text-muted mt-1">
-            Higher computes more attention → better motion fidelity, slower. 0 = sparsest (fastest).
+            v1.1 attention density: higher computes more attention and is slower. Plus Turbo uses its own fixed hybrid attention recipe.
           </p>
         </div>
 
@@ -666,6 +693,7 @@ export function ServicesSettingsPanel() {
             <option value="auto">Auto (SpargeAttn if installed, else Triton)</option>
             <option value="triton_sparse">Triton Sparse (bundled)</option>
             <option value="sparge">SpargeAttn (best with motion — requires install)</option>
+            <option value="sparsegp">SparseGP (Experimental, Auto fallback)</option>
           </select>
           <p className="text-[10px] text-text-muted mt-1">
             SpargeAttn gives the best quality when there's motion but needs a separate install. Auto uses the bundled Triton kernels otherwise.
@@ -741,6 +769,33 @@ export function ServicesSettingsPanel() {
         <h3 className="text-[11px] text-text-secondary uppercase tracking-wider font-medium mb-3">
           Beta Features
         </h3>
+        <div className="mb-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex-1">
+              <div id="worlds-mode-label" className="text-sm text-text-primary">Worlds mode (Experimental)</div>
+              <p id="worlds-mode-description" className="text-[10px] text-text-muted mt-0.5 leading-relaxed">
+                Show Worlds under Video → Create for world generation and exploration. Off by default.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-labelledby="worlds-mode-label"
+              aria-describedby="worlds-mode-description"
+              aria-checked={servicesConfig.worlds_enabled === true}
+              disabled={worldsSaving}
+              onClick={() => void toggleWorlds()}
+              className={`w-9 h-5 rounded-full transition-colors relative shrink-0 disabled:opacity-50 ${
+                servicesConfig.worlds_enabled === true ? 'bg-accent-blue' : 'bg-bg-tertiary border border-border'
+              }`}
+            >
+              <span className={`absolute top-0.5 left-0 w-4 h-4 rounded-full bg-white border border-border shadow transition-transform ${
+                servicesConfig.worlds_enabled === true ? 'translate-x-4' : 'translate-x-0.5'
+              }`} />
+            </button>
+          </div>
+          {worldsSaveError && <p role="alert" className="text-xs text-red-400 mt-2">{worldsSaveError}</p>}
+        </div>
         <label className="flex items-center justify-between cursor-pointer group">
           <div className="flex-1 mr-3">
             <div className="text-sm text-text-primary">

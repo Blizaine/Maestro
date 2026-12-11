@@ -1,16 +1,20 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { X, Film, ArrowRight } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import * as api from '../../api/client'
 import { GalleryInput } from '../shared/GalleryInput'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import { loadMediaInput } from '../../lib/mediaInput'
 
-function ClipDropZone({ label, file, url, duration, onUpload, onClear }: {
+function ClipDropZone({ label, file, url, duration, onUpload, importLabel, onImport, onClear }: {
   label: string
   file: File | null
   url: string
   duration: number
   onUpload: (file: File) => void
+  importLabel: string
+  onImport: (asset: WebMediaAsset) => void | boolean | Promise<void | boolean>
   onClear: () => void
 }) {
   const fileRef = useRef<HTMLInputElement>(null)
@@ -23,40 +27,46 @@ function ClipDropZone({ label, file, url, duration, onUpload, onClear }: {
 
   if (file) {
     return (
-      <div className="relative rounded-lg overflow-hidden border border-border flex-1">
-        {file.type.startsWith('video/')
-          ? <video src={url} className="w-full h-16 object-cover" muted />
-          : <img src={url} className="w-full h-16 object-cover" alt="" />
-        }
-        <button
-          onClick={onClear}
-          className="absolute top-0.5 right-0.5 p-0.5 rounded-full bg-black/60 text-white hover:bg-red-600 transition-colors"
-        >
-          <X size={10} />
-        </button>
-        <div className="absolute bottom-0.5 left-0.5 text-[8px] bg-black/60 text-white px-1 py-0.5 rounded">
-          {label}{duration > 0 ? ` ${duration.toFixed(1)}s` : ''}
+      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <div className="relative min-w-0 flex-1 overflow-hidden rounded-lg border border-border">
+          {file.type.startsWith('video/')
+            ? <video src={url} className="w-full h-16 object-cover" muted />
+            : <img src={url} className="w-full h-16 object-cover" alt="" />
+          }
+          <button
+            onClick={onClear}
+            className="absolute top-0.5 right-0.5 p-0.5 rounded-full bg-black/60 text-white hover:bg-red-600 transition-colors"
+          >
+            <X size={10} />
+          </button>
+          <div className="absolute bottom-0.5 left-0.5 text-[8px] bg-black/60 text-white px-1 py-0.5 rounded">
+            {label}{duration > 0 ? ` ${duration.toFixed(1)}s` : ''}
+          </div>
         </div>
+        <MediaUrlImportButton label={importLabel} kind="video" onAsset={onImport} />
       </div>
     )
   }
 
   return (
-    <div
-      onDragOver={e => e.preventDefault()}
-      onDrop={handleDrop}
-      onClick={() => fileRef.current?.click()}
-      className="flex-1 border-2 border-dashed border-border rounded-lg p-3 text-center cursor-pointer hover:border-accent-blue transition-colors"
-    >
-      <Film size={14} className="mx-auto mb-1 text-text-muted" />
-      <p className="text-[10px] text-text-secondary">{label}</p>
-      <input
-        ref={fileRef}
-        type="file"
-        accept="video/*,image/*"
-        className="hidden"
-        onChange={e => { const f = e.target.files?.[0]; if (f) onUpload(f) }}
-      />
+    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      <div
+        onDragOver={e => e.preventDefault()}
+        onDrop={handleDrop}
+        onClick={() => fileRef.current?.click()}
+        className="min-w-0 flex-1 cursor-pointer rounded-lg border-2 border-dashed border-border p-3 text-center transition-colors hover:border-accent-blue"
+      >
+        <Film size={14} className="mx-auto mb-1 text-text-muted" />
+        <p className="text-[10px] text-text-secondary">{label}</p>
+        <input
+          ref={fileRef}
+          type="file"
+          accept="video/*,image/*"
+          className="hidden"
+          onChange={e => { const f = e.target.files?.[0]; if (f) onUpload(f) }}
+        />
+      </div>
+      <MediaUrlImportButton label={importLabel} kind="video" onAsset={onImport} />
     </div>
   )
 }
@@ -95,13 +105,20 @@ export function BlendControls() {
 
   const [error, setError] = useState<string | null>(null)
 
-  const uploadClip = useCallback(async (file: File, target: 'A' | 'B') => {
+  const uploadClip = useCallback(async (media: File | WebMediaAsset, target: 'A' | 'B') => {
     setError(null)
     try {
-      const result = await api.uploadImage(file)
-      const { url, duration } = await loadMediaInput(file)
-      if (target === 'A') setBlendClipA(file, result.path, url, duration)
-      else setBlendClipB(file, result.path, url, duration)
+      if (media instanceof File) {
+        const result = await api.uploadImage(media)
+        const { url, duration } = await loadMediaInput(media)
+        if (target === 'A') setBlendClipA(media, result.path, url, duration)
+        else setBlendClipB(media, result.path, url, duration)
+      } else {
+        const source = webMediaSource(media)
+        const file = new File([], source.filename, { type: 'video/mp4' })
+        if (target === 'A') setBlendClipA(file, source.path, source.url, source.duration_seconds)
+        else setBlendClipB(file, source.path, source.url, source.duration_seconds)
+      }
     } catch {
       setError('Failed to upload')
       return false
@@ -153,6 +170,8 @@ export function BlendControls() {
           url={blendClipAUrl}
           duration={blendClipADuration}
           onUpload={f => uploadClip(f, 'A')}
+          importLabel="Blend clip A"
+          onImport={asset => uploadClip(asset, 'A')}
           onClear={clearBlendClipA}
         />
         <ArrowRight size={16} className="text-text-muted shrink-0" />
@@ -162,6 +181,8 @@ export function BlendControls() {
           url={blendClipBUrl}
           duration={blendClipBDuration}
           onUpload={f => uploadClip(f, 'B')}
+          importLabel="Blend clip B"
+          onImport={asset => uploadClip(asset, 'B')}
           onClear={clearBlendClipB}
         />
       </div>

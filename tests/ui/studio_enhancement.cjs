@@ -5,9 +5,22 @@ const screenshotPath = name => path.resolve(__dirname, '../../.codex-tmp/sidebar
 
 async function assertExplicitEnhancement(page, sidebar, requests, llmRequests) {
   const prompt = sidebar.getByRole('textbox', {name: 'Generation prompt'});
-  const main = sidebar.getByRole('button', {name: 'Enhance prompt', exact: true});
-  const choices = sidebar.getByRole('button', {name: 'Prompt enhancement options'});
+  const promptTools = sidebar.getByRole('group', {name: 'Prompt controls', exact: true});
+  const main = promptTools.getByRole('button', {name: 'Enhance prompt', exact: true});
+  const choices = promptTools.getByRole('button', {name: 'Prompt enhancement options'});
+  const badge = sidebar.locator('.studio-prompt-field > button[aria-label="Remove Enhance on generation"]');
   const isArmed = () => page.evaluate(() => window.shouldEnhanceOnGeneration(window.store.getState()));
+  const assertPromptBadge = async () => {
+    await badge.waitFor();
+    assert.deepEqual(await page.evaluate(() => {
+      const field = document.querySelector('.studio-prompt-field');
+      const prompt = field?.querySelector('textarea[aria-label="Generation prompt"]');
+      const badge = field?.querySelector(':scope > button[aria-label="Remove Enhance on generation"]');
+      const footer = document.querySelector('[data-studio-footer]');
+      return {insidePromptField: !!field && !!prompt && !!badge && badge.parentElement === prompt.parentElement,
+        outsideFooter: !!badge && !!footer && !footer.contains(badge)};
+    }), {insidePromptField: true, outsideFooter: true}, 'Enabled enhancement has a removable badge attached to the prompt');
+  };
   const enhance = async (fromMenu = false) => {
     const style = await page.evaluate(() => String(window.store.getState().modelOptions?.architecture || '').startsWith('minimax_h3') ? 'adaptive' : 'faithful');
     const before = llmRequests.length;
@@ -34,6 +47,26 @@ async function assertExplicitEnhancement(page, sidebar, requests, llmRequests) {
       if (args[1] === 'video' && args[2] === 'frames') s.setParam('image_start', '/uploads/frame.png');
     }, [id, mode, workflow]);
     await page.waitForTimeout(150);
+  };
+  const deferNextImageEnhancement = async (fail = false) => {
+    let release;
+    let markStarted;
+    const started = new Promise(resolve => {markStarted = resolve});
+    await page.route('**/api/v1/llm/enhance-prompt', async route => {
+      const body = route.request().postDataJSON();
+      llmRequests.push({endpoint: '/api/v1/llm/enhance-prompt', ...body});
+      const response = new Promise(resolve => {release = resolve});
+      markStarted();
+      await response;
+      if (fail) return route.fulfill({status: 503, contentType: 'application/json',
+        body: JSON.stringify({detail: 'Stale writer failure', draft_history_id: 'stale-image-draft'})});
+      return route.fulfill({json: {original: body.prompt, enhanced: 'Stale image rewrite.', draft_history_id: 'stale-image-draft'}});
+    });
+    return {
+      started,
+      release: () => release(),
+      remove: () => page.unroute('**/api/v1/llm/enhance-prompt'),
+    };
   };
 
   // Single-pass text is used verbatim by both submission actions, even with
@@ -82,6 +115,62 @@ async function assertExplicitEnhancement(page, sidebar, requests, llmRequests) {
       }, provenance);
       await page.evaluate(() => window.store.getState().startGeneration('queue'));
       assert.equal(requests.at(-1)._prompt_enhancement, undefined, 'Recipe/default replacements cannot attach a stale source');
+    }
+  }
+
+  // Image enhancement provenance is model-specific. Late successes and
+  // failures must not overwrite a revised prompt or a different Studio context.
+  const imageProvenance = {
+    version: 1, state: 'complete', original_prompt: 'The saved source.',
+    enhanced_prompt: 'Keep this image prompt.', draft_history_id: 'previous-image-draft',
+  };
+  for (const scenario of [
+    {change: 'prompt', fail: false},
+    {change: 'model', fail: true},
+    {change: 'workflow', fail: false},
+    {change: 'mode', fail: true},
+  ]) {
+    await reset('flux2_klein_9b', 'image');
+    await prompt.fill('Keep this image prompt.');
+    await page.evaluate(provenance => {
+      const s = window.store.getState();
+      window.store.setState({params: {...s.params, _prompt_enhancement: provenance}});
+    }, imageProvenance);
+    const deferred = await deferNextImageEnhancement(scenario.fail);
+    await page.evaluate(() => {
+      window.pendingImageEnhancement = window.store.getState().enhancePrompt();
+    });
+    await deferred.started;
+
+    if (scenario.change === 'prompt') {
+      await prompt.fill('My newer manual image edit.');
+    } else if (scenario.change === 'model') {
+      await page.evaluate(() => window.store.getState().selectModel('krea2_turbo'));
+      await page.waitForFunction(() => window.store.getState().params.model_type === 'krea2_turbo'
+        && window.store.getState().modelOptions?.model_type === 'krea2_turbo');
+    } else if (scenario.change === 'workflow') {
+      await page.evaluate(() => window.store.getState().setStudioImageWorkflow('inpaint'));
+      await page.waitForFunction(() => window.store.getState().studioImageWorkflow === 'inpaint');
+    } else {
+      await page.evaluate(() => window.store.setState({generationMode: 'video'}));
+    }
+
+    const promptAfterChange = await page.evaluate(() => window.store.getState().params.prompt);
+    deferred.release();
+    await page.evaluate(() => window.pendingImageEnhancement);
+    await deferred.remove();
+    assert.equal(await page.evaluate(() => window.store.getState().params.prompt), promptAfterChange,
+      `${scenario.change}: stale image response preserves the current prompt`);
+    assert.equal(await page.evaluate(() => window.store.getState().isEnhancing), false,
+      `${scenario.change}: stale response releases the Enhance Now state`);
+    assert.equal(await page.evaluate(() => window.store.getState().promptEnhanceError), null,
+      `${scenario.change}: stale failure does not show a false error`);
+    if (scenario.change === 'prompt' || scenario.change === 'model') {
+      assert.equal(await page.evaluate(() => window.store.getState().params._prompt_enhancement), undefined,
+        `${scenario.change}: stale response cannot restore detached image provenance`);
+    } else {
+      assert.deepEqual(await page.evaluate(() => window.store.getState().params._prompt_enhancement), imageProvenance,
+        `${scenario.change}: stale response preserves existing image provenance`);
     }
   }
 
@@ -273,7 +362,7 @@ async function assertExplicitEnhancement(page, sidebar, requests, llmRequests) {
     await page.evaluate(() => window.store.setState({isGenerating: true}));
     await choices.click();
     await page.getByRole('menuitemcheckbox', {name: 'Enhance on generation', exact: true}).click();
-    await sidebar.getByRole('button', {name: 'Remove Enhance on generation'}).waitFor();
+    await assertPromptBadge();
     const calls = llmRequests.length, before = requests.length;
     const accepted = page.waitForResponse(response => response.url().endsWith('/api/v1/generate'));
     await sidebar.getByRole('button', {name: action === 'queue' ? 'Add current Studio settings to the queue' : 'Generate', exact: true}).click();
@@ -297,15 +386,19 @@ async function assertExplicitEnhancement(page, sidebar, requests, llmRequests) {
   assert.equal(await page.evaluate(() => window.store.getState().enhanceOnGeneration), true, 'Failed submission keeps its instruction');
   await page.unroute('**/api/v1/generate');
   await page.setViewportSize({width: 390, height: 720});
-  const badge = sidebar.getByRole('button', {name: 'Remove Enhance on generation'});
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const mobileBadge = badge;
+  await mobileBadge.scrollIntoViewIfNeeded();
   await page.waitForFunction(() => {
-    const rect = document.querySelector('[aria-label="Remove Enhance on generation"]')?.getBoundingClientRect();
-    return rect && rect.x >= 0 && rect.right <= window.innerWidth;
+    const rect = document.querySelector('.studio-prompt-field > [aria-label="Remove Enhance on generation"]')?.getBoundingClientRect();
+    return rect && rect.width > 0 && rect.height > 0 && rect.x >= 0 && rect.right <= window.innerWidth
+      && rect.y >= 0 && rect.bottom <= window.innerHeight;
   });
-  const rect = await badge.boundingBox();
+  await assertPromptBadge();
+  const rect = await mobileBadge.boundingBox();
   assert.ok(rect && rect.x >= 0 && rect.x + rect.width <= 390, 'Armed instruction fits mobile');
   await page.screenshot({path: screenshotPath('mobile-enhance-on-generation.png')});
-  await badge.click();
+  await mobileBadge.click();
   assert.equal(await page.evaluate(() => window.store.getState().enhanceOnGeneration), false);
   await page.setViewportSize({width: 1360, height: 900});
 
@@ -337,7 +430,7 @@ async function assertExplicitEnhancement(page, sidebar, requests, llmRequests) {
   assert.equal(await isArmed(), true);
   const defaultCalls = llmRequests.length;
   for (const action of ['queue', 'now']) {
-    await sidebar.getByRole('button', {name: 'Remove Enhance on generation'}).click();
+    await badge.click();
     assert.equal(await isArmed(), false);
     await page.route('**/api/v1/generate', route => route.fulfill({status: 503, json: {detail: 'Test rejection'}}));
     await page.evaluate(action => window.store.getState().startGeneration(action), action);
@@ -396,7 +489,7 @@ async function assertExplicitEnhancement(page, sidebar, requests, llmRequests) {
   });
   await page.evaluate(() => {window.pendingSubmit = window.store.getState().startGeneration('queue')});
   await pendingSubmission;
-  await sidebar.getByRole('button', {name: 'Remove Enhance on generation'}).click();
+  await badge.click();
   acceptSubmission();
   await page.evaluate(() => window.pendingSubmit);
   assert.equal(await isArmed(), false, 'Late acceptance does not clear a newly chosen skip');

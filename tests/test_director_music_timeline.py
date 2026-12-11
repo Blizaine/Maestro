@@ -10,6 +10,8 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 from services import director_pipeline as pipeline, llm_service
+from services.director_music_timing import music_output_trim
+from services.director_video_strategy import adapt_bounded_timeline
 
 
 H3 = {
@@ -69,6 +71,69 @@ class TestDirectorMusicTimeline(unittest.TestCase):
         plans, timeline = pipeline.prepare_director_timeline(params, self.plans, self.clips)
         self.assert_full_song(timeline, minimum=17, maximum=241, step=8)
         self.assertIs(pipeline.prepare_director_timeline(params, plans, timeline)[1], timeline)
+
+    def test_issue_265_review_and_saved_retry_preserve_soundtrack_cuts(self):
+        # These editorial lengths reproduce the four render counts and failure
+        # in the report after the old review snapped the source cuts down.
+        boundaries = [0, 24, 168, 388, 572]
+        expected_outputs = [24, 144, 220, 184]
+        expected_native = [25, 145, 225, 185]
+        source = [
+            {"start": start / 24, "end": end / 24, "music_timing_version": 1}
+            for start, end in zip(boundaries, boundaries[1:])
+        ]
+        prompts = [{"video_prompt": f"Shot {i}"} for i in range(4)]
+        params = {
+            **self.params,
+            "video_model": "ltx2_25",
+            "video_params": {"resolution": "704x1280"},
+            "director_music_clip_seconds": None,
+            "_director_video_execution_profile": {"effective_max_frames": 241},
+            "seamless": False,
+            "use_lyrics_context": False,
+        }
+        plans, analyzed = pipeline.prepare_director_timeline(params, prompts, source)
+        request = {key: value for key, value in params.items() if key != "pipeline_type"}
+        for skill in ({}, {"skill_type": "music_video"}):
+            with self.subTest(skill=skill):
+                reviewed_plans, reviewed = pipeline.prepare_director_timeline(
+                    {**request, **skill}, plans, analyzed,
+                )
+                self.assertIs(reviewed_plans, plans)
+                self.assertIs(reviewed, analyzed)
+
+        legacy_plans, legacy = adapt_bounded_timeline(
+            plans, analyzed, fps=24, minimum_frames=17, maximum_frames=241,
+            frame_step=8, cover_source_duration=False,
+        )
+        self.assertEqual([clip["duration_frames"] for clip in legacy], [25, 145, 217, 185])
+        with self.assertRaisesRegex(ValueError, "Music output duration must fit"):
+            music_output_trim(legacy[2]["duration_frames"], legacy[2]["output_frames"])
+
+        for retry_only in (False, True):
+            with self.subTest(retry_only=retry_only):
+                repaired_plans, repaired = pipeline.prepare_director_timeline(
+                    params, legacy_plans, legacy, repair_review_only=retry_only,
+                )
+                self.assertEqual([clip["duration_frames"] for clip in repaired], expected_native)
+                self.assertEqual([clip["output_frames"] for clip in repaired], expected_outputs)
+                self.assertEqual([round(24 * clip["start"]) for clip in repaired], boundaries[:-1])
+                self.assertEqual([round(24 * clip["end"]) for clip in repaired], boundaries[1:])
+                self.assertEqual([plan["video_prompt"] for plan in repaired_plans],
+                                 [plan["video_prompt"] for plan in prompts])
+                self.assertEqual(
+                    [music_output_trim(clip["duration_frames"], clip["output_frames"]) for clip in repaired],
+                    [1, 1, 5, 1],
+                )
+                with mock.patch.object(pipeline, "_submit_and_wait", return_value=[]) as submit:
+                    pipeline._run_video_generation(
+                        "issue-265", params, repaired_plans, repaired, [], out_dir=".",
+                    )
+                settings = submit.call_args.args[0]
+                self.assertEqual(settings["per_clip_frames"], expected_native)
+                self.assertEqual(settings["per_clip_output_frames"], expected_outputs)
+                self.assertEqual(settings["video_length"], sum(expected_native))
+                self.assertEqual(settings["audio_guide"], "song.wav")
 
     def test_opening_legacy_long_plan_does_not_shorten_it(self):
         state = {"video_model": "minimax_h3_ref2va", "clips": [{"planned_clip": clip} for clip in self.clips]}

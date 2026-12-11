@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from 'react'
 import { ImagePlus, Loader2, Video, WandSparkles, X } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
 import * as api from '../../api/client'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import { CharacterImagePickerButton } from '../Characters/CharacterImagePicker'
 import { CharacterToolbarItem } from './SidebarPanels'
 import { newViggleCharacter, vigglePreparationKey, viggleSourceReady, viggleTimeline, VIGGLE_SWAP_PROMPT } from '../../lib/viggle'
 import { VideoTimelineSelector } from '../shared/VideoTimelineSelector'
 import { GalleryInput } from '../shared/GalleryInput'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import { characterDisplayName } from '../../lib/characters'
 import type { GenerateParams, ViggleCharacterOptions } from '../../types'
 
@@ -107,11 +109,11 @@ export function ViggleControls() {
     setParam('viggle_character', {...newViggleCharacter(), frame_seconds: timeline.frame, ...character, ...changes})
     clearPrepared()
   }
-  const upload = async (file: File | undefined, kind: 'video' | 'image' | 'audio' | 'character') => {
-    if (!file || locked) return false
+  const upload = async (media: File | WebMediaAsset | undefined, kind: 'video' | 'image' | 'audio' | 'character') => {
+    if (!media || locked) return false
     setBusy(true); setError('')
     try {
-      const result = await api.uploadImage(file)
+      const result = media instanceof File ? await api.uploadImage(media) : webMediaSource(media)
       if (kind === 'video') {
         setParam('video_guide', result.path)
       } else if (kind === 'image') {
@@ -119,7 +121,7 @@ export function ViggleControls() {
         setParam('viggle_character', undefined)
         setParam('_viggle_prepared', undefined)
       } else if (kind === 'character') changeCharacter({reference_path: result.path,
-        reference_url: result.url, character_name: file.name, character_id: undefined, view_id: undefined})
+        reference_url: result.url, character_name: media.name, character_id: undefined, view_id: undefined})
       else setParam('audio_guide', result.path)
     } catch (e) { setError(e instanceof Error ? e.message : 'Upload failed'); return false }
     finally { setBusy(false) }
@@ -191,10 +193,13 @@ export function ViggleControls() {
         }}/></CharacterToolbarItem>
       <p className="text-[11px] leading-relaxed text-text-secondary">Replace a person or object in one frame, then animate that edit through the source video.</p>
       <div className="space-y-2">
-        <div className="flex items-center justify-between text-xs text-text-primary"><span>1 · Control video</span>
-          {source && <button type="button" disabled={locked} aria-label="Remove control video" onClick={() => {
-            setParam('video_guide', undefined)
-          }} className="p-2 text-text-muted"><X size={14} /></button>}
+        <div className="flex items-center justify-between gap-2 text-xs text-text-primary"><span>1 · Control video</span>
+          <div className="flex items-center gap-1">
+            <MediaUrlImportButton label="Animate control video" kind="video" disabled={locked} onAsset={asset => upload(asset, 'video')} />
+            {source && <button type="button" disabled={locked} aria-label="Remove control video" onClick={() => {
+              setParam('video_guide', undefined)
+            }} className="p-2 text-text-muted"><X size={14} /></button>}
+          </div>
         </div>
         {source ? <>
           <VideoTimelineSelector key={source} videoUrl={mediaUrl(source)} duration={timeline.duration}
@@ -301,7 +306,10 @@ export function ViggleControls() {
           className="min-h-10 w-full rounded-xl border border-border bg-bg-tertiary px-3 text-xs text-text-primary">
           <option value="">No input audio</option><option value="K">Use control video audio</option><option value="A">Use custom audio</option>
         </select>
-        {audio === 'A' && input('audio', params.audio_guide ? filename(params.audio_guide) : 'Upload custom audio')}
+        {audio === 'A' && <div className="flex items-center gap-1.5">
+          <div className="min-w-0 flex-1">{input('audio', params.audio_guide ? filename(params.audio_guide) : 'Upload custom audio')}</div>
+          <MediaUrlImportButton label="custom audio track" kind="audio" disabled={locked} onAsset={asset => upload(asset, 'audio')} />
+        </div>}
         <p className="text-[10px] text-text-muted">{audio === ''
           ? 'The default recipe requests silence. Choose the control soundtrack or custom audio to retain sound.'
           : 'Audio guidance is experimental. Use a track synchronized to the original source; the same trim is applied to its audio.'}</p>

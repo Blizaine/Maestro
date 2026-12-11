@@ -65,6 +65,18 @@ def requested_ram_allocator(argv, config_filename):
                 break
     return value or "default"
 
+
+def mmgp_vram_allocator():
+    """Report whether this process successfully activated MMGP's VRAM allocator.
+
+    The startup state changes to ``vmm`` or ``vmm_spill`` only after MMGP's
+    install call succeeds. Consumers such as VAE tiling use this to choose
+    allocator-aware budgets; asking this function never changes startup or
+    allocator configuration.
+    """
+    return _startup_state.get("active") in ("vmm", "vmm_spill")
+
+
 def apply_startup_settings(argv, config_filename):
     global _startup_applied, _vram_debug, _allocator_cli_override, _ram_allocator_cli_override
     if _startup_applied:

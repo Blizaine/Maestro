@@ -89,6 +89,21 @@ def remote_arc_rows(count: int, *, one_based: bool = False, include_event_ids: b
     return rows
 
 
+def ordered_event_arc_fixture() -> tuple[dict, list[dict]]:
+    source_contract = build_music_narrative_contract(
+        "The traveler runs across the field, then climbs onto a horse."
+    )
+    beats = [
+        arc_row(0, "The traveler runs across the field toward the waiting horse."),
+        arc_row(1, "The horse circles a line of trees as the grass bends."),
+        arc_row(2, "The traveler climbs onto the horse and settles onto its back."),
+        arc_row(3, "Horse and traveler cross a meadow toward the ridge."),
+    ]
+    for row in beats:
+        row.pop("source_event_ids")
+    return source_contract, beats
+
+
 class MusicArcTests(unittest.TestCase):
     def test_formatting_text_does_not_exhaust_source_event_budget(self):
         source = (
@@ -103,15 +118,43 @@ class MusicArcTests(unittest.TestCase):
         ], [{}], source_contract)
         self.assertEqual(normalized[0]["source_event_ids"], ["M1"])
 
-    def test_real_actions_are_not_silently_truncated_to_the_outline_budget(self):
+    def test_seventeen_source_actions_fit_fourteen_groups_in_order(self):
         source_contract = build_music_narrative_contract(" ".join(
-            f"The courier opens numbered parcel {index}." for index in range(17)
+            f"The courier opens numbered parcel {index}."
+            for index in range(17)
         ))
         self.assertEqual(len(source_contract["events"]), 17)
-        with self.assertRaisesRegex(ValueError, "exceeds 16 source events"):
-            normalize_music_arc([
-                arc_row(0, "The courier examines the numbered parcels."),
-            ], [{}], source_contract)
+
+        rows = []
+        event_offset = 0
+        expected_allocation = []
+        for group_index in range(14):
+            group_size = 2 if group_index < 3 else 1
+            assigned = source_contract["events"][event_offset:event_offset + group_size]
+            event_offset += group_size
+            expected_allocation.extend(
+                {"event_id": event["event_id"], "clip_index": group_index}
+                for event in assigned
+            )
+            visual_beat = " ".join(
+                f"The courier {event['text']}." for event in assigned
+            )
+            rows.append(arc_row(
+                group_index,
+                visual_beat,
+                source_event_ids=[event["event_id"] for event in assigned],
+            ))
+
+        normalized = normalize_music_arc(rows, [{} for _ in range(14)], source_contract)
+        expected_ids = [event["event_id"] for event in source_contract["events"]]
+        self.assertEqual(
+            [event_id for row in normalized for event_id in row["source_event_ids"]],
+            expected_ids,
+        )
+        self.assertEqual(
+            arc_allocation(normalized),
+            expected_allocation,
+        )
 
     def test_remote_wrappers_and_numbered_rows_cover_fixed_15_and_23_group_timelines(self):
         for count in (15, 23):
@@ -293,11 +336,15 @@ class MusicArcTests(unittest.TestCase):
                 planner._use_lyrics_context = False
                 clips = [{"start": index, "end": index + 1, "label": "verse"} for index in range(count)]
 
-                result = planner._plan_music_arc(clips, "A traveler crosses the country.")
+                result = planner._plan_music_arc(
+                    clips, "A traveler crosses the country.",
+                    reference_rules="SCENE PHOTO: Use the reference venue within each shot.",
+                )
 
                 self.assertEqual(len(calls), 2)
                 self.assertEqual([row["clip_index"] for row in result], list(range(count)))
                 self.assertTrue(all("fixed and exhaustive" in call["prompt"] for call in calls))
+                self.assertTrue(all("SCENE PHOTO: Use the reference venue" in call["system_prompt"] for call in calls))
                 self.assertIn("previous outline could not be normalized", calls[1]["prompt"])
                 self.assertEqual(calls[0]["json_schema"]["type"], "object")
 
@@ -322,8 +369,35 @@ class MusicArcTests(unittest.TestCase):
         clips = [{"start": index, "end": index + 1, "label": "verse"} for index in range(count)]
         with self.assertRaisesRegex(RuntimeError, "needs revision"):
             planner._plan_music_arc(clips, "A traveler crosses the country.")
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 4)
         self.assertNotIn("music_creative_arc", planner._planning_resume_checkpoint)
+
+    def test_long_malformed_outline_recovers_in_checkpointed_sections(self):
+        count = 12
+        beats = [arc_row(i, f"The traveler studies sign {i + 1} along the road.") for i in range(count)]
+        calls = []
+
+        def generate(**kwargs):
+            calls.append(kwargs)
+            if len(calls) <= 2:
+                return json.dumps({"beats": []})
+            start = 0 if len(calls) == 3 else 8
+            return json.dumps(beats[start:start + 8])
+
+        planner = MusicVideoPlanner(llm_generate=generate)
+        planner._music_narrative_contract = contract()
+        planner._use_lyrics_context = False
+        clips = [{"start": i, "end": i + 1, "label": "verse"} for i in range(count)]
+        result = planner._plan_music_arc(clips, "A traveler studies a route across the country.")
+        self.assertEqual([row["clip_index"] for row in result], list(range(count)))
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(
+            sorted(planner._planning_resume_checkpoint["music_creative_outline_sections"]), ["0", "8"],
+        )
+        self.assertEqual(
+            planner._plan_music_arc(clips, "A traveler studies a route across the country."), result,
+        )
+        self.assertEqual(len(calls), 4)
 
     def test_remote_object_with_h3_assignments_keeps_zero_based_event_slot(self):
         count = 23
@@ -349,6 +423,218 @@ class MusicArcTests(unittest.TestCase):
         self.assertEqual(result[4]["source_event_ids"], [])
         self.assertEqual(result[5]["source_event_ids"], ["M1"])
         self.assertEqual(sum(row["source_event_ids"].count("M1") for row in result), 1)
+
+    def test_reversed_event_map_repairs_only_the_map_and_preserves_authored_beats(self):
+        source_contract, beats = ordered_event_arc_fixture()
+        self.assertEqual([event["event_id"] for event in source_contract["events"]], ["M1", "M2"])
+        calls = []
+
+        def generate(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return json.dumps({
+                    "beats": beats,
+                    "source_event_clips": {"M1": 2, "M2": 0},
+                })
+            return json.dumps({"M1": 0, "M2": 2})
+
+        planner = MusicVideoPlanner(llm_generate=generate)
+        planner._music_narrative_contract = source_contract
+        planner._use_lyrics_context = False
+        clips = [{"start": i * 10, "end": (i + 1) * 10, "label": "verse"} for i in range(4)]
+
+        result = planner._plan_music_arc(clips, source_contract["source"])
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn("Repair only source_event_clips", calls[1]["prompt"])
+        self.assertIn('"M1": 2', calls[1]["prompt"])
+        self.assertIn('"M2": 0', calls[1]["prompt"])
+        self.assertIn(beats[0]["visual_beat"], calls[1]["prompt"])
+        self.assertNotIn("beats", calls[1]["json_schema"]["properties"])
+        self.assertEqual(calls[1]["json_schema"]["required"], ["M1", "M2"])
+        self.assertEqual(
+            [row["source_event_ids"] for row in result],
+            [["M1"], [], ["M2"], []],
+        )
+        for index, row in enumerate(result):
+            for field in (
+                "visual_beat", "purpose", "environment", "camera",
+                "intentional_reprise", "reprise_reason",
+            ):
+                self.assertEqual(row[field], beats[index][field])
+
+    def test_already_valid_multi_event_map_does_not_retry(self):
+        source_contract, beats = ordered_event_arc_fixture()
+        calls = []
+
+        def generate(**kwargs):
+            calls.append(kwargs)
+            return json.dumps({
+                "beats": beats,
+                "source_event_clips": {"M1": 0, "M2": 2},
+            })
+
+        planner = MusicVideoPlanner(llm_generate=generate)
+        planner._music_narrative_contract = source_contract
+        planner._use_lyrics_context = False
+        clips = [{"start": i * 10, "end": (i + 1) * 10, "label": "verse"} for i in range(4)]
+
+        result = planner._plan_music_arc(clips, source_contract["source"])
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            [row["source_event_ids"] for row in result],
+            [["M1"], [], ["M2"], []],
+        )
+
+    def test_missing_extra_and_out_of_range_event_keys_get_map_only_repairs(self):
+        source_contract, beats = ordered_event_arc_fixture()
+        invalid_maps = (
+            {"M1": 0},
+            {"M1": 0, "M2": 2, "M3": 1},
+            {"M1": 0, "M2": 4},
+        )
+        expected_details = ("missing=['M2']", "unexpected=['M3']", "M2=4 is outside")
+        clips = [{"start": i * 10, "end": (i + 1) * 10, "label": "verse"} for i in range(4)]
+
+        for invalid_map, expected_detail in zip(invalid_maps, expected_details):
+            with self.subTest(invalid_map=invalid_map):
+                calls = []
+
+                def generate(**kwargs):
+                    calls.append(kwargs)
+                    if len(calls) == 1:
+                        return json.dumps({"beats": beats, "source_event_clips": invalid_map})
+                    return json.dumps({"M1": 0, "M2": 2})
+
+                planner = MusicVideoPlanner(llm_generate=generate)
+                planner._music_narrative_contract = source_contract
+                planner._use_lyrics_context = False
+
+                result = planner._plan_music_arc(clips, source_contract["source"])
+
+                self.assertEqual(len(calls), 2)
+                self.assertIn(expected_detail, calls[1]["prompt"])
+                self.assertNotIn("beats", calls[1]["json_schema"]["properties"])
+                self.assertEqual(
+                    [row["source_event_ids"] for row in result],
+                    [["M1"], [], ["M2"], []],
+                )
+
+    def test_invalid_event_map_can_recover_from_existing_action_coverage(self):
+        source_contract, beats = ordered_event_arc_fixture()
+        calls = []
+
+        def generate(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return json.dumps({
+                    "beats": beats,
+                    "source_event_clips": {"M1": 2, "M2": 0},
+                })
+            return json.dumps({"M1": 2, "M2": 0})
+
+        planner = MusicVideoPlanner(llm_generate=generate)
+        planner._music_narrative_contract = source_contract
+        planner._use_lyrics_context = False
+        clips = [{"start": i * 10, "end": (i + 1) * 10, "label": "verse"} for i in range(4)]
+
+        result = planner._plan_music_arc(clips, source_contract["source"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([row["source_event_ids"] for row in result], [["M1"], [], ["M2"], []])
+        self.assertNotIn("music_creative_outline_draft", planner._planning_resume_checkpoint)
+
+    def test_focused_map_repair_checkpoints_unresolved_action_coverage(self):
+        source_contract, beats = ordered_event_arc_fixture()
+        beats[0]["visual_beat"] = "Mira holds still in the street as lights pass behind her."
+        calls = []
+
+        def generate(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return json.dumps({
+                    "beats": beats,
+                    "source_event_clips": {"M1": 2, "M2": 0},
+                })
+            # This map is monotonic, but group 1 does not depict M1's run.
+            return json.dumps({"M1": 1, "M2": 2})
+
+        planner = MusicVideoPlanner(llm_generate=generate)
+        planner._music_narrative_contract = source_contract
+        planner._use_lyrics_context = False
+        clips = [{"start": i * 10, "end": (i + 1) * 10, "label": "verse"} for i in range(4)]
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "focused source_event_clips repair does not match the locked visual beats",
+        ):
+            planner._plan_music_arc(clips, source_contract["source"])
+
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("music_creative_arc", planner._planning_resume_checkpoint)
+        draft = planner._planning_resume_checkpoint["music_creative_outline_draft"]
+        self.assertEqual(draft["beats"][0]["visual_beat"], beats[0]["visual_beat"])
+
+        with self.assertRaisesRegex(RuntimeError, "The visual outline was saved"):
+            planner._plan_music_arc(clips, source_contract["source"])
+        self.assertEqual(len(calls), 3)
+        self.assertIn("Repair only source_event_clips", calls[2]["prompt"])
+
+    def test_boolean_and_noninteger_event_indexes_are_rejected_before_assignment(self):
+        source_contract, beats = ordered_event_arc_fixture()
+        clips = [{"start": i * 10, "end": (i + 1) * 10, "label": "verse"} for i in range(4)]
+        invalid_maps = (
+            ({"M1": True, "M2": 2}, "M1=True must be an integer group index"),
+            ({"M1": 0, "M2": 2.0}, "M2=2.0 must be an integer group index"),
+        )
+
+        for invalid_map, expected_detail in invalid_maps:
+            with self.subTest(invalid_map=invalid_map):
+                calls = []
+
+                def generate(**kwargs):
+                    calls.append(kwargs)
+                    if len(calls) == 1:
+                        return json.dumps({"beats": beats, "source_event_clips": invalid_map})
+                    return json.dumps({"M1": 0, "M2": 2})
+
+                planner = MusicVideoPlanner(llm_generate=generate)
+                planner._music_narrative_contract = source_contract
+                planner._use_lyrics_context = False
+
+                result = planner._plan_music_arc(clips, source_contract["source"])
+
+                self.assertEqual(len(calls), 2)
+                self.assertIn(expected_detail, calls[1]["prompt"])
+                self.assertEqual(
+                    [row["source_event_ids"] for row in result],
+                    [["M1"], [], ["M2"], []],
+                )
+
+    def test_multiple_consecutive_events_can_share_a_performing_beat(self):
+        source_contract, beats = ordered_event_arc_fixture()
+        beats[1]["visual_beat"] = (
+            "The traveler runs across the field, then climbs onto the horse and settles onto its back."
+        )
+        calls = []
+
+        def generate(**kwargs):
+            calls.append(kwargs)
+            return json.dumps({
+                "beats": beats,
+                "source_event_clips": {"M1": 1, "M2": 1},
+            })
+
+        planner = MusicVideoPlanner(llm_generate=generate)
+        planner._music_narrative_contract = source_contract
+        planner._use_lyrics_context = False
+        clips = [{"start": i * 10, "end": (i + 1) * 10, "label": "verse"} for i in range(4)]
+
+        result = planner._plan_music_arc(clips, source_contract["source"])
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result[1]["source_event_ids"], ["M1", "M2"])
+        self.assertEqual(sum(len(row["source_event_ids"]) for row in result), 2)
 
     def test_action_ids_cannot_assign_a_run_to_a_standing_beat(self):
         source_contract = build_music_narrative_contract(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -23,9 +24,11 @@ from services.h3_performance_audio import (
     performance_audio_duration_seconds,
 )
 from services.h3_reference_audio import (
+    _extract_full_audio,
     canonicalize_video_audio_roles,
     measure_video_audio_metadata,
     normalize_video_audio_role,
+    resolve_output_only_audio_path,
     video_audio_contributes_reference_ordinal,
     video_drive_prompt_context,
 )
@@ -44,6 +47,56 @@ class H3VideoAudioRoleTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_concurrent_audio_cache_publication_reuses_winner_after_replace_error(self):
+        cache = self.root / "cache-winner"
+        real_replace = os.replace
+
+        def fake_ffmpeg(command, **kwargs):
+            Path(command[-1]).write_bytes(b"complete local temp wav")
+
+        def publish_winner_then_fail(temporary, destination):
+            winner = Path(destination).with_name("winner.wav.tmp")
+            winner.write_bytes(b"complete published wav")
+            real_replace(winner, destination)
+            raise PermissionError(5, "Access is denied", str(destination))
+
+        with (
+            patch("services.h3_reference_audio.subprocess.run", side_effect=fake_ffmpeg),
+            patch("services.h3_reference_audio.os.replace", side_effect=publish_winner_then_fail),
+        ):
+            result = _extract_full_audio(str(self.video), cache)
+
+        self.assertEqual(Path(result).read_bytes(), b"complete published wav")
+        self.assertEqual(len(list(cache.glob("*.wav"))), 1)
+        self.assertFalse(list(cache.glob("*.tmp")))
+
+    def test_replace_permission_error_propagates_without_nonempty_winner(self):
+        for state in ("absent", "empty"):
+            with self.subTest(state=state):
+                cache = self.root / f"cache-{state}"
+
+                def fake_ffmpeg(command, **kwargs):
+                    Path(command[-1]).write_bytes(b"complete local temp wav")
+
+                def fail_replace(temporary, destination):
+                    if state == "empty":
+                        Path(destination).write_bytes(b"")
+                    raise PermissionError(5, "Access is denied", str(destination))
+
+                with (
+                    patch("services.h3_reference_audio.subprocess.run", side_effect=fake_ffmpeg),
+                    patch("services.h3_reference_audio.os.replace", side_effect=fail_replace),
+                    self.assertRaises(PermissionError),
+                ):
+                    _extract_full_audio(str(self.video), cache)
+
+                self.assertFalse(list(cache.glob("*.tmp")))
+                if state == "empty":
+                    self.assertEqual(len(list(cache.glob("*.wav"))), 1)
+                    self.assertEqual(next(cache.glob("*.wav")).stat().st_size, 0)
+                else:
+                    self.assertEqual(list(cache.glob("*.wav")), [])
 
     def _video_ref(self, **kwargs):
         return {
@@ -67,6 +120,85 @@ class H3VideoAudioRoleTests(unittest.TestCase):
         normalized = validate_reference_manifest([enabled, disabled], require_files=False)
         self.assertEqual(normalized[0]["include_audio"], True)
         self.assertEqual(normalized[1]["include_audio"], False)
+
+    def test_output_only_video_stays_visual_and_does_not_allocate_audio(self):
+        source = self._video_ref(
+            video_audio_role="OUTPUT_ONLY",
+            audio_duration_seconds=12.0,
+        )
+        original = dict(source)
+
+        canonical = canonicalize_video_audio_roles([source])
+        runtime, drive_path, ordinal = split_exact_drive_audio_reference([source])
+        validated = validate_reference_manifest([source], require_files=False)
+
+        self.assertEqual(source, original)
+        self.assertEqual(len(canonical), 1)
+        self.assertEqual(canonical[0]["video_audio_role"], "output_only")
+        self.assertFalse(canonical[0]["include_audio"])
+        self.assertNotIn("audio_duration_seconds", canonical[0])
+        self.assertFalse(video_audio_contributes_reference_ordinal(canonical[0]))
+        self.assertEqual([item["type"] for item in runtime], ["video"])
+        self.assertIsNone(drive_path)
+        self.assertIsNone(ordinal)
+        self.assertFalse(validated[0]["include_audio"])
+
+        measured = measure_video_audio_metadata([source])
+        self.assertNotIn("audio_duration_seconds", measured[0])
+
+    def test_output_only_audio_resolver_prefers_attached_audio_and_caches_video_audio(self):
+        attached = self._video_ref(
+            video_audio_role="output_only",
+            audio_path=str(self.attached),
+        )
+        with patch(
+            "services.h3_reference_audio._probe_audio",
+            return_value=(True, 7.25),
+        ):
+            self.assertEqual(
+                resolve_output_only_audio_path([attached]),
+                str(self.attached),
+            )
+
+        embedded = self._video_ref(video_audio_role="output_only")
+        with (
+            patch(
+                "services.h3_reference_audio._probe_audio",
+                side_effect=[(True, None), (True, 9.5)],
+            ),
+            patch(
+                "services.h3_reference_audio._extract_full_audio",
+                return_value=str(self.cached),
+            ) as extract,
+        ):
+            self.assertEqual(
+                resolve_output_only_audio_path([embedded]),
+                str(self.cached),
+            )
+        extract.assert_called_once_with(str(self.video), None)
+
+    def test_output_only_audio_resolver_reuses_same_source_across_clips_and_rejects_conflicts(self):
+        same_source = self._video_ref(
+            video_audio_role="output_only",
+            audio_path=str(self.attached),
+        )
+        second_source = self._video_ref(
+            id="video-2",
+            video_audio_role="output_only",
+            audio_path=str(self.cached),
+        )
+        with patch(
+            "services.h3_reference_audio._probe_audio",
+            return_value=(True, 7.25),
+        ):
+            self.assertEqual(
+                resolve_output_only_audio_path([[same_source], [dict(same_source)]]),
+                str(self.attached),
+            )
+            with self.assertRaisesRegex(ValueError, "different Keep source audio"):
+                resolve_output_only_audio_path([[same_source], [second_source]])
+        with self.assertRaisesRegex(ValueError, "more than one Keep source audio"):
+            resolve_output_only_audio_path([[same_source, dict(same_source)]])
 
     def test_explicit_audio_roles_make_one_standalone_row_and_keep_input_unchanged(self):
         source = self._video_ref(
@@ -263,6 +395,91 @@ class H3VideoAudioRoleTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "one Music / performance timeline"):
                 split_exact_drive_audio_reference([drive, standalone])
+
+    def test_output_only_rejects_a_separate_exact_drive(self):
+        output_only = self._video_ref(
+            id="output-only",
+            video_audio_role="output_only",
+            audio_path=str(self.attached),
+        )
+        standalone = {
+            "type": "audio",
+            "path": str(self.attached),
+            "audio_intent": "drive",
+        }
+        with self.assertRaisesRegex(ValueError, "cannot be combined with a separate"):
+            split_exact_drive_audio_reference([output_only, standalone])
+
+    def test_output_only_path_is_request_local_until_the_final_wgp_mux(self):
+        launch_path = APP / "launch.py"
+        launch_tree = ast.parse(
+            launch_path.read_text(encoding="utf-8"),
+            filename=str(launch_path),
+        )
+        sidecar = next(
+            node for node in launch_tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "_generation_sidecar_params"
+        )
+        sidecar_call = next(
+            node for node in ast.walk(sidecar)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "json_safe_generation_params"
+        )
+        omitted = ast.literal_eval(next(
+            keyword.value for keyword in sidecar_call.keywords
+            if keyword.arg == "omit_keys"
+        ))
+        self.assertIn("_h3_output_audio_path", omitted)
+        sidecar_source = ast.get_source_segment(
+            launch_path.read_text(encoding="utf-8"), sidecar,
+        )
+        self.assertIn('multi_clip.pop("concat_audio_path", None)', sidecar_source)
+
+        prepare = next(
+            node for node in launch_tree.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "_prepare_generation_submission"
+        )
+        prepare_source = ast.get_source_segment(
+            launch_path.read_text(encoding="utf-8"), prepare,
+        )
+        self.assertIn('body.pop("_h3_output_audio_path", None)', prepare_source)
+        self.assertIn("resolve_output_only_audio_path", prepare_source)
+        self.assertIn('prepared_params.pop("_h3_output_audio_path", None)', prepare_source)
+
+        wgp_path = APP / "wgp.py"
+        wgp_source = wgp_path.read_text(encoding="utf-8")
+        wgp_tree = ast.parse(wgp_source, filename=str(wgp_path))
+        generate = next(
+            node for node in wgp_tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "generate_video"
+        )
+        argument_names = {argument.arg for argument in generate.args.args}
+        self.assertIn("_h3_output_audio_path", argument_names)
+        generate_source = ast.get_source_segment(wgp_source, generate)
+        self.assertIn('inputs.pop("_h3_output_audio_path", None)', generate_source)
+        self.assertIn('saved_multi_clip_info.pop("concat_audio_path", None)', generate_source)
+        self.assertIn("slice_audio_file_from_frame", generate_source)
+        self.assertIn("new_audio_tracks = [_h3_output_audio_path]", generate_source)
+
+        validation = next(
+            node for node in generate.body
+            if isinstance(node, ast.If) and ast.unparse(node.test) == "_h3_output_audio_path"
+        )
+        validate_output_audio = compile(ast.Module(body=[validation], type_ignores=[]), str(wgp_path), "exec")
+        settings = {
+            "os": os,
+            "model_def": {"omni_reference": True},
+            "_h3_output_audio_path": str(self.attached),
+            "audio_prompt_type": "AD",
+            "audio_guide": None,
+        }
+        exec(validate_output_audio, settings)
+        settings["audio_guide"] = str(self.video)
+        with self.assertRaisesRegex(ValueError, "cannot be combined with a separate"):
+            exec(validate_output_audio, settings)
 
     def test_video_drive_context_is_recognized_as_an_exact_performance_clock(self):
         relationships = "\n".join(video_drive_prompt_context(

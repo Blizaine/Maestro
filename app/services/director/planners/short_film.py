@@ -64,16 +64,38 @@ from services.dialogue_timing import (
 )
 
 
-# Video-model architecture → Pass 2 shot-breakdown guide file.
-# Currently only LTX-2/LTX-V have a dedicated Pass-2 guide. Other
-# video families share the LTX-2 rules as a best-effort fallback
-# until per-model Pass-2 guides land in Phase 3.
+# These families have full Director shot-breakdown rules. Other models use
+# their native wording guide inside the Director plan's prompt fields.
 _VIDEO_PASS2_GUIDE_MAP = {
     "minimax_h3_ref2va": "minimax_h3_shot_breakdown.md",
     "minimax_h3": "minimax_h3_shot_breakdown.md",
     "ltx2": "ltx2_shot_breakdown.md",
-    "ltxv": "ltx2_shot_breakdown.md",
 }
+
+_H3_UNPATCHABLE_SOURCE_DIALOGUE_ISSUES = (
+    "dialogue-bearing video_prompt omits assigned source motion",
+    "dialogue-bearing video_prompt omits assigned source prop operation",
+)
+
+
+def _h3_source_physical_patch_is_applicable(issues: Sequence[str]) -> bool:
+    """Keep fixed-shot metadata repair away from authored dialogue prose."""
+    return bool(issues) and not any(
+        marker in issue
+        for issue in issues
+        for marker in _H3_UNPATCHABLE_SOURCE_DIALOGUE_ISSUES
+    )
+
+
+def _h3_malformed_physical_state_issues(rows: list[dict]) -> list[str]:
+    """Keep malformed state out of the dialogue compiler's error handling."""
+    issues = []
+    for index, row in enumerate(rows, start=1):
+        try:
+            normalize_physical_state(row.get("physical_state"))
+        except ValueError as error:
+            issues.append(f"Shot {index}: {error}")
+    return issues
 
 
 # ── Pass 2 JSON output schemas (llama-server grammar constraint) ──────
@@ -979,6 +1001,19 @@ def _shot_list_schema(
         "minItems": max(1, min_items),
         "maxItems": max(1, max_items),
     }
+
+
+def _requires_h3_source_contract(source_contract: dict[str, Any]) -> bool:
+    """Use the constrained silent H3 path whenever immutable events exist."""
+
+    audio_policy = source_contract.get("audio_policy")
+    events = source_contract.get("events")
+    return bool(
+        isinstance(audio_policy, dict)
+        and audio_policy.get("generated_speech_allowed") is False
+        and isinstance(events, list)
+        and len(events) >= 1
+    )
 
 
 def _discard_unused_image_fields(shot_dicts: list[dict]) -> list[dict]:
@@ -4815,10 +4850,15 @@ def _route_video_pass2_guide(video_model: str) -> str:
         if model_lower.startswith(prefix) and len(prefix) > best_len:
             best_match = guide_file
             best_len = len(prefix)
-    chosen = best_match or "ltx2_shot_breakdown.md"
     if not best_match:
-        print(f"[ShortFilmPlanner] No Pass-2 video guide for model={video_model!r}; falling back to {chosen}")
-    guide = _load_guide_helper(chosen) or ""
+        from services.enhance_guides import get_enhance_guide
+
+        return (
+            "Use the selected model's wording inside video_prompt and window_prompts. "
+            "Keep the Director plan's required outer schema.\n\n"
+            + get_enhance_guide(video_model, "video", dialect=True)
+        )
+    guide = _load_guide_helper(best_match) or ""
 
     # Layer the active checkpoint's per-model prompting delta (Phase 2) on top.
     delta = _model_specific_pass2_notes(video_model)
@@ -8246,10 +8286,7 @@ SCREENPLAY TO REPAIR:
                 screenplay_dialogue_manifest=screenplay_dialogue_manifest,
                 character_voice_bible=h3_voice_bible,
                 story_continuity_blueprint=story_continuity_blueprint,
-                require_source_contract=(
-                    source_contract["audio_policy"].get("generated_speech_allowed") is False
-                    and len(source_contract.get("events") or []) >= 2
-                ),
+                require_source_contract=_requires_h3_source_contract(source_contract),
                 reference_image_path=reference_image_path,
                 char_profiles=char_profiles,
                 has_reference=has_reference,
@@ -9830,6 +9867,125 @@ SCREENPLAY:
 
         return shots, title
 
+    def _repair_h3_grounded_state_values(
+        self, rows: list[dict], *, story_description: str, screenplay: str,
+        planner_token_budget: int, request_budget: int,
+    ) -> tuple[list[dict], int]:
+        """Repair bad enum literals before dialogue prose rebuilds read state.
+
+        This shares the two-request metadata budget with source/physical repair.
+        Valid facts and all creative fields are immutable, even for legacy plans
+        without source-event IDs. No guessed literal or empty-ledger fallback is
+        installed when the writer cannot establish a physical state.
+        """
+        from ..contract_repair import (
+            invalid_grounded_value_fields, build_grounded_value_repair_request,
+            apply_grounded_value_patch,
+        )
+
+        fields = invalid_grounded_value_fields(rows)
+        if not fields:
+            return rows, 0
+        request_budget = max(0, min(2, int(request_budget)))
+        issues = _h3_malformed_physical_state_issues(rows)
+        for attempt in range(request_budget):
+            system, user, schema = build_grounded_value_repair_request(
+                rows, story_description=story_description,
+                screenplay=screenplay, issues=issues,
+            )
+            print("[ShortFilmPlanner] Repairing invalid grounded-state values in fixed shots.")
+            proposal = self._call_llm_json(
+                user_prompt=user, system_prompt=system,
+                max_tokens=min(planner_token_budget, max(512, 32 * len(fields))),
+                thinking_budget=0, temperature=0.1, image_paths=[], json_schema=schema,
+            )
+            if isinstance(proposal, list) and len(proposal) == 1:
+                proposal = proposal[0]
+            try:
+                repaired = apply_grounded_value_patch(rows, proposal)
+            except ValueError as error:
+                issues = [str(error), *_h3_malformed_physical_state_issues(rows)]
+            else:
+                return repaired, attempt + 1
+        raise RuntimeError(
+            "MiniMax H3 could not repair invalid physical-state values within its "
+            "bounded metadata repair: " + "; ".join(issues)
+            + ". No video jobs were queued."
+        )
+
+    def _repair_h3_source_physical_plan(
+        self,
+        rows: list[dict],
+        source_contract: dict,
+        issues: list[str],
+        *,
+        planner_token_budget: int,
+        request_budget: int,
+    ) -> tuple[list[dict], int]:
+        """Repair only event ownership and typed state for the fixed shots.
+
+        The compact repair API derives complete opening and closing ledgers by
+        replaying event-keyed transitions. It preserves every other field in
+        each row, including authored dialogue, prose, duration, cast and camera.
+        A planner invocation can spend at most two compact requests across all
+        entry points.
+        """
+        from ..contract_repair import (
+            build_compact_source_physical_repair_request,
+            apply_compact_source_physical_patch,
+        )
+
+        request_budget = max(0, min(2, int(request_budget)))
+        if request_budget == 0:
+            raise RuntimeError(
+                "MiniMax H3 could not repair the source/physical contract: "
+                "no compact repair requests remain. No video jobs were queued."
+            )
+
+        patch_issues = list(issues)
+        for patch_attempt in range(request_budget):
+            patch_system, patch_user, patch_schema = build_compact_source_physical_repair_request(
+                rows, source_contract, patch_issues,
+            )
+            patches = self._call_llm_json(
+                user_prompt=patch_user,
+                system_prompt=patch_system,
+                max_tokens=planner_token_budget,
+                thinking_budget=0,
+                temperature=0.3,
+                image_paths=[],
+                json_schema=patch_schema,
+            )
+            try:
+                proposal = patches[0] if isinstance(patches, list) and len(patches) == 1 else patches
+                repaired_rows = apply_compact_source_physical_patch(rows, proposal)
+            except ValueError as error:
+                # The patch is atomic. Feedback stays tied to the original rows
+                # and never treats a rejected proposal as the new baseline.
+                patch_issues = [
+                    "Compact patch was not applied: " + str(error),
+                    *["Unrepaired original-plan issue: " + issue for issue in issues],
+                ]
+            else:
+                patch_issues = source_contract_issues(
+                    repaired_rows, source_contract, require_ids=True,
+                )
+                patch_issues.extend(validate_physical_state_sequence(repaired_rows))
+                if not patch_issues:
+                    return repaired_rows, patch_attempt + 1
+
+            if patch_attempt + 1 < request_budget:
+                print(
+                    "[ShortFilmPlanner] Retrying the fixed-shot contract patch "
+                    "with validator feedback."
+                )
+
+        raise RuntimeError(
+            "MiniMax H3 could not repair the source/physical contract: "
+            + "; ".join(patch_issues)
+            + ". No video jobs were queued."
+        )
+
     def _plan_story_h3_native(
         self,
         *,
@@ -10253,6 +10409,18 @@ SCREENPLAY:
                 raw["window_prompts"] = []
                 raw["multishot"] = False
                 normalized.append(raw)
+            if (
+                require_source_contract
+                and source_contract["audio_policy"].get("generated_speech_allowed") is False
+                and len(items or []) == 1
+                and len(normalized) == 1
+                and not _h3_native_structure_issues(
+                    items, schema_required, minimum_items=1, maximum_items=1,
+                )
+            ):
+                normalized[0]["source_event_ids"] = [
+                    event["event_id"] for event in source_contract.get("events") or []
+                ]
             return normalized
 
         def _apply_native_schedule(
@@ -10519,24 +10687,42 @@ SCREENPLAY:
         )
         shot_dicts = _normalize_native_shots(raw_shot_dicts)
         schedule = _apply_native_schedule(shot_dicts)
-        semantic_issues = source_contract_issues(shot_dicts, source_contract, require_ids=require_source_contract)
+        # Presence of source_event_ids opts a plan into source ownership even
+        # when this entry point did not require the field. Keep that opt-in
+        # through whole-plan repair if a later response drops the field.
+        source_contract_active = bool(
+            require_source_contract
+            or any("source_event_ids" in row for row in shot_dicts)
+        )
+        compact_source_physical_requests = 0
+        if not structure_issues:
+            shot_dicts, requests_used = self._repair_h3_grounded_state_values(
+                shot_dicts, story_description=story_description, screenplay=screenplay,
+                planner_token_budget=planner_token_budget, request_budget=2,
+            )
+            compact_source_physical_requests += requests_used
+        semantic_issues = source_contract_issues(
+            shot_dicts, source_contract, require_ids=source_contract_active,
+        )
         semantic_issues.extend(validate_physical_state_sequence(shot_dicts))
 
         dialogue_integrity_error: Optional[str] = None
-        try:
-            _reconcile_h3_dialogue_manifest(
-                shot_dicts,
-                screenplay_dialogue_manifest,
-            )
-        except ValueError as error:
-            dialogue_integrity_error = str(error)
+        malformed_state = _h3_malformed_physical_state_issues(shot_dicts)
+        if not malformed_state:
+            try:
+                _reconcile_h3_dialogue_manifest(
+                    shot_dicts,
+                    screenplay_dialogue_manifest,
+                )
+            except ValueError as error:
+                dialogue_integrity_error = str(error)
 
         dialogue_violations = _h3_dialogue_budget_violations(
             shot_dicts,
             [frames / fps for frames in schedule],
             words_per_second=_H3_DIALOGUE_WORDS_PER_SECOND,
         )
-        if not structure_issues and (
+        if not structure_issues and not malformed_state and (
             dialogue_integrity_error or dialogue_violations
         ):
             try:
@@ -10554,6 +10740,12 @@ SCREENPLAY:
                     "[ShortFilmPlanner] Deterministic H3 dialogue compiler "
                     f"{repair_mode}; skipped the whole-plan LLM repair."
                 )
+        # Dialogue compilation may allocate additional visual slots. Validate
+        # metadata against those current rows, never stale pre-allocation rows.
+        semantic_issues = source_contract_issues(
+            shot_dicts, source_contract, require_ids=source_contract_active,
+        )
+        semantic_issues.extend(validate_physical_state_sequence(shot_dicts))
         if structure_issues or semantic_issues or dialogue_integrity_error or dialogue_violations:
             original_shot_dicts = copy.deepcopy(shot_dicts)
             issue_messages = [
@@ -10596,8 +10788,9 @@ For a silent source, video_prompt must be empty: Maestro compiles it from
 structured fields and immutable actions. Otherwise put the complete native
 description with the locked dialogue in video_prompt."""
             used_contract_patch = bool(
-                not structure_issues and semantic_issues and require_source_contract
-                and source_contract["audio_policy"].get("generated_speech_allowed") is False
+                not structure_issues and source_contract_active
+                and not dialogue_integrity_error and not dialogue_violations
+                and _h3_source_physical_patch_is_applicable(semantic_issues)
             )
             print(
                 "[ShortFilmPlanner] Requesting a bounded compact source/physical patch with fixed shots."
@@ -10605,53 +10798,12 @@ description with the locked dialogue in video_prompt."""
                 "[ShortFilmPlanner] Requesting one whole-plan completeness/dialogue/pacing repair."
             )
             if used_contract_patch:
-                from ..contract_repair import (
-                    build_compact_source_physical_repair_request,
-                    apply_compact_source_physical_patch,
+                repaired_raw, requests_used = self._repair_h3_source_physical_plan(
+                    original_shot_dicts, source_contract, semantic_issues,
+                    planner_token_budget=planner_token_budget,
+                    request_budget=2 - compact_source_physical_requests,
                 )
-                patch_issues = list(semantic_issues)
-                # A malformed state atom must receive its actual validator
-                # feedback. Keep both attempts confined to the same immutable
-                # shots; never replace the film or silently accept a bad patch.
-                for patch_attempt in range(2):
-                    patch_system, patch_user, patch_schema = build_compact_source_physical_repair_request(
-                        original_shot_dicts, source_contract, patch_issues,
-                    )
-                    patches = self._call_llm_json(
-                        user_prompt=patch_user,
-                        system_prompt=patch_system,
-                        max_tokens=planner_token_budget,
-                        thinking_budget=0,
-                        temperature=0.3,
-                        image_paths=[],
-                        json_schema=patch_schema,
-                    )
-                    try:
-                        proposal = patches[0] if isinstance(patches, list) and len(patches) == 1 else patches
-                        repaired_raw = apply_compact_source_physical_patch(original_shot_dicts, proposal)
-                    except ValueError as error:
-                        # The patch is atomic. These are still the original
-                        # rows' issues, not findings about the rejected proposal.
-                        patch_issues = [
-                            "Compact patch was not applied: " + str(error),
-                            *[
-                                "Unrepaired original-plan issue: " + issue
-                                for issue in semantic_issues
-                            ],
-                        ]
-                    else:
-                        patch_issues = source_contract_issues(
-                            repaired_raw, source_contract, require_ids=True,
-                        )
-                        patch_issues.extend(validate_physical_state_sequence(repaired_raw))
-                    if not patch_issues:
-                        break
-                    if patch_attempt == 1:
-                        raise RuntimeError(
-                            "MiniMax H3 could not repair the source/physical contract: "
-                            + "; ".join(patch_issues) + ". No video jobs were queued."
-                        )
-                    print("[ShortFilmPlanner] Retrying the fixed-shot contract patch with validator feedback.")
+                compact_source_physical_requests += requests_used
             else:
                 repaired_raw = self._call_llm_json(
                     user_prompt=repair_user,
@@ -10694,6 +10846,18 @@ description with the locked dialogue in video_prompt."""
                     "shots. No video jobs were queued."
                 )
             schedule = _apply_native_schedule(shot_dicts)
+            shot_dicts, requests_used = self._repair_h3_grounded_state_values(
+                shot_dicts, story_description=story_description, screenplay=screenplay,
+                planner_token_budget=planner_token_budget,
+                request_budget=2 - compact_source_physical_requests,
+            )
+            compact_source_physical_requests += requests_used
+            malformed_state = _h3_malformed_physical_state_issues(shot_dicts)
+            if malformed_state:
+                raise RuntimeError(
+                    "MiniMax H3's repaired visual shot plan contains invalid physical state: "
+                    + "; ".join(malformed_state) + ". No video jobs were queued."
+                )
             try:
                 shot_dicts, schedule, repair_mode = _compile_locked_dialogue(
                     shot_dicts,
@@ -10915,8 +11079,30 @@ description with the locked dialogue in video_prompt."""
                     shot_dict["long_form_quality_warnings"] = list(
                         quality_warnings
                     )
-        semantic_issues = source_contract_issues(shot_dicts, source_contract, require_ids=require_source_contract)
+        source_contract_active = source_contract_active or any(
+            "source_event_ids" in row for row in shot_dicts
+        )
+        semantic_issues = source_contract_issues(
+            shot_dicts, source_contract, require_ids=source_contract_active,
+        )
         semantic_issues.extend(validate_physical_state_sequence(shot_dicts))
+        if (source_contract_active
+                and compact_source_physical_requests < 2
+                and _h3_source_physical_patch_is_applicable(semantic_issues)):
+            # A full-plan completeness/dialogue repair can return valid shots
+            # while leaving the same event IDs or state omissions behind.
+            # Repair only that metadata, with the remaining shared budget.
+            print("[ShortFilmPlanner] Repairing remaining source/physical metadata in the verified shots.")
+            shot_dicts, requests_used = self._repair_h3_source_physical_plan(
+                shot_dicts, source_contract, semantic_issues,
+                planner_token_budget=planner_token_budget,
+                request_budget=2 - compact_source_physical_requests,
+            )
+            compact_source_physical_requests += requests_used
+            semantic_issues = source_contract_issues(
+                shot_dicts, source_contract, require_ids=True,
+            )
+            semantic_issues.extend(validate_physical_state_sequence(shot_dicts))
         if semantic_issues:
             raise RuntimeError("H3 story/physical plan did not validate after its bounded repair: "
                                + "; ".join(semantic_issues) + ". No video jobs were queued.")

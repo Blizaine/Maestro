@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
 from services.director.planners.music_video import MusicVideoPlanner
+from services.director.music_narrative import build_music_narrative_contract
 
 
 _SCHEMA_MARKER = "Required JSON response schema:\n"
@@ -179,6 +180,199 @@ class MusicArcFallbackTests(unittest.TestCase):
         self.assertIn("ONLY a JSON object", unconstrained_calls[1]["prompt"])
         self.assertIn("fixed and exhaustive: exactly 4 groups", unconstrained_calls[1]["prompt"])
         self.assertEqual([row["clip_index"] for row in result], [0, 1, 2, 3])
+
+    def _long_event_planner(self, generate, *, clip_count=12):
+        planner = MusicVideoPlanner(llm_generate=generate)
+        planner._use_lyrics_context = False
+        planner._configure_planning_runtime(
+            {}, kind="music_video", fingerprint_payload={"test": "section fallback"},
+        )
+        planner._music_narrative_contract = build_music_narrative_contract(
+            "Maya opens the red door. Maya hands the lantern to Leo."
+        )
+        self.assertEqual(
+            [event["event_id"] for event in planner._music_narrative_contract["events"]],
+            ["M1", "M2"],
+        )
+        clips = [
+            {"start": index * 11, "end": (index + 1) * 11, "label": f"section {index + 1}"}
+            for index in range(clip_count)
+        ]
+        return planner, clips
+
+    def _long_outline_beats(self, clip_count=12):
+        details = (
+            "Amber sunlight crosses a paper map on the wooden table.",
+            "Rain taps the blue window above a tiled floor.",
+            "White dust swirls beside a brass standing clock.",
+            "Green leaves gather under the cracked skylight.",
+            "A red scarf hangs from the carved stair rail.",
+            "Cloud reflections drift across the black stone basin.",
+            "A silver key rests beside a folded canvas coat.",
+            "The old radio glows softly beneath a painted arch.",
+            "Violet curtains stir beside the empty music stand.",
+            "A small mirror catches the gold light from the hallway.",
+            "Yellow petals collect near the narrow threshold.",
+            "Moonlight settles across the empty wooden chair.",
+        )
+        return [
+            {
+                "clip_index": index,
+                "visual_beat": details[index % len(details)],
+                "purpose": f"Reveal a distinct visual detail in group {index}.",
+                "environment": f"A different part of the old hall, section {index}.",
+                "camera": f"A slow lateral view, camera position {index}.",
+                "intentional_reprise": False,
+                "reprise_reason": "",
+            }
+            for index in range(clip_count)
+        ]
+
+    def _section_rows_from_prompt(self, prompt, *, wrong_m2_actor=False):
+        start = prompt.index("\n{") + 1
+        context, _end = json.JSONDecoder().raw_decode(prompt[start:])
+        rows = []
+        for group in context["timeline"]:
+            index = group["clip_index"]
+            event_ids = group["source_event_ids"]
+            if "M1" in event_ids:
+                beat = "Maya opens the red door."
+            elif "M2" in event_ids:
+                beat = (
+                    "Leo hands Maya the lantern."
+                    if wrong_m2_actor else "Maya hands the lantern to Leo."
+                )
+            else:
+                beat = self._long_outline_beats(index + 1)[index]["visual_beat"]
+            rows.append({
+                "clip_index": index,
+                "visual_beat": beat,
+                "purpose": f"Reveal a distinct visual detail in group {index}.",
+                "environment": f"A different part of the old hall, section {index}.",
+                "camera": f"A slow lateral view, camera position {index}.",
+                "source_event_ids": event_ids,
+                "intentional_reprise": False,
+                "reprise_reason": "",
+            })
+        return rows
+
+    def _section_fallback_writer(self, *, section_map, wrong_m2_actor=False, clip_count=12):
+        section_schemas = []
+
+        def generate(**kwargs):
+            prompt = kwargs.get("prompt") or kwargs.get("user_prompt") or ""
+            if "Plan the COMPLETE song" in prompt:
+                return json.dumps({
+                    "beats": self._long_outline_beats(clip_count),
+                    # This decreasing map should trigger the map-only repair.
+                    "source_event_clips": {"M1": 10, "M2": 3},
+                })
+            if "Assign the requested source actions" in prompt:
+                return json.dumps(section_map)
+            if "Write only these timeline groups" in prompt:
+                section_schemas.append(kwargs.get("json_schema"))
+                return json.dumps(self._section_rows_from_prompt(
+                    prompt, wrong_m2_actor=wrong_m2_actor,
+                ))
+            # Focused whole-song map repair fails, forcing the long-form
+            # sectioned recovery path.
+            return json.dumps({"M1": 10, "M2": 3})
+
+        generate.section_schemas = section_schemas
+        return generate
+
+    def test_failed_whole_song_map_repair_uses_validated_section_fallback(self):
+        generate = self._section_fallback_writer(section_map={"M1": 2, "M2": 9})
+        planner, clips = self._long_event_planner(generate)
+        published = []
+        planner._planning_checkpoint_callback = published.append
+
+        result = planner._plan_music_arc(
+            clips, "Maya opens the red door. Maya hands the lantern to Leo.",
+        )
+
+        self.assertEqual(len(result), 12)
+        self.assertEqual(
+            [row["source_event_ids"] for row in result],
+            [[], [], ["M1"], [], [], [], [], [], [], ["M2"], [], []],
+        )
+        self.assertEqual(result[2]["visual_beat"], "Maya opens the red door.")
+        self.assertEqual(result[9]["visual_beat"], "Maya hands the lantern to Leo.")
+        checkpoint = planner._planning_resume_checkpoint
+        self.assertEqual(checkpoint["music_arc_section_event_map"], {"M1": 2, "M2": 9})
+        self.assertEqual(checkpoint["music_creative_arc"], result)
+        self.assertNotIn("music_creative_outline_draft", checkpoint)
+        self.assertEqual(checkpoint["music_creative_outline_sections"]["0"]["count"], 8)
+        self.assertEqual(checkpoint["music_creative_outline_sections"]["8"]["count"], 4)
+        self.assertTrue(published)
+        section_schema = generate.section_schemas[0]
+        self.assertEqual((section_schema["minItems"], section_schema["maxItems"]), (8, 8))
+        self.assertIn("source_event_ids", section_schema["items"]["required"])
+        self.assertEqual(
+            section_schema["items"]["properties"]["source_event_ids"]["items"]["enum"],
+            ["M1", "M2"],
+        )
+        tail_schema = generate.section_schemas[1]
+        self.assertEqual((tail_schema["minItems"], tail_schema["maxItems"]), (4, 4))
+
+    def test_section_fallback_preserves_event_order_in_longer_plans(self):
+        for count in (20, 34):
+            with self.subTest(clip_count=count):
+                mapping = {"M1": 2, "M2": count - 2}
+                writer = self._section_fallback_writer(section_map=mapping, clip_count=count)
+                planner, clips = self._long_event_planner(writer, clip_count=count)
+
+                result = planner._plan_music_arc(
+                    clips, "Maya opens the red door. Maya hands the lantern to Leo.",
+                )
+
+                self.assertEqual([row["clip_index"] for row in result], list(range(count)))
+                self.assertEqual({event: row["clip_index"] for row in result for event in row["source_event_ids"]}, mapping)
+                sections = planner._planning_resume_checkpoint["music_creative_outline_sections"]
+                self.assertEqual(sum(section["count"] for section in sections.values()), count)
+
+    def test_section_fallback_rejects_invalid_event_order_without_publishing_arc(self):
+        planner, clips = self._long_event_planner(
+            self._section_fallback_writer(section_map={"M1": 9, "M2": 2}),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "could not assign every source action in order"):
+            planner._plan_music_arc(
+                clips, "Maya opens the red door. Maya hands the lantern to Leo.",
+            )
+
+        checkpoint = planner._planning_resume_checkpoint
+        self.assertNotIn("music_creative_arc", checkpoint)
+        self.assertIn("music_creative_outline_draft", checkpoint)
+        self.assertNotIn("music_creative_outline_sections", checkpoint)
+
+    def test_section_fallback_rejects_wrong_actor_and_keeps_accepted_batch_checkpoint(self):
+        planner, clips = self._long_event_planner(
+            self._section_fallback_writer(
+                section_map={"M1": 2, "M2": 9}, wrong_m2_actor=True,
+            ),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "could not produce usable shot plans"):
+            planner._plan_music_arc(
+                clips, "Maya opens the red door. Maya hands the lantern to Leo.",
+            )
+
+        checkpoint = planner._planning_resume_checkpoint
+        sections = checkpoint["music_creative_outline_sections"]
+        self.assertEqual(sections["0"]["count"], 8)
+        self.assertEqual(sections["8"]["count"], 1)
+        self.assertEqual(checkpoint["music_arc_section_event_map"], {"M1": 2, "M2": 9})
+        self.assertNotIn("music_creative_arc", checkpoint)
+
+        retry = self._section_fallback_writer(section_map={"M1": 2, "M2": 9})
+        planner._generate = retry
+        completed = planner._plan_music_arc(
+            clips, "Maya opens the red door. Maya hands the lantern to Leo.",
+        )
+        self.assertEqual(completed[2]["source_event_ids"], ["M1"])
+        self.assertEqual(completed[9]["source_event_ids"], ["M2"])
+        self.assertEqual([schema["maxItems"] for schema in retry.section_schemas], [3])
 
 
 if __name__ == "__main__":

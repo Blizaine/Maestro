@@ -64,6 +64,38 @@ class H3CharacterLibraryTests(unittest.TestCase):
             finally:
                 os.chdir(original_cwd)
 
+    def test_character_import_root_is_limited_to_the_validated_workspace(self):
+        from services import character_library
+
+        original_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as directory:
+            os.chdir(directory)
+            try:
+                outputs = Path(directory) / "outputs"
+                workspace = outputs / "Web clips"
+                workspace.mkdir(parents=True)
+                clip = workspace / "sample.mp4"
+                clip.write_bytes(b"video")
+                other = outputs / "outside.mp4"
+                other.write_bytes(b"outside")
+
+                with self.assertRaisesRegex(ValueError, "outside the import workspace"):
+                    character_library.create_character(
+                        name="Outside", visual_path=str(other), visual_type="video",
+                        visual_root=workspace,
+                    )
+
+                with mock.patch.object(character_library, "_probe_duration", return_value=3.0), \
+                     mock.patch.object(character_library, "_video_has_audio", return_value=False):
+                    character = character_library.create_character(
+                        name="From URL", visual_path=str(clip), visual_type="video",
+                        visual_root=workspace,
+                    )
+                self.assertEqual(Path(character["visual"]["path"]).read_bytes(), b"video")
+                self.assertEqual(character["visual"]["duration_seconds"], 3.0)
+            finally:
+                os.chdir(original_cwd)
+
 
 class H3ReferenceDurationTests(unittest.TestCase):
     def test_water_filling_matches_h3_total_budget(self):

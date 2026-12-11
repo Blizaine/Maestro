@@ -71,6 +71,85 @@ class MusicNarrativeTests(unittest.TestCase):
         )
         self.assertEqual(contract_for(source)["events"], [])
 
+    def test_hand_held_camera_description_does_not_create_a_handoff(self):
+        for camera_style in ("hand held", "hand-held", "handheld"):
+            with self.subTest(camera_style=camera_style):
+                source = (
+                    f"Real {camera_style} shaky camera footage of Alex and Riley singing karaoke. "
+                    "Alex hands the microphone to Riley."
+                )
+                events = contract_for(source)["events"]
+                self.assertEqual([event["text"] for event in events], ["hands the microphone to Riley"])
+
+    def test_art_style_section_stays_in_context_without_source_events(self):
+        source = (
+            "Art style:\n"
+            "Hand-drawn 2D seinen anime, realistic adult anatomy, detailed ink "
+            "linework, textured cel shading."
+        )
+        contract = contract_for(source)
+
+        self.assertEqual(contract["source"], source)
+        self.assertEqual(contract["events"], [])
+
+    def test_unlabeled_ascii_hyphenated_hand_drawn_style_is_not_an_event(self):
+        source = "Hand-drawn 2D anime, detailed ink linework."
+
+        contract = contract_for(source)
+
+        self.assertEqual(contract["source"], source)
+        self.assertEqual(contract["events"], [])
+
+    def test_walking_cane_descriptions_are_static_but_walking_is_an_action(self):
+        static_descriptions = (
+            "Drake: brown hair, wooden walking cane and DRAKE patch.",
+            "Drake holds his wooden walking cane naturally.",
+        )
+        for source in static_descriptions:
+            with self.subTest(source=source):
+                self.assertEqual(contract_for(source)["events"], [])
+
+        walking = contract_for("Drake is walking across the room.")["events"]
+        self.assertEqual([event["text"] for event in walking], ["walking across the room"])
+        self.assertIn("drake", walking[0]["actor_aliases"])
+
+    def test_style_and_character_context_do_not_hide_story_events(self):
+        source = (
+            "Art style:\n"
+            "Hand-drawn 2D seinen anime, realistic adult anatomy, detailed ink linework.\n"
+            "Story:\n"
+            "Drake: brown hair, wooden walking cane and DRAKE patch.\n"
+            "Drake holds his wooden walking cane naturally.\n"
+            "Drake opens a notebook.\n"
+            "Ari walks along the shoreline.\n"
+            "Mira hands Drake a map, then draws a portrait."
+        )
+        contract = contract_for(source)
+
+        self.assertEqual(contract["source"], source)
+        self.assertEqual([event["text"] for event in contract["events"]], [
+            "opens a notebook",
+            "walks along the shoreline",
+            "hands Drake a map",
+            "draws a portrait",
+        ])
+        self.assertIn("drake", contract["events"][0]["actor_aliases"])
+
+    def test_hand_drawn_style_does_not_hide_general_prose_actions(self):
+        source = (
+            "Ari walks along the shoreline.\n"
+            "Art style:\n"
+            "Hand-drawn 2D anime, detailed ink linework.\n\n"
+            "Drake opens a notebook."
+        )
+        contract = contract_for(source)
+
+        self.assertEqual(contract["source"], source)
+        self.assertEqual([event["text"] for event in contract["events"]], [
+            "walks along the shoreline",
+            "opens a notebook",
+        ])
+
     def test_sailor_description_extracts_only_climb_and_sailing_actions(self):
         source = (
             "A cinematic coastal folk music video. Ari, an adult sailor in a navy "
@@ -152,7 +231,7 @@ class MusicNarrativeTests(unittest.TestCase):
             "moves, then finishes in the same pose so the clip loops smoothly."
         )
         contract = contract_for(source)
-        self.assertEqual(contract["revision"], 4)
+        self.assertEqual(contract["revision"], 7)
         self.assertEqual(contract["source"], source)
         self.assertIn("spins, footwork and floor moves", contract["source"])
         self.assertEqual(contract["events"], [])
@@ -174,7 +253,7 @@ class MusicNarrativeTests(unittest.TestCase):
         contract = contract_for(source)
         events = contract["events"]
 
-        self.assertEqual(contract["revision"], 4)
+        self.assertEqual(contract["revision"], 7)
         self.assertEqual([event["text"] for event in events], [
             "boards a small boat", "sails across the bay",
         ])
@@ -319,6 +398,18 @@ class MusicNarrativeTests(unittest.TestCase):
                     self.assertEqual(events[0]["kind"], "attack")
                 else:
                     self.assertEqual(events, [])
+
+    def test_framing_directives_leave_the_visible_prop_action_and_actor_intact(self):
+        contract = contract_for(
+            'Do not use Text in the Images besides two shots in which '
+            'Character X proudly presents a document titled "Run. Close the Door." '
+            'Use one shot where Character X stamps the word abgelehnt onto the paper.'
+        )
+        events = contract["events"]
+        self.assertEqual([event["kind"] for event in events], ["action", "action"])
+        self.assertEqual(events[0]["text"], 'presents a document titled "Run. Close the Door."')
+        self.assertEqual(events[1]["text"], "stamps the word abgelehnt onto the paper")
+        self.assertTrue(all("character x" in event["actor_aliases"] for event in events))
 
     def test_physical_shooting_and_throwing_remain_narrative_events(self):
         contract = contract_for(
@@ -548,6 +639,137 @@ class MusicNarrativeTests(unittest.TestCase):
             contract=contract, allocation=allocation, index=0,
         )
         self.assertIsNotNone(issue)
+
+    def test_drop_inflections_keep_actor_object_and_origin_with_from_out_of_equivalence(self):
+        source = (
+            "The wizard is the star. He is dropping magical music notes "
+            "from his Badbag."
+        )
+        contract = contract_for(source)
+        event = contract["events"][0]
+        allocation = [{"event_id": "M1", "clip_index": 0}]
+
+        self.assertEqual(event["text"], "dropping magical music notes from his Badbag")
+        self.assertIn("wizard", event["actor_aliases"])
+        for prompt in (
+            "The wizard is dropping magical music notes from his Badbag.",
+            "The wizard drops magical music notes from his Badbag.",
+            "The wizard dropped magical music notes out of his Badbag.",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIsNone(music_narrative_row_issue(
+                    {"source_event_ids": ["M1"], "video_prompt": prompt},
+                    contract=contract, allocation=allocation, index=0,
+                ))
+
+        rejected_prompts = (
+            "The dancer drops magical music notes out of his Badbag.",
+            "The wizard drops golden coins out of his Badbag.",
+            "The wizard drops magical music notes out of his satchel.",
+            "The wizard drops pebbles out of his Badbag decorated with magical music notes.",
+            "The wizard drops magical music notes out of his satchel decorated with a picture of Badbag.",
+            "The wizard drops magical music notes into his Badbag.",
+            "The wizard drops magical music notes onto his Badbag.",
+            "The wizard does not drop magical music notes out of his Badbag.",
+            "The caption mentions the wizard dropping magical music notes from his Badbag.",
+            'A sign reads, "The wizard drops magical music notes out of his Badbag."',
+            "The wizard plans to drop magical music notes out of his Badbag.",
+        )
+        for prompt in rejected_prompts:
+            with self.subTest(prompt=prompt):
+                self.assertIsNotNone(music_narrative_row_issue(
+                    {"source_event_ids": ["M1"], "video_prompt": prompt},
+                    contract=contract, allocation=allocation, index=0,
+                ))
+
+        reverse_source = contract_for(
+            "The wizard is the star. He is dropping magical music notes "
+            "out of his Badbag."
+        )
+        self.assertIsNone(music_narrative_row_issue(
+            {
+                "source_event_ids": ["M1"],
+                "video_prompt": "The wizard drops magical music notes from his Badbag.",
+            },
+            contract=reverse_source,
+            allocation=allocation,
+            index=0,
+        ))
+        for prompt in (
+            "The wizard drops magical music notes into his Badbag.",
+            "The wizard drops magical music notes onto his Badbag.",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIsNotNone(music_narrative_row_issue(
+                    {"source_event_ids": ["M1"], "video_prompt": prompt},
+                    contract=reverse_source, allocation=allocation, index=0,
+                ))
+
+    def test_drop_pronoun_antecedent_is_immediate_and_conservative(self):
+        ambiguous_sources = (
+            "The wizard hands the dancer a lantern. He is dropping magical music notes from his Badbag.",
+            "The wizard and the dancer are stars. He is dropping magical music notes from his Badbag.",
+            "The wizard is staring at the dancer. He is dropping magical music notes from his Badbag.",
+            "The wizard is talking about the dancer. He is dropping magical music notes from his Badbag.",
+            "The wizard is guiding Mira. He is dropping magical music notes from his Badbag.",
+            "The wizard is a guide for Mira. He is dropping magical music notes from his Badbag.",
+            "The wizard is the dancer's friend. He is dropping magical music notes from his Badbag.",
+            'The line says "The wizard is the star." He is dropping magical music notes from his Badbag.',
+            "Show the wizard on stage. He is dropping magical music notes from his Badbag.",
+            "He is dropping magical music notes from his Badbag.",
+        )
+        for source in ambiguous_sources:
+            with self.subTest(source=source):
+                event = contract_for(source)["events"][-1]
+                self.assertNotIn("actor_aliases", event)
+
+        switched_subject = contract_for(
+            "The wizard is the star. The dancer is the rival. "
+            "He is dropping magical music notes from his Badbag."
+        )["events"][0]
+        self.assertIn("dancer", switched_subject["actor_aliases"])
+        self.assertNotIn("wizard", switched_subject["actor_aliases"])
+
+        local_subject = contract_for(
+            "The wizard is the star. He watches the dancer dropping magical music notes from his Badbag."
+        )["events"][0]
+        self.assertIn("dancer", local_subject["actor_aliases"])
+        self.assertNotIn("wizard", local_subject["actor_aliases"])
+
+        explicit_local_subject = contract_for(
+            "The wizard is the star. The dancer drops magical music notes from her Badbag."
+        )["events"][0]
+        self.assertIn("dancer", explicit_local_subject["actor_aliases"])
+
+        local_pronoun_precedence = contract_for(
+            "The wizard is the star. The dancer enters, then he drops magical music notes from his Badbag."
+        )["events"][-1]
+        self.assertIn("dancer", local_pronoun_precedence["actor_aliases"])
+        self.assertNotIn("wizard", local_pronoun_precedence["actor_aliases"])
+
+    def test_drop_equivalence_does_not_cover_a_future_source_event(self):
+        contract = contract_for(
+            "The wizard is the star. He is dropping magical music notes from his Badbag. "
+            "The wizard opens the door."
+        )
+        allocation = [
+            {"event_id": "M1", "clip_index": 0},
+            {"event_id": "M2", "clip_index": 2},
+        ]
+        issue = music_narrative_row_issue(
+            {
+                "source_event_ids": ["M1"],
+                "video_prompt": (
+                    "The wizard drops magical music notes out of his Badbag, "
+                    "then opens the door."
+                ),
+            },
+            contract=contract,
+            allocation=allocation,
+            index=0,
+        )
+        self.assertIsNotNone(issue)
+        self.assertIn("future music narrative event M2", issue)
 
     def test_nonfantasy_boarding_and_sailing_are_narrative_actions(self):
         contract = contract_for("A passenger boards a boat, then sails across the bay.")

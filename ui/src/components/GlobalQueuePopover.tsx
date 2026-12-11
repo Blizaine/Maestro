@@ -18,6 +18,7 @@ import {
 import { useStore } from '../stores/useStore'
 import { formatEtaDuration } from '../lib/format'
 import { PROMPT_ENHANCEMENT_ACTIVITY } from '../lib/promptEnhancementActivity'
+import { getVideoPosterUrl } from '../lib/thumbnailCache'
 import { EnhancedJobReview } from './EnhancedJobReview'
 import type { GenerationJob } from '../types'
 
@@ -32,6 +33,32 @@ function compactStatus(value: string): string {
 function progressPercent(step: number, totalSteps: number, progress: number): number {
   if (totalSteps > 0) return Math.max(0, Math.min(100, (step / totalSteps) * 100))
   return Math.max(0, Math.min(100, progress * 100))
+}
+
+function queueThumbnailUrl(job: GenerationJob): string | null {
+  const preview = job.preview
+  if (!preview || typeof preview.url !== 'string' || !preview.url.trim()) return null
+  if (preview.kind === 'image') return preview.url
+  // Only managed files have a bounded server poster route; ephemeral preview
+  // videos are left alone so queue rendering never downloads a video to frame it.
+  if (preview.kind === 'video') return getVideoPosterUrl(preview.url, 480)
+  return null
+}
+
+function QueueThumbnail({ url }: { url: string }) {
+  const [failed, setFailed] = useState(false)
+  if (failed) return null
+  return (
+    <img
+      src={url}
+      alt=""
+      aria-hidden="true"
+      loading="lazy"
+      decoding="async"
+      className="h-10 w-[72px] shrink-0 rounded-md border border-border bg-black object-cover"
+      onError={() => setFailed(true)}
+    />
+  )
 }
 
 export function GlobalQueuePopover({
@@ -304,6 +331,9 @@ export function GlobalQueuePopover({
                   {studioJobs.map((job, index) => {
                     const percent = progressPercent(job.step, job.totalSteps, job.progress)
                     const isPromptPlanning = job.kind === 'prompt_enhancement'
+                    const savedPrompt = job.generationDetails?.params.prompt
+                    const prompt = typeof savedPrompt === 'string' ? savedPrompt.replace(/\s+/g, ' ').trim() : ''
+                    const thumbnailUrl = queueThumbnailUrl(job)
                     const label = job.phase || job.message || (
                       job.status === 'held'
                         ? 'Ready - waiting for Start Queue'
@@ -321,7 +351,9 @@ export function GlobalQueuePopover({
                             : job.status === 'failed' || job.status === 'cancelled'
                             ? <X size={11} className="shrink-0 text-indicator-warning" />
                             : <Clock size={11} className="shrink-0 text-text-muted" />}
+                          {thumbnailUrl && <QueueThumbnail key={thumbnailUrl} url={thumbnailUrl} />}
                           <div className="min-w-0 flex-1">
+                            {prompt && <div className="truncate text-[11px] font-medium text-text-primary" title={prompt}>{prompt}</div>}
                             <div className="truncate text-[10px] text-text-secondary">{label}</div>
                             <div className="text-[9px] text-text-muted">
                               {job.kind === 'editor_export'

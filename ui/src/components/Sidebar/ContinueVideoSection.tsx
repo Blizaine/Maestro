@@ -1,7 +1,9 @@
 import { useState, useRef, useCallback } from 'react'
 import { X, Film } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import * as api from '../../api/client'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import { VideoInputPreview } from '../shared/VideoInputPreview'
 
 export function ContinueVideoSection() {
@@ -13,7 +15,9 @@ export function ContinueVideoSection() {
   const clearContinueVideo = useStore(s => s.clearContinueVideo)
   const inputVideoStrength = useStore(s => s.params.input_video_strength ?? 1.0)
   const setParam = useStore(s => s.setParam)
-  const previewUrl = continueVideoPath
+  const previewUrl = continueVideoUrl.startsWith('/api/v1/file/')
+    ? continueVideoUrl
+    : continueVideoPath
     ? continueVideoPath.includes('/api/v1/file/') || continueVideoPath.includes('/api/v1/uploads/')
       ? continueVideoPath
       : api.getFileUrl(continueVideoPath.replace(/\\/g, '/').split('/').pop() || continueVideoPath)
@@ -23,13 +27,32 @@ export function ContinueVideoSection() {
   const [uploading, setUploading] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
-  const handleUpload = useCallback(async (file: File) => {
-    if (!file.type.startsWith('video/')) {
-      setError('Please upload a video file')
-      return
-    }
+  const handleUpload = useCallback(async (media: File | WebMediaAsset) => {
     setError(null)
     setUploading(true)
+    if (!(media instanceof File)) {
+      try {
+        if (media.type !== 'video') {
+          setError('Please import a video file')
+          return false
+        }
+        const source = webMediaSource(media)
+        const file = new File([], source.filename, { type: 'video/mp4' })
+        setContinueVideo(file, source.path, source.url, source.duration_seconds)
+      } catch {
+        setError('Failed to import video')
+        return false
+      } finally {
+        setUploading(false)
+      }
+      return
+    }
+    const file = media
+    if (!file.type.startsWith('video/')) {
+      setError('Please upload a video file')
+      setUploading(false)
+      return
+    }
     try {
       const result = await api.uploadImage(file)
       const url = URL.createObjectURL(file)
@@ -58,9 +81,10 @@ export function ContinueVideoSection() {
 
   return (
     <div className="space-y-2">
-      <label className="text-[11px] text-text-muted uppercase tracking-wider block">
-        Source Video to Extend
-      </label>
+      <div className="flex items-center justify-between gap-2">
+        <label className="text-[11px] text-text-muted uppercase tracking-wider">Source Video to Extend</label>
+        <MediaUrlImportButton label="video to extend" kind="video" disabled={uploading} onAsset={handleUpload} />
+      </div>
 
       {!continueVideo ? (
         <div

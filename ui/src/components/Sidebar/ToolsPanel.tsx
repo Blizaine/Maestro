@@ -7,24 +7,34 @@ import { MediaFinishingControls } from './MediaFinishingControls'
 import { dlssSpatialOptions, useDlssAvailability } from '../../lib/mediaFlow'
 import { FaceRefinerButton } from '../Characters/FaceRefiner'
 import { GalleryInput } from '../shared/GalleryInput'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
+import { flashvsrOptions } from '../../lib/flashvsr'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
+import {
+  isKandinskyImageSrMethod,
+  isKandinskySrMethod,
+  kandinskyImageSrOptions,
+  kandinskyVideoSrOptions,
+  normalizeKandinskyCreativity,
+} from '../../lib/kandinskySr'
 
 // Upscale methods — same set as Post Processing's Spatial Upsampling, minus the
 // VAE options (those are tied to the generation pipeline, not a standalone clip).
 const upscaleMethods = [
   { value: '', label: 'Original size (temporal only)' },
   ...dlssSpatialOptions,
-  { value: 'flashvsr2', label: 'FlashVSR 2x' },
-  { value: 'flashvsr3', label: 'FlashVSR 3x' },
-  { value: 'flashvsr4', label: 'FlashVSR 4x' },
-  { value: 'flashvsr2pass2', label: 'FlashVSR Two Pass 2x' },
-  { value: 'flashvsr2pass4', label: 'FlashVSR Two Pass 4x' },
+  ...flashvsrOptions,
+  ...kandinskyVideoSrOptions,
+  { value: 'h3_regenerate_ic', label: 'H3 Regenerate 2K IC (Experimental)' },
   { value: 'lanczos1.5', label: 'Lanczos 1.5x (fast)' },
   { value: 'lanczos2', label: 'Lanczos 2x (fast)' },
 ]
 
 const imageUpscaleMethods = [
   ...dlssSpatialOptions,
-  { value: 'flashvsr2', label: 'FlashVSR 2x (AI detail)' },
+  ...kandinskyImageSrOptions,
+  { value: 'flashvsr2', label: 'FlashVSR v1.1 2× (AI detail)' },
+  { value: 'flashvsrplus2', label: 'FlashVSR+ Turbo 2× (AI detail)' },
   { value: 'lanczos1.5', label: 'Lanczos 1.5x (fast)' },
   { value: 'lanczos2', label: 'Lanczos 2x (fast)' },
   { value: 'lanczos3', label: 'Lanczos 3x (fast)' },
@@ -98,11 +108,16 @@ export function ToolsPanel({
     }
   }, [mediaKind, method, setMethod, tool])
 
-  const handleSourceUpload = async (file: File) => {
+  const handleSourceUpload = async (media: File | WebMediaAsset) => {
     setUploading(true)
     try {
-      const r = await api.uploadImage(file)  // /api/v1/upload handles video too
-      setSource({ path: r.path, name: file.name, url: r.url })
+      if (media instanceof File) {
+        const r = await api.uploadImage(media)  // /api/v1/upload handles video too
+        setSource({ path: r.path, name: media.name, url: r.url })
+      } else {
+        const source = webMediaSource(media)
+        setSource({ path: source.path, name: source.filename, url: source.url })
+      }
     } catch (e) {
       console.error('Source upload failed:', e)
       return false
@@ -115,11 +130,16 @@ export function ToolsPanel({
     if (currentMatchesMedia && current) setSource({ path: current.name, name: current.name, url: current.url })
   }
 
-  const handleVcUpload = async (index: number, file: File) => {
+  const handleVcUpload = async (index: number, media: File | WebMediaAsset) => {
     setVcUploading(index)
     try {
-      const r = await api.uploadAudio(file)
-      setRevoiceRef(index, { filename: file.name, path: r.path })
+      if (media instanceof File) {
+        const r = await api.uploadAudio(media)
+        setRevoiceRef(index, { filename: media.name, path: r.path })
+      } else {
+        const source = webMediaSource(media)
+        setRevoiceRef(index, { filename: source.filename, path: source.path })
+      }
     } catch (e) {
       console.error('Voice ref upload failed:', e)
     } finally {
@@ -134,6 +154,9 @@ export function ToolsPanel({
     || (tool === 'revoice' && hasRefs)
   )
   const flashvsrOff = flashvsrMode === 0 && method.startsWith('flashvsr')
+  const kandinskyMethod = isKandinskySrMethod(method)
+  const kandinskyImageMethod = mediaKind === 'image' && isKandinskyImageSrMethod(method)
+  const kandinskyCreativity = normalizeKandinskyCreativity(customSettings?.kandinsky_creativity)
 
   const handleRun = () => {
     // setToolsTool is synchronous; reading from the store immediately after
@@ -172,9 +195,12 @@ export function ToolsPanel({
 
       {/* Source media — upload, or use the matching gallery selection. */}
       <div>
-        <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1.5 block">
-          Source {mediaKind === 'image' ? 'Image' : 'Clip'}
-        </label>
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <label className="text-[11px] text-text-muted uppercase tracking-wider">
+            Source {mediaKind === 'image' ? 'Image' : 'Clip'}
+          </label>
+          {mediaKind === 'video' && <MediaUrlImportButton label="source clip" kind="video" disabled={uploading} onAsset={handleSourceUpload} />}
+        </div>
         {sourcePath ? (
           <div className="bg-bg-tertiary border border-border rounded-lg p-2 space-y-2">
             {sourceUrl && mediaKind === 'video' && (
@@ -230,14 +256,34 @@ export function ToolsPanel({
           <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1.5 block">Upscale Method</label>
           <select
             value={method}
-            onChange={e => { setMethod(e.target.value); if (e.target.value.startsWith('flashvsr')) setParam('temporal_upsampling', '') }}
+            onChange={e => {
+              const value = e.target.value
+              setMethod(value)
+              if (value.startsWith('flashvsr') || value === 'h3_regenerate_ic') setParam('temporal_upsampling', '')
+              if (isKandinskyImageSrMethod(value)) {
+                setParam('custom_settings', {
+                  ...(customSettings || {}),
+                  kandinsky_creativity: normalizeKandinskyCreativity(customSettings?.kandinsky_creativity),
+                })
+              }
+            }}
             className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
           >
             {(mediaKind === 'image' ? imageUpscaleMethods : upscaleMethods).map(o => (
               <option key={o.value} value={o.value} disabled={dlss.disabled(o.value)}>{dlss.label(o.value, o.label)}</option>
             ))}
           </select>
-          {!method.startsWith('flashvsr') && <MediaFinishingControls spatial={method} temporal={temporal}
+          {kandinskyImageMethod && <label className="block mt-3 space-y-1.5">
+            <span className="flex items-center justify-between text-[11px] text-text-muted uppercase tracking-wider">
+              <span>Creativity</span><span className="text-text-secondary normal-case">{kandinskyCreativity}</span>
+            </span>
+            <input type="range" min={0} max={8} step={1} value={kandinskyCreativity}
+              onChange={event => setParam('custom_settings', {
+                ...(customSettings || {}),
+                kandinsky_creativity: Number(event.target.value),
+              })} className="w-full" />
+          </label>}
+          {!kandinskyMethod && !method.startsWith('flashvsr') && method !== 'h3_regenerate_ic' && <MediaFinishingControls spatial={method} temporal={temporal}
             onTemporal={value => setParam('temporal_upsampling', value)} options={customSettings || {}} image={mediaKind === 'image'}
             onOptions={value => setParam('custom_settings', value)} />}
           {flashvsrOff && (
@@ -246,7 +292,11 @@ export function ToolsPanel({
             </p>
           )}
           <p className="text-[10px] text-text-muted mt-1.5 leading-snug">
-            FlashVSR is model-based super-resolution (sharper, slower; weights download on first use). Lanczos is a fast classic resize.
+            {kandinskyMethod
+              ? `Kandinsky model weights download the first time you run them.${mediaKind === 'video' ? ' Video uses two fixed steps and does not need a prompt.' : ''}`
+              : method === 'h3_regenerate_ic'
+              ? 'Refine a single draft from 3.75 to 14.37 seconds at up to 2560 × 1440. Weights download on first use.'
+              : 'FlashVSR is model-based super-resolution (sharper, slower; weights download on first use). Lanczos is a fast classic resize.'}
             {mediaKind === 'video' ? " The clip's audio is preserved." : ''}
           </p>
         </div>
@@ -312,9 +362,15 @@ export function ToolsPanel({
             const label = revoiceMode === 'two' ? (idx === 0 ? 'Voice A' : 'Voice B') : 'Reference Voice'
             return (
               <div key={idx}>
-                {(!ref || !ref.path) && <GalleryInput kind="audio"
-                  label={`Revoice ${label.toLowerCase()}`} onFile={file => handleVcUpload(idx, file)}
-                  disabledReason={vcUploading === idx ? `Uploading ${label.toLowerCase()}…` : undefined} />}
+                {(!ref || !ref.path) && <>
+                  <GalleryInput kind="audio"
+                    label={`Revoice ${label.toLowerCase()}`} onFile={file => handleVcUpload(idx, file)}
+                    disabledReason={vcUploading === idx ? `Uploading ${label.toLowerCase()}…` : undefined} />
+                  <div className="mb-1.5 flex justify-end">
+                    <MediaUrlImportButton label={`Revoice ${label.toLowerCase()}`} kind="audio"
+                      disabled={vcUploading === idx} onAsset={asset => handleVcUpload(idx, asset)} />
+                  </div>
+                </>}
                 <label className="text-[10px] text-text-muted uppercase tracking-wider mb-1 block">{label}</label>
                 {!ref || !ref.path ? (
                   <div

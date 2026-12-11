@@ -1,7 +1,7 @@
 # Local LLM CUDA runtime
 
-Maestro's local writer uses a separate **llama-server** process. CUDA working in
-PyTorch does not establish that this executable supports CUDA.
+Most Maestro local writers use a separate **llama-server** process. The WanGP
+Qwen4 options use a separate Python worker with WanGP's inference engine.
 
 When **Settings → LLM → CUDA** is selected, device detection allows up to
 120 seconds for llama-server startup. A timeout means CUDA availability could
@@ -10,6 +10,65 @@ captured, including any driver or library messages. Only a completed check
 with actual CUDA device rows permits GPU loading; a partial device list from
 a timed-out process is not accepted. Maestro keeps the selected device and
 does not switch to CPU automatically.
+
+## Qwen4 35B A3B Uncensored
+
+Choose **Qwen4 35B A3B Uncensored (Text, Experimental)** in
+**Settings → Integrations → LLM Model** with **Local** and **CUDA**.
+Studio can use the same writer or select it under **Studio Prompt Enhancer**
+when Experimental settings are enabled.
+
+Maestro downloads [Kitani’s Q4_K_M GGUF](https://huggingface.co/kitaniai/Qwen4-35B-A3B-Uncensored-GGUF/tree/4701ec8c1c1ed131546f1d7614e46fdf4d8f3a76)
+on first use. The 36 GB file contains a 13.11 GiB n-gram table that llama.cpp
+keeps in system RAM. The release provides text generation. Use a
+vision-capable writer for jobs that need the LLM to inspect images.
+
+The 24 GB CUDA profile uses a 32,768-token context, one server slot,
+Flash Attention, Q8 key and value caches, and automatic GPU placement.
+The fit targets 1.5 GiB of free VRAM. Allow at least 32 GB of system RAM and
+40 GB of free disk space for the model and runtime. A separate runtime
+cache uses [llama.cpp b12973](https://github.com/ggml-org/llama.cpp/releases/tag/b12973)
+or a compatible newer build.
+
+Short and schema-constrained requests use direct answers. General creative
+enhancement can use Qwen4’s low reasoning tier with up to 1,024 reasoning
+tokens. Individual workflows can request a different budget. Sampling uses
+a top-k of 20 with temperature 0.7 and top-p 0.80 for direct answers, or
+temperature 1.0 and top-p 0.95 with thinking enabled.
+
+## Qwen4 35B A3B with WanGP
+
+In **Settings → Integrations → LLM Model**, choose **WanGP Auto** or
+**WanGP Low VRAM** with the Local provider. You can use either selection for
+Director or under **Studio Prompt Enhancer**. The first load downloads the
+selected weights, shared components, and CUDA kernels into Maestro's LLM cache.
+Both profiles are experimental text writers.
+
+- **Auto** chooses IQ4_XS for most GPUs, IQ2_XS on systems below 24 GB VRAM
+  with less than 32 GB of system RAM, or NVFP4 on supported RTX 50-series
+  cards with at least 24 GB VRAM. It uses DFlash2 on compatible systems with
+  at least 16 GB VRAM and WanGP LM decoding kernels. The existing MTP setting selects native MTP instead
+  of DFlash2 on that hardware tier.
+- **Low VRAM** uses IQ2_XS and runs without a draft model. Use this when
+  memory is tight or you want to prioritize speed over weight precision.
+- On 8–12 GB GPUs, the worker enables WanGP's faster CPU expert path.
+  It places frequently used experts on the GPU, uses system RAM for the
+  rest, and reads the n-gram table from a memory-mapped file. The context
+  limit is 65,536 tokens. WanGP selects a Q4 KV cache on compatible GPUs
+  and uses its INT8 or BF16 fallback elsewhere. The standard GGUF path
+  runs the recurrent layers without CUDA graph capture.
+
+These profiles target NVIDIA RTX 30-series or newer GPUs with at least 8 GB
+VRAM on Windows or Linux. The kernel wheels require Python 3.11 with Torch
+2.10.0 and CUDA 13, or Python 3.10 with Torch 2.7.1 and CUDA 12.8. Allow about
+24–32 GiB of disk space for one model profile and its runtime. Additional
+profiles share the tokenizer, n-gram table, and other common files. Plan
+for at least 32 GB of system RAM when using the heavier quantizations.
+
+Maestro owns startup and shutdown of the worker and preserves the independent
+llama.cpp Qwen4 option. The WanGP worker uses the checkpoint's own chat
+format with the publisher's refusal edit. Structured requests provide their
+schema to the writer and use Maestro's existing output validation.
 
 ## Underdog Saluki 27B
 
@@ -35,9 +94,8 @@ is unchanged.
 
 The file includes an MTP prediction head. Ordinary decoding is the default;
 enable **MTP acceleration — Experimental** below the local LLM options to try
-native speculative decoding. The toggle applies only to verified MTP-capable
-weights, currently this Saluki file. The existing Qwen3.8 no-MTP quant and Gemma
-models continue to use ordinary decoding. It also applies to a separate local
+native speculative decoding. The toggle applies to MTP-capable writers,
+including this Saluki file and WanGP Qwen4 Auto on supported GPUs. It also applies to a separate local
 enhancement writer when that writer supports MTP.
 
 The preference takes effect on the next writer load; saving it does not unload

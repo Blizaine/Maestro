@@ -14,6 +14,7 @@ export const MODEL_VISIBILITY_GROUPS = [
   { scope: 'video:recast', label: 'Video · Recast' },
   { scope: 'video:inpaint', label: 'Video · Inpaint' },
   { scope: 'image:generate', label: 'Image · Generate' },
+  { scope: 'image:image_edit', label: 'Image · Edit' },
   { scope: 'image:inpaint', label: 'Image · Inpaint' },
   { scope: 'image:outpaint', label: 'Image · Outpaint' },
   { scope: 'audio:speech', label: 'Audio · Speech' },
@@ -28,9 +29,11 @@ export type ModelVisibilityOverrides = Partial<Record<ModelVisibilityScope, Reco
 // also supplies the unchanged image, audio and video editing workflows.
 const H3_AND_LTX_DEFAULTS = ['minimax_h3', 'minimax_h3_fused_turbo', 'ltx2_25'] as const
 const H3_REFERENCE_DEFAULTS = ['minimax_h3_ref2va', 'minimax_h3_ref2va_fused_turbo'] as const
+const H3_FRAMES_DEFAULTS = [...H3_AND_LTX_DEFAULTS, 'minimax_h3_pika_flex'] as const
+const H3_REFERENCES_DEFAULTS = [...H3_REFERENCE_DEFAULTS, 'minimax_h3_ref2va_pika_flex'] as const
 export const DEFAULT_MODELS_BY_SCOPE: Partial<Record<ModelVisibilityScope, readonly string[]>> = {
-  'video:frames': H3_AND_LTX_DEFAULTS,
-  'video:references': H3_REFERENCE_DEFAULTS,
+  'video:frames': H3_FRAMES_DEFAULTS,
+  'video:references': H3_REFERENCES_DEFAULTS,
   'video:avatar': ['longcat_avatar', 'longcat_avatar_multi'],
   'video:extend': [...H3_AND_LTX_DEFAULTS, ...H3_REFERENCE_DEFAULTS],
   'video:blend': [...H3_AND_LTX_DEFAULTS, ...H3_REFERENCE_DEFAULTS],
@@ -62,7 +65,8 @@ export function getModelVisibilityScope(state: {
   editSubMode?: EditSubMode
 }): ModelVisibilityScope {
   if (state.generationMode === 'image') {
-    return state.studioImageWorkflow === 'inpaint' ? 'image:inpaint'
+    return state.studioImageWorkflow === 'image_edit' ? 'image:image_edit'
+      : state.studioImageWorkflow === 'inpaint' ? 'image:inpaint'
       : state.studioImageWorkflow === 'outpaint' ? 'image:outpaint' : 'image:generate'
   }
   if (state.generationMode === 'audio') {

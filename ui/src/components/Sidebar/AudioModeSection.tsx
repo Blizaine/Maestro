@@ -1,3 +1,5 @@
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import { useEffect, useState } from 'react'
 import { Plus, X } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
@@ -123,7 +125,7 @@ export function AudioModeSection() {
     })
   }
 
-  const handleLegacyUpload = async (file: File, paramKey: 'audio_guide' | 'audio_guide2' | 'video_guide', setFilename: (n: string | null) => void) => {
+  const handleLegacyUpload = async (file: File | WebMediaAsset, paramKey: 'audio_guide' | 'audio_guide2' | 'video_guide', setFilename: (n: string | null) => void) => {
     setUploading(true)
     try {
       // Route audio_guide uploads through /api/v1/upload-audio, which
@@ -134,9 +136,9 @@ export function AudioModeSection() {
       // keep using the generic /api/v1/upload because the FULL video is
       // the input — extracting audio would defeat the purpose.
       const isAudioGuide = paramKey === 'audio_guide' || paramKey === 'audio_guide2'
-      const result = isAudioGuide
-        ? await api.uploadAudio(file)
-        : await api.uploadImage(file)
+      const result = file instanceof File
+        ? await (isAudioGuide ? api.uploadAudio(file) : api.uploadImage(file))
+        : webMediaSource(file)
       setParam(paramKey as keyof import('../../types').GenerateParams, result.path)
       // For video-uploaded-as-audio_guide, the file the backend stored is
       // an extracted WAV with a generated name. Show the original filename
@@ -144,7 +146,7 @@ export function AudioModeSection() {
       // path points to the extracted WAV.
       setFilename(file.name)
       if (paramKey === 'audio_guide' && !isAudioOnly) {
-        const dur = await getAudioDuration(file)
+        const dur = file instanceof File ? await getAudioDuration(file) : file.duration
         if (dur && dur > 0) setDurationSeconds(Math.round(dur * 10) / 10)
       }
     } catch (e) {
@@ -155,16 +157,17 @@ export function AudioModeSection() {
     }
   }
 
-  const handleVoiceUpload = async (file: File, index: number) => {
+  const handleVoiceUpload = async (file: File | WebMediaAsset, index: number) => {
     setUploading(true)
     setError('')
     const uploadModel = params.model_type
     try {
-      const result = await api.uploadAudio(file)
-      if (useStore.getState().params.model_type !== uploadModel) return
+      const result = file instanceof File ? await api.uploadAudio(file) : webMediaSource(file)
+      if (useStore.getState().params.model_type !== uploadModel) return false
       setTtsVoiceFile(index, file.name, result.path)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Voice upload failed.')
+      return false
     } finally {
       setUploading(false)
     }
@@ -286,6 +289,8 @@ export function AudioModeSection() {
                     label={uploading ? '...' : 'Drop voice audio or video'}
                     accept=".wav,.mp3,.flac,.ogg,.m4a,.aac,.mp4,.mov,.mkv,.webm"
                     filename={voice.filename}
+                    urlImport={<MediaUrlImportButton kind="audio" label={'speech voice ' + (i + 1)}
+                      disabled={uploading || modelOptionsLoading} onAsset={asset => handleVoiceUpload(asset, i)} />}
                     onFile={f => handleVoiceUpload(f, i)}
                     onClear={() => clearVoice(i)}
                   />
@@ -362,6 +367,8 @@ export function AudioModeSection() {
             label={uploading ? 'Uploading...' : 'Drop audio or video (audio will be extracted)'}
             accept=".wav,.mp3,.flac,.ogg,.m4a,.mp4,.mov,.mkv,.webm,.avi,.m4v"
             filename={audioGuideFilename}
+            urlImport={<MediaUrlImportButton kind="audio" label="audio prompt source" disabled={uploading}
+              onAsset={asset => handleLegacyUpload(asset, 'audio_guide', setAudioGuideFilename)} />}
             onFile={file => handleLegacyUpload(file, 'audio_guide', setAudioGuideFilename)}
             onClear={() => {
               setParam('audio_guide', undefined)
@@ -407,6 +414,8 @@ export function AudioModeSection() {
             label={uploading ? 'Uploading...' : 'Drop video file (.mp4)'}
             accept=".mp4,.webm,.mkv"
             filename={restoredVideoGuideFilename}
+            urlImport={<MediaUrlImportButton kind="video" label="control video" disabled={uploading}
+              onAsset={asset => handleLegacyUpload(asset, 'video_guide', setVideoGuideFilename)} />}
             videoUrl={restoredVideoGuideFilename ? api.getFileUrl(restoredVideoGuideFilename) : undefined}
             onFile={file => handleLegacyUpload(file, 'video_guide', setVideoGuideFilename)}
             onClear={() => {

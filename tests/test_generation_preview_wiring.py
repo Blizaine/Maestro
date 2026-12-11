@@ -17,6 +17,17 @@ APP = Path(__file__).resolve().parents[1] / "app"
 sys.path.insert(0, str(APP))
 
 from services.generation_preview import configured_preview_mode, preview_mode
+from services.memory_runtime import RuntimeSelection
+
+
+def legacy_runtime_selection():
+    app_dir = APP.resolve()
+    return RuntimeSelection(
+        backend="legacy",
+        app_dir=app_dir,
+        module_root=app_dir,
+        package_dir=app_dir / "mmgp",
+    )
 
 
 def isolated_function(path, name, namespace):
@@ -38,7 +49,9 @@ def test_system_config_defaults_only_when_saved_preference_is_missing(saved_mode
             server_config=config,
             attention_modes_supported=[],
             args=SimpleNamespace(vram_safety_coefficient=0.8),
+            memory_runtime_selection=legacy_runtime_selection(),
         ),
+        "_app_dir": str(APP),
         "_APP_VERSION": "test",
         "configured_preview_mode": configured_preview_mode,
         "_get_linked_model_folders": lambda: [],
@@ -96,6 +109,7 @@ def make_callback(mode="off", decoder=None, sender=None, handler=None, config=No
         "transformer_type": "test-model", "offloadobj": SimpleNamespace(tiny_vae=decoder, preview_notice=None),
         "wan_model": None, "merge_status_context": lambda status, phase: phase,
         "format_time": lambda seconds: "0s",
+        "sagegp_runtime": SimpleNamespace(set_step=mock.Mock()),
     }
     build = isolated_function("wgp.py", "build_callback", namespace)
     callback = build({}, SimpleNamespace(), sender or (lambda cmd, data=None: events.append((cmd, data))),
@@ -110,6 +124,16 @@ def test_off_skips_model_handler_and_latent_capture_but_keeps_progress():
     callback.close_preview()
     ns["get_model_handler"].assert_not_called()
     assert [cmd for cmd, _ in events] == ["progress"]
+
+
+def test_named_model_phases_keep_separate_totals_from_denoising():
+    callback, gen, events, namespace = make_callback()
+    callback(1, override_num_inference_steps=42, progress_unit="layers", progress_title="Encoding Prompt")
+    assert events[-1] == ("progress", [(2, 42), "Encoding Prompt | 0s", 42, "layers"])
+    assert gen["num_inference_steps"] == 24
+    namespace["sagegp_runtime"].set_step.assert_not_called()
+    callback(0)
+    assert events[-1] == ("progress", [(1, 24), "Denoising | 0s", 24])
 
 
 def test_explicit_internal_off_does_not_inherit_live_video_default():
@@ -258,10 +282,22 @@ def test_window_preparation_clears_old_media_before_next_callback():
 def isolated_profile_setup(decoder, error):
     tree = ast.parse((APP / "wgp.py").read_text(encoding="utf-8"))
     load = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "load_models")
+    initialize_kwargs = next(
+        node for node in load.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "kwargs" for target in node.targets)
+        and isinstance(node.value, ast.Dict)
+    )
     index = next(i for i, node in enumerate(load.body) if isinstance(node, ast.Assign)
                  and any(isinstance(target, ast.Name) and target.id == "previous_last_offload" for target in node.targets))
+    recovery_index = next(
+        i for i, node in enumerate(load.body[index + 1 :], start=index + 1)
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "preview_profile_failed"
+    )
     return_nodes = ast.parse("return wan_model, offloadobj").body
-    body = [ast.Global(names=["preview_decoder", "wan_model", "offloadobj"])] + load.body[index:index + 4] + return_nodes
+    body = [ast.Global(names=["preview_decoder", "wan_model", "offloadobj"]), initialize_kwargs]
+    body += load.body[index:recovery_index + 1] + return_nodes
     function = ast.FunctionDef(name="recover_profile", args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[],
                                                                         kw_defaults=[], defaults=[]),
                                body=body, decorator_list=[])
@@ -270,10 +306,11 @@ def isolated_profile_setup(decoder, error):
     fresh_model, fresh_offload = object(), SimpleNamespace()
     old_pipeline = {"transformer": object(), "tiny_vae": decoder}
     ns = {"preview_decoder": decoder, "preview_key": "taeh3", "pipe": old_pipeline,
-          "mmgp_profile": 1, "compile_modules": "", "loras_transformer": [], "perc_reserved_mem_max": 0.5,
+          "mmgp_profile": 1, "profile": 1, "compile_modules": "", "loras_transformer": [], "perc_reserved_mem_max": 0.5,
           "vram_safety_coefficient": 0.9, "transformer_dtype": torch.float16, "kwargs": {},
           "gc": SimpleNamespace(collect=mock.Mock()), "args": SimpleNamespace(gpu=""), "torch": torch,
           "model_type": "h3", "override_profile": 1, "output_type": "video", "preview_gen": {}, "model_kwargs": {},
+          "memory_runtime_selection": legacy_runtime_selection(),
           "wan_model": object(), "offloadobj": None,
           "offload": SimpleNamespace(LoadingCancelled=cancelled, last_offload_obj=None, flush_torch_caches=mock.Mock()),
           "load_models": mock.Mock(return_value=(fresh_model, fresh_offload))}
@@ -545,7 +582,9 @@ def test_preview_endpoint_cannot_serve_completed_or_cross_job_media():
     cache.set_context("active", context)
     preview = cache.publish("active", Image.new("RGB", (4, 4)), context)
     jobs = {"active": {"status": "running"}, "finished": {"status": "completed"}, "other": {"status": "running"}}
+    access_check = mock.Mock()
     endpoint = isolated_function("launch.py", "get_generation_preview", {
+        "_agent_require_job_access": access_check,
         "_generation_previews": cache, "_jobs": jobs, "is_cancel_requested": lambda job: False,
         "HTTPException": HTTPException, "preview_response": preview_response, "Request": Request,
     })
@@ -555,3 +594,9 @@ def test_preview_endpoint_cannot_serve_completed_or_cross_job_media():
         with pytest.raises(HTTPException) as error:
             endpoint(job_id, preview["revision"], request)
         assert error.value.status_code == 404
+    assert access_check.call_args_list == [mock.call(name) for name in ("active", "finished", "other", "unknown")]
+    access_check.side_effect = HTTPException(status_code=404, detail="Job not available")
+    with mock.patch.object(cache, "get", side_effect=AssertionError("Denied clients must not read preview media")):
+        with pytest.raises(HTTPException) as denied:
+            endpoint("active", preview["revision"], request)
+    assert denied.value.status_code == 404
