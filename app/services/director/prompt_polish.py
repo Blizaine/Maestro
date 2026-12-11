@@ -9,13 +9,11 @@ Three modes:
 The setting is stored as `director_prompt_polish` in services config.
 """
 
-import os
 import re
 from functools import lru_cache
 from typing import Optional
 
-_ENHANCE_DIR = os.path.join(os.path.dirname(__file__), "..", "llm_guides", "enhance")
-_DIALECT_DIR = os.path.join(os.path.dirname(__file__), "..", "llm_guides", "dialect")
+from services.enhance_guides import get_enhance_guide
 
 
 # ── Image Prompt Sanitization (Layer 1) ──────────────────────────────────
@@ -1008,96 +1006,14 @@ def sanitize_image_prompt(
 
 
 
-# Map architecture prefixes to guide filenames (mirrors enhance_guides.py)
-_VIDEO_ARCH_MAP = {
-    "minimax_h3_ref2va": "minimax_h3_ref2va_video",
-    "minimax_h3": "minimax_h3_video",
-    "ltx2": "ltx2_video",
-    "ltxv": "ltx2_video",
-    "t2v": "wan_video",
-    "i2v": "wan_video",
-    "ti2v": "wan_video",
-    "animate": "wan_video",
-    "wanmove": "wan_video",
-    "ovi": "wan_video",
-    "lucy": "wan_video",
-    "multitalk": "wan_video",
-    "phantom": "wan_video",
-    "fun_inp": "wan_video",
-    "alpha": "wan_video",
-    "fantasy": "wan_video",
-    "chrono": "wan_video",
-    "flf2v": "wan_video",
-    "hunyuan": "wan_video",
-    "heartmula": "wan_video",
-}
-
-_IMAGE_ARCH_MAP = {
-    "qwen_image_edit": "qwen_image_edit",
-    "qwen_image_layered": "qwen_image_edit",
-    "qwen_image": "qwen_image_edit",
-    "flux": "flux_image",
-    "z_image": "flux_image",
-}
-
-
-def _match_arch(model_type: str, arch_map: dict) -> str:
-    """Find the longest matching architecture prefix."""
-    from services.enhance_guides import model_architecture
-
-    model_lower = model_architecture(model_type).lower()
-    best_key = ""
-    for prefix in arch_map:
-        if model_lower.startswith(prefix) and len(prefix) > len(best_key):
-            best_key = prefix
-    return arch_map.get(best_key, "")
-
-
-def _load_file(filepath: str) -> Optional[str]:
-    if os.path.isfile(filepath):
-        with open(filepath, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    return None
-
-
 def get_video_guide(video_model: str, mode: str = "full") -> str:
-    """Get the video prompt guide for a model.
-
-    Args:
-        video_model: Model type string (e.g., "ltx2_22B_distilled")
-        mode: "full" for complete enhance guide, "light" for dialect cheat sheet
-
-    Returns:
-        Guide text or empty string.
-    """
-    base = _match_arch(video_model, _VIDEO_ARCH_MAP) or "generic_video"
-    if mode == "full":
-        guide = _load_file(os.path.join(_ENHANCE_DIR, f"{base}.md"))
-    else:
-        guide = _load_file(os.path.join(_DIALECT_DIR, f"{base}.md"))
-    if guide:
-        print(f"[PromptPolish] Loaded {mode} video guide: {base}.md")
-    return guide or ""
+    return get_enhance_guide(video_model, "video", dialect=mode == "light") if video_model else ""
 
 
-def get_image_guide(image_model: str, mode: str = "full") -> str:
-    """Get the image prompt guide for a model.
-
-    Args:
-        image_model: Model type string (e.g., "qwen_image_edit_plus_20B")
-        mode: "full" for complete enhance guide, "light" for dialect cheat sheet
-
-    Returns:
-        Guide text or empty string.
-    """
-    base = _match_arch(image_model, _IMAGE_ARCH_MAP) or "generic_image"
-    if mode == "full":
-        guide = _load_file(os.path.join(_ENHANCE_DIR, f"{base}.md"))
-    else:
-        guide = _load_file(os.path.join(_DIALECT_DIR, f"{base}.md"))
-    if guide:
-        print(f"[PromptPolish] Loaded {mode} image guide: {base}.md")
-    return guide or ""
+def get_image_guide(image_model: str, mode: str = "full", *, has_images: bool = False) -> str:
+    if not image_model:
+        return ""
+    return get_enhance_guide(image_model, "image", has_images=has_images, dialect=mode == "light")
 
 
 def _director_active_lora_hint(loras, model_type: str, kind: str) -> str:
@@ -1138,7 +1054,8 @@ def load_lora_guides(video_loras: list[str] = None, image_loras: list[str] = Non
     return "\n\n".join(parts)
 
 def build_polish_block(video_model: str, image_model: str, mode: str,
-                       video_loras: list[str] = None, image_loras: list[str] = None) -> str:
+                       video_loras: list[str] = None, image_loras: list[str] = None,
+                       *, has_image_references: bool = False) -> str:
     """Build a combined guide block to inject into a planner system prompt.
 
     Args:
@@ -1155,7 +1072,7 @@ def build_polish_block(video_model: str, image_model: str, mode: str,
     vg = get_video_guide(video_model, mode)
     if vg:
         parts.append(vg)
-    ig = get_image_guide(image_model, mode)
+    ig = get_image_guide(image_model, mode, has_images=has_image_references)
     if ig:
         parts.append(ig)
 
@@ -1168,7 +1085,10 @@ def build_polish_block(video_model: str, image_model: str, mode: str,
         return ""
 
     label = "MODEL-SPECIFIC PROMPTING GUIDES" if mode == "full" else "MODEL DIALECT RULES"
-    return f"\n{label} — Apply these rules to the prompts you write:\n\n" + "\n\n".join(parts)
+    return (
+        f"\n{label} — Apply these rules inside the corresponding prompt fields. "
+        "Keep the planner's required outer schema.\n\n" + "\n\n".join(parts)
+    )
 
 
 def should_polish_director_video_prompts(video_model: str) -> bool:
@@ -1638,7 +1558,7 @@ def polish_prompts_third_pass(
         "YOUR JOB:\n"
         + _image_lora_line +
         "- Fix any awkward phrasing in NARRATIVE PROSE ONLY (never inside quotes)\n"
-        "- Ensure the prompt ends with: 'Preserve character identity, attire, body attributes, and the art style of the reference image.'\n"
+        "- Preserve the target medium and the identity or style roles explicitly assigned to any reference.\n"
         "- When a character name listed in the CHARACTER NAME REPLACEMENT block below appears in the input, replace it with the matching descriptor IN NARRATIVE PROSE ONLY; never default to generic 'the woman' / 'the man' for non-human characters\n\n"
         "DO NOT:\n"
         "- Invent character names that aren't in the input or in the mapping block\n"
@@ -1669,6 +1589,17 @@ def polish_prompts_third_pass(
         "- Use markdown formatting of any kind. NO **bold**, NO *italics*, NO headers, NO code blocks. Plain text only.\n\n"
         "Output ONLY the refined prompt. No explanation, no labels."
     )
+
+    if polish_video_prompts and video_model:
+        _video_system_base += (
+            "\n\nUse the selected model's wording while keeping the original shot content and polish scope.\n"
+            + get_video_guide(video_model, "light")
+        )
+    if polish_image_prompts and image_model:
+        _image_system_base += (
+            "\n\nUse the selected model's wording while retaining the planned still frame and assigned reference roles.\n"
+            + get_image_guide(image_model, "light", has_images=bool(image_paths))
+        )
 
     # Strip markdown formatting the LLM may have added (**bold**, *italics*,
     # `code`, headers). Image/video models don't parse markdown and the raw

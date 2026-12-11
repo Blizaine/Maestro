@@ -89,6 +89,38 @@ class LlmLoadRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.status_code, 500)
         self.assertFalse(self.lock.locked())
 
+    def test_openai_discovery_and_generation_use_hosted_endpoint_by_default(self):
+        discovery = mock.Mock(ok=True)
+        discovery.json.return_value = {"data": [{"id": "test-hosted-model"}]}
+        with mock.patch.object(llm_service.requests, "get", return_value=discovery) as get:
+            models = llm_service.get_available_models(provider="openai", api_key="test-key")
+        self.assertIn("test-hosted-model", {model["id"] for model in models})
+        get.assert_called_once_with(
+            "https://api.openai.com/v1/models",
+            headers={"Authorization": "Bearer test-key"},
+            timeout=10,
+        )
+        with mock.patch.multiple(llm_service, _provider="openai", _remote_url=""):
+            self.assertEqual(llm_service._server_url(), "https://api.openai.com")
+        with mock.patch.multiple(llm_service, _provider="remote", _remote_url=""):
+            with self.assertRaisesRegex(ValueError, "Enter a server URL"):
+                llm_service._server_url()
+
+    def test_provider_preferences_keep_model_and_custom_url_with_their_provider(self):
+        settings = {
+            "llm_provider": "remote",
+            "llm_remote_url": "http://192.0.2.1:1234/v1/",
+            "llm_model_id": "remote-model",
+            "llm_model_ids": {"openai": "test-hosted-model"},
+        }
+        self.assertEqual(llm_service.provider_base_url("openai", settings), "")
+        self.assertEqual(llm_service.provider_model_id("openai", settings), "test-hosted-model")
+        self.assertEqual(llm_service.provider_model_id("remote", settings), "remote-model")
+        self.assertEqual(
+            llm_service._openai_compatible_server_url("remote", settings["llm_remote_url"]),
+            "http://192.0.2.1:1234",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

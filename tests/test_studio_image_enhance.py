@@ -1,5 +1,6 @@
 """Studio's image enhancement choice reaches guided and raw LLM providers."""
 from pathlib import Path
+import json
 import sys
 from types import SimpleNamespace
 import unittest
@@ -14,6 +15,46 @@ class ImageEnhancementChoiceTests(unittest.TestCase):
         registry = mock.patch.dict(sys.modules, {"wgp": SimpleNamespace(get_model_def=lambda _: {})})
         registry.start()
         self.addCleanup(registry.stop)
+
+    def test_ideogram46_edit_enhancement_keeps_reference_roles_and_native_format(self):
+        original = "Make the coat sage green. Keep the face and pose."
+        caption = json.dumps({"instruction_caption": {
+            "high_level_instruction": "Edit the coat in image 1.",
+            "content_change_instructions": [],
+            "content_that_stay_the_same": [],
+            "style_change_instructions": [],
+            "style_that_stay_the_same": [],
+        }})
+        with mock.patch.object(llm_service, "generate", return_value=caption) as writer:
+            result = llm_service.enhance_prompt(
+                original, mode="image", model_type="ideogram46_dev_fp8",
+                image_paths=["base.png", "coat.png"],
+                reference_context="Image 1 is the base image. Image 2 is the product reference.",
+                raw_enhancer_mode=True,
+            )
+        self.assertEqual(result, caption)
+        payload = writer.call_args.kwargs
+        self.assertEqual(payload["image_paths"], ["base.png", "coat.png"])
+        self.assertIn("Image 2 is the product reference", payload["prompt"])
+        self.assertIn("instruction_caption", payload["system_prompt"])
+
+    def test_ideogram46_keeps_authored_layout_and_falls_back_to_plain_text(self):
+        caption = json.dumps({
+            "high_level_description": "A monogram on a bookplate",
+            "compositional_deconstruction": {"background": "cream paper", "elements": [
+                {"type": "text", "bbox": [200, 200, 600, 800], "text": "MAESTRO", "desc": "navy serif type"},
+            ]},
+        })
+        with mock.patch.object(llm_service, "generate") as writer:
+            self.assertEqual(llm_service.enhance_prompt(
+                caption, mode="image", model_type="ideogram46_dev_fp8",
+            ), caption)
+            writer.assert_not_called()
+        source = 'An ink illustration of a bookplate reading "MAESTRO".'
+        with mock.patch.object(llm_service, "generate", return_value='{"invalid": true}'):
+            self.assertEqual(llm_service.enhance_prompt(
+                source, mode="image", model_type="ideogram46_dev_fp8",
+            ), source)
 
     def test_flux3_receives_exact_ordered_native_reference_map(self):
         paths = [f"ref-{index}.png" for index in range(10)]

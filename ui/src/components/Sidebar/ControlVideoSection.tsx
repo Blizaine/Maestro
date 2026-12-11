@@ -1,3 +1,5 @@
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import { useState } from 'react'
 import { useStore } from '../../stores/useStore'
 import { ChoiceControl } from '../shared/ChoiceControl'
@@ -53,10 +55,10 @@ export function ControlVideoSection({ galleryOnly = false }: { galleryOnly?: boo
       : null
   )
 
-  const handleUpload = async (file: File) => {
+  const handleUpload = async (file: File | WebMediaAsset) => {
     setUploading(true)
     try {
-      const result = await api.uploadImage(file)
+      const result = file instanceof File ? await api.uploadImage(file) : webMediaSource(file)
       setParam(guideKey, result.path)
       setGuideFilename(file.name)
     } catch (e) {
@@ -111,6 +113,7 @@ export function ControlVideoSection({ galleryOnly = false }: { galleryOnly?: boo
             label={uploading ? 'Uploading...' : isImageMode ? 'Drop control image (.png, .jpg, .webp)' : 'Drop control video (.mp4, .webm)'}
             accept={isImageMode ? '.png,.jpg,.jpeg,.webp,.bmp' : '.mp4,.webm,.avi,.mov'}
             filename={restoredGuideFilename}
+            urlImport={!isImageMode && <MediaUrlImportButton kind="video" label="control video" disabled={uploading} onAsset={handleUpload} />}
             videoUrl={!isImageMode && restoredGuideFilename ? api.getFileUrl(restoredGuideFilename) : undefined}
             onFile={handleUpload}
             onClear={() => {

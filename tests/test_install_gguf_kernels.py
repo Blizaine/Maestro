@@ -22,14 +22,33 @@ class InstallGGUFKernelsTests(unittest.TestCase):
 
     def test_wheel_spec_selects_the_four_published_cuda_assets(self):
         cases = (
-            (10, "2.7.1", "12.8", "windows", "AMD64", None, "torch271cu128py310", "win_amd64"),
-            (10, "2.7.1", "12.8", "linux", "x86_64", ("glibc", "2.28"), "torch271cu128py310", "linux_x86_64"),
-            (11, "2.10.0", "13.0", "windows", "AMD64", None, "torch210cu130py311", "win_amd64"),
-            (11, "2.10.0", "13.0", "linux", "x86_64", ("glibc", "2.36"), "torch210cu130py311", "linux_x86_64"),
+            (
+                10, "2.7.1", "12.8", "windows", "AMD64", None,
+                "torch271cu128py310", "win_amd64",
+                "41916bd0dde33a1d5f8ae8998e4cd24458adf6d689756ef5368348756060f31b",
+            ),
+            (
+                10, "2.7.1", "12.8", "linux", "x86_64", ("glibc", "2.28"),
+                "torch271cu128py310", "linux_x86_64",
+                "d3d9a4c80be6c262e7c80e7f5734d99ed89446cbb1c363ded0a6bf725b355da1",
+            ),
+            (
+                11, "2.10.0", "13.0", "windows", "AMD64", None,
+                "torch210cu130py311", "win_amd64",
+                "57c3a505ea630231d242bae7d307850c4d9af295f8f52ed5c2d9624a34eb2f03",
+            ),
+            (
+                11, "2.10.0", "13.0", "linux", "x86_64", ("glibc", "2.36"),
+                "torch210cu130py311", "linux_x86_64",
+                "db010eef2d211b051307edfebff1389c5b34d0f22bff7d44ba5bceb3697ffa9b",
+            ),
         )
-        for py_minor, torch, cuda, os_name, machine, libc, build, wheel_platform in cases:
+        for py_minor, torch, cuda, os_name, machine, libc, build, wheel_platform, digest in cases:
             with self.subTest(py_minor=py_minor, os_name=os_name):
-                digest = installer._WHEEL_SHA256[(build, "windows" if os_name == "windows" else "linux")]
+                self.assertEqual(
+                    installer._WHEEL_SHA256[(build, "windows" if os_name == "windows" else "linux")],
+                    digest,
+                )
                 cp = f"cp3{py_minor}"
                 expected_url = (
                     f"{installer.RELEASE_URL}llamacpp_gguf_cuda-{installer.VERSION}%2B{build}-"
@@ -75,7 +94,7 @@ class InstallGGUFKernelsTests(unittest.TestCase):
         output = io.StringIO()
         with (
             patch.object(installer, "_detect_env", return_value=runtime),
-            patch.object(installer.importlib.metadata, "version", return_value="1.0.29+torch210cu130py311"),
+            patch.object(installer.importlib.metadata, "version", return_value="1.0.34+torch210cu130py311"),
             patch.object(installer.subprocess, "run") as install,
             patch("sys.stdout", output),
         ):
@@ -83,24 +102,24 @@ class InstallGGUFKernelsTests(unittest.TestCase):
         install.assert_not_called()
         self.assertIn("already installed", output.getvalue())
 
-    def test_older_patch_1_0_9_is_upgraded_to_1_0_29(self):
+    def test_installed_1_0_29_is_upgraded_to_1_0_34(self):
         runtime = (11, "2.10.0", "13.0", "windows", "AMD64", "cpython", ("", ""))
         with (
             patch.object(installer, "_detect_env", return_value=runtime),
-            patch.object(installer.importlib.metadata, "version", return_value="1.0.9+torch210cu130py311"),
+            patch.object(installer.importlib.metadata, "version", return_value="1.0.29+torch210cu130py311"),
             patch.object(installer.subprocess, "run") as install,
             patch("sys.stdout", io.StringIO()),
         ):
             self.assertEqual(installer.main(), 0)
         self.assertEqual(install.call_count, 1)
-        self.assertIn("1.0.29", install.call_args.args[0][-1])
+        self.assertIn("1.0.34", install.call_args.args[0][-1])
 
     def test_newer_public_version_preserves_a_manual_pin(self):
         runtime = (11, "2.10.0", "13.0", "windows", "AMD64", "cpython", ("", ""))
         output = io.StringIO()
         with (
             patch.object(installer, "_detect_env", return_value=runtime),
-            patch.object(installer.importlib.metadata, "version", return_value="1.0.30+torch210cu130py311"),
+            patch.object(installer.importlib.metadata, "version", return_value="1.0.35+torch210cu130py311"),
             patch.object(installer.subprocess, "run") as install,
             patch("sys.stdout", output),
         ):
@@ -111,10 +130,33 @@ class InstallGGUFKernelsTests(unittest.TestCase):
     def test_newer_release_with_wrong_stack_build_is_not_preserved(self):
         self.assertFalse(
             installer._newer_public_release_is_installed(
-                "1.0.30+torch271cu128py310",
-                "1.0.29+torch210cu130py311",
+                "1.0.35+torch271cu128py310",
+                "1.0.34+torch210cu130py311",
             )
         )
+
+    def test_fresh_install_uses_the_selected_hash_pinned_wheel(self):
+        runtime = (10, "2.7.1", "12.8", "linux", "x86_64", "cpython", ("glibc", "2.36"))
+        with (
+            patch.object(installer, "_detect_env", return_value=runtime),
+            patch.object(
+                installer.importlib.metadata,
+                "version",
+                side_effect=installer.importlib.metadata.PackageNotFoundError,
+            ),
+            patch.object(installer.subprocess, "run") as install,
+            patch("sys.stdout", io.StringIO()),
+        ):
+            self.assertEqual(installer.main(), 0)
+
+        command = install.call_args.args[0]
+        expected_url = self._spec_for(*runtime)[0]
+        self.assertEqual(command[-1], expected_url)
+        self.assertIn(
+            "#sha256=d3d9a4c80be6c262e7c80e7f5734d99ed89446cbb1c363ded0a6bf725b355da1",
+            command[-1],
+        )
+        self.assertIn("--no-deps", command)
 
     def test_missing_distribution_metadata_does_not_skip_importable_module(self):
         stale_module = ModuleType("llamacpp_gguf_cuda")

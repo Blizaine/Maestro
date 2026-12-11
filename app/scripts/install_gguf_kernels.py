@@ -1,7 +1,7 @@
 """Install optional, pre-built llama.cpp CUDA kernels for GGUF models.
 
 The pin is selected only for the Python/PyTorch/CUDA combinations published in
-the GGUF 1.0.29 release. Unsupported environments and install failures keep the
+the pinned GGUF release. Unsupported environments and install failures keep the
 existing slower GGUF fallback; PyTorch dependencies are never changed.
 """
 from __future__ import annotations
@@ -12,8 +12,8 @@ import re
 import subprocess
 import sys
 
-VERSION = "1.0.29"
-RELEASE_URL = "https://github.com/deepbeepmeep/kernels/releases/download/gguf-v1.0.29/"
+VERSION = "1.0.34"
+RELEASE_URL = f"https://github.com/deepbeepmeep/kernels/releases/download/gguf-v{VERSION}/"
 
 # key = (Python minor, full PyTorch version, CUDA runtime)
 _BUILD_TAGS: dict[tuple[int, str, str], str] = {
@@ -21,10 +21,10 @@ _BUILD_TAGS: dict[tuple[int, str, str], str] = {
     (11, "2.10.0", "13.0"): "torch210cu130py311",
 }
 _WHEEL_SHA256 = {
-    ("torch271cu128py310", "windows"): "42ed4fd96ee9756b89b1c27cb85836bbe1eec09501da6df3410c7db9df82cf4d",
-    ("torch271cu128py310", "linux"): "72da2794ff79bef5e7d2db41959382a1dfb5ad6a3797c58b5abeb5b6247b50f2",
-    ("torch210cu130py311", "windows"): "6ea255647d2b9ee6143b975af6b1f1abc6d7256622fd8e212000d46bb4ca641b",
-    ("torch210cu130py311", "linux"): "9509d38b737e9b825dd8d523e27a74d534eec2d30394b0c2c3fe7381011ea014",
+    ("torch271cu128py310", "windows"): "41916bd0dde33a1d5f8ae8998e4cd24458adf6d689756ef5368348756060f31b",
+    ("torch271cu128py310", "linux"): "d3d9a4c80be6c262e7c80e7f5734d99ed89446cbb1c363ded0a6bf725b355da1",
+    ("torch210cu130py311", "windows"): "57c3a505ea630231d242bae7d307850c4d9af295f8f52ed5c2d9624a34eb2f03",
+    ("torch210cu130py311", "linux"): "db010eef2d211b051307edfebff1389c5b34d0f22bff7d44ba5bceb3697ffa9b",
 }
 
 

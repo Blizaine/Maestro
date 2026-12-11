@@ -126,6 +126,7 @@ const previewModels = [
         enhancement: {version: 1, state: 'failed'},
       }),
     };
+    const statusPollCalls = new Map();
 
     const openPage = async context => {
       const page = await context.newPage();
@@ -143,6 +144,7 @@ const previewModels = [
         if (endpoint === '/api/v1/jobs') return jsonResponse(route, {jobs});
         if (endpoint.startsWith('/api/v1/status/')) {
           const id = decodeURIComponent(endpoint.slice('/api/v1/status/'.length));
+          statusPollCalls.set(id, (statusPollCalls.get(id) || 0) + 1);
           return jsonResponse(route, polled[id] || status(id));
         }
         if (endpoint === '/api/v1/previews/broken.svg') {
@@ -272,6 +274,11 @@ const previewModels = [
       window.__previewPending = [];
       window.__previewPlayCalls = [];
       window.__previewReadyState = 0;
+      window.__previewVisibility = 'visible';
+      window.__setPreviewVisibility = value => {
+        window.__previewVisibility = value;
+        document.dispatchEvent(new Event('visibilitychange'));
+      };
       const mediaSrc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
       Object.defineProperty(HTMLMediaElement.prototype, 'src', {
         configurable: true,
@@ -364,6 +371,31 @@ const previewModels = [
     await videoCard.getByRole('button', {name: 'Play live preview'}).click();
     await videoCard.getByRole('button', {name: 'Pause live preview'}).waitFor();
     assert.equal(await video.getAttribute('data-preview-playback'), 'playing', 'the accessible Play control recovers from a policy-blocked autoplay');
+
+    // Backgrounding can pause muted video without changing the backend's
+    // preview revision. Returning to the tab should retry that same source.
+    const callsBeforeVisibilityResume = await jobsPage.evaluate(() => window.__previewPlayCalls.length);
+    await jobsPage.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => window.__previewVisibility});
+      window.__setPreviewVisibility('hidden');
+      document.querySelector('[data-generation-job-id="video-job"] video').pause();
+      window.__setPreviewVisibility('visible');
+    });
+    await jobsPage.waitForFunction(previous => window.__previewPlayCalls.length === previous + 1, callsBeforeVisibilityResume);
+    await videoCard.getByRole('button', {name: 'Pause live preview'}).waitFor();
+    assert.equal(await video.getAttribute('data-preview-playback'), 'playing', 'visibility return retries playback at the same preview revision');
+
+    // A persisted page restoration is another browser lifecycle path that can
+    // leave media paused without a visibility transition.
+    const callsBeforePageRestore = await jobsPage.evaluate(() => window.__previewPlayCalls.length);
+    await jobsPage.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pagehide'));
+      document.querySelector('[data-generation-job-id="video-job"] video').pause();
+      window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}));
+    });
+    await jobsPage.waitForFunction(previous => window.__previewPlayCalls.length === previous + 1, callsBeforePageRestore);
+    await videoCard.getByRole('button', {name: 'Pause live preview'}).waitFor();
+
     await videoCard.getByRole('button', {name: 'Hide generation information'}).click();
     await videoCard.getByRole('button', {name: 'Show generation information'}).waitFor();
     assert.equal(await videoCard.getByText('Full Studio render ~50s').isVisible(), false, 'clicking the preview hides its information');
@@ -375,6 +407,14 @@ const previewModels = [
     await videoCard.getByRole('button', {name: 'Play live preview'}).waitFor();
     assert.equal(await video.getAttribute('data-preview-playback'), 'paused', 'the separate Pause control pauses playback');
     assert.equal(await videoCard.getByRole('button', {name: 'Show generation information'}).count(), 1, 'Pause does not change overlay visibility');
+    const callsWhileUserPaused = await jobsPage.evaluate(() => window.__previewPlayCalls.length);
+    await jobsPage.evaluate(() => {
+      window.__setPreviewVisibility('hidden');
+      window.__setPreviewVisibility('visible');
+    });
+    await jobsPage.waitForTimeout(25);
+    assert.equal(await jobsPage.evaluate(() => window.__previewPlayCalls.length), callsWhileUserPaused, 'visibility return preserves an explicit user pause');
+    await videoCard.getByRole('button', {name: 'Play live preview'}).waitFor();
 
     // Only video-job advances. Reconnect polling must update that job's media
     // without replacing another job's preview or undoing a user pause.
@@ -465,6 +505,14 @@ const previewModels = [
     });
     const blockedRetryCard = jobsPage.locator('[data-generation-job-id="blocked-retry-job"]');
     await blockedRetryCard.getByRole('button', {name: 'Play live preview'}).waitFor();
+    const blockedCallsBeforeVisibilityResume = await jobsPage.evaluate(() => window.__previewPlayCalls.filter(call => call.src.includes('blocked-retry-job?revision=1')).length);
+    await jobsPage.evaluate(() => {
+      window.__setPreviewVisibility('hidden');
+      window.__setPreviewVisibility('visible');
+    });
+    await jobsPage.waitForTimeout(25);
+    assert.equal(await jobsPage.evaluate(() => window.__previewPlayCalls.filter(call => call.src.includes('blocked-retry-job?revision=1')).length), blockedCallsBeforeVisibilityResume, 'NotAllowedError is not retried automatically on visibility return');
+    await blockedRetryCard.getByRole('button', {name: 'Play live preview'}).waitFor();
     await jobsPage.evaluate(() => window.store.setState(state => ({jobs: state.jobs.map(job => job.id === 'blocked-retry-job'
       ? {...job, preview: {...job.preview, url: '/api/v1/previews/blocked-retry-job?revision=2', revision: 2}}
       : job)})));
@@ -488,6 +536,27 @@ const previewModels = [
     assert.equal(await abortedVideoCard.getByText('Preview unavailable').count(), 0, 'AbortError is not shown as a media failure');
     await abortedVideoCard.getByRole('button', {name: 'Play live preview'}).click();
     await abortedVideoCard.getByRole('button', {name: 'Pause live preview'}).waitFor();
+
+    // An AbortError caused by backgrounding is transient and can be retried
+    // once when the same page returns to the foreground.
+    await jobsPage.evaluate(() => {
+      window.__nextPreviewPlayError = 'AbortError';
+      const source = window.store.getState().jobs.find(job => job.id === 'video-job');
+      window.store.setState(state => ({jobs: [...state.jobs, {
+        ...source,
+        id: 'abort-resume-video-job',
+        preview: {...source.preview, url: '/api/v1/previews/abort-resume-video-job?revision=1'},
+      }]}));
+    });
+    const abortResumeCard = jobsPage.locator('[data-generation-job-id="abort-resume-video-job"]');
+    await abortResumeCard.getByRole('button', {name: 'Play live preview'}).waitFor();
+    const abortResumeCallsBeforeVisibility = await jobsPage.evaluate(() => window.__previewPlayCalls.filter(call => call.src.includes('abort-resume-video-job?revision=1')).length);
+    await jobsPage.evaluate(() => {
+      window.__setPreviewVisibility('hidden');
+      window.__setPreviewVisibility('visible');
+    });
+    await jobsPage.waitForFunction(previous => window.__previewPlayCalls.filter(call => call.src.includes('abort-resume-video-job?revision=1')).length === previous + 1, abortResumeCallsBeforeVisibility);
+    await abortResumeCard.getByRole('button', {name: 'Pause live preview'}).waitFor();
 
     // A stale policy rejection from an older revision cannot pause or fail the
     // replacement video after its own play() request succeeds.
@@ -524,6 +593,27 @@ const previewModels = [
       return job?.status === 'failed' && job.preview === null && job.previewNotice === null;
     }, null, {timeout: 5000});
     assert.equal(await terminalCard.locator('[data-generation-preview]').count(), 0, 'terminal null clears the preview');
+
+    // Start just after an ordinary poll so the next two-second tick cannot
+    // accidentally satisfy the foreground refresh assertion.
+    await jobsPage.waitForResponse(response => response.url().endsWith('/api/v1/status/image-job'));
+    polled['image-job'] = status('image-job', {preview: preview('image.svg', 'image', 5)});
+    const imagePollsBeforeForeground = statusPollCalls.get('image-job');
+    await jobsPage.evaluate(() => {
+      window.__setPreviewVisibility('hidden');
+      window.__setPreviewVisibility('visible');
+    });
+    await jobsPage.waitForFunction(() => window.store.getState().jobs.find(job => job.id === 'image-job')?.preview?.revision === 5, null, {timeout: 1000});
+    assert.equal(statusPollCalls.get('image-job'), imagePollsBeforeForeground + 1, 'foregrounding triggers one immediate status refresh');
+
+    const emptyPollsBeforeRemoval = statusPollCalls.get('empty-job') || 0;
+    await jobsPage.evaluate(() => {
+      window.store.setState(state => ({jobs: state.jobs.filter(job => job.id !== 'empty-job')}));
+      window.__setPreviewVisibility('hidden');
+      window.__setPreviewVisibility('visible');
+    });
+    await jobsPage.waitForTimeout(2100);
+    assert.equal(statusPollCalls.get('empty-job') || 0, emptyPollsBeforeRemoval, 'removed jobs do not poll after visibility return');
     assert.deepEqual(errors, [], 'preview errors stay local to the media tile');
     await jobsContext.close();
     console.log('Generation previews passed: settings persistence, image/video rendering, Safari-safe play initiation and recovery, pause controls and async races, null-gap preference, per-job isolation, older backend, errors, progress, and terminal clearing.');

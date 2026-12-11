@@ -53,6 +53,41 @@ from ..music_narrative import (
 from ..lyrics_context import lyrics_context_enabled, lyric_visual_policy
 
 
+def _h3_music_reference_rules(options: dict) -> str:
+    if not str(options.get("video_model") or "").lower().startswith("minimax_h3"):
+        return ""
+    if options.get("shot_image_policy") != "direct_references":
+        return ""
+
+    from ..reference_inputs import director_shot_cast_options
+
+    rules = []
+    cast_labels = [row["label"] for row in director_shot_cast_options(options)]
+    if cast_labels:
+        rules.append(
+            "CHARACTER PORTRAITS: " + json.dumps(cast_labels, ensure_ascii=False) + ". "
+            "Keep each assigned performer's exact label and use their own portrait for their face, "
+            "apparent age, build, hair, eyewear, and other distinguishing features. "
+            "Use the brief for wardrobe, performance, and any explicitly requested appearance change. "
+            "In subject descriptions, shot actions, and ending beats, use their cast label "
+            "and only appearance details specified in the brief. Leave other details to the portrait."
+        )
+    if any(
+        isinstance(ref, dict) and ref.get("type") == "image" and ref.get("image_intent") == "scene"
+        for ref in options.get("minimax_h3_references") or []
+    ):
+        rules.append(
+            "SCENE PHOTO: Use its venue, architecture, fixed fixtures, layout, and lighting palette across "
+            "shots in the same location. The Scene photo supplies the physical set. In environment, lighting, "
+            "visual_style, and shot prose, refer to the venue as shown in the Scene photo. "
+            "If a feature is unknown, leave it to the photo, including the backdrop, signs, materials, "
+            "lighting colors, and placement of the audience and stage. Direct the camera and action within "
+            "that layout. Changes to the set or its lighting require an explicit direction in the brief. "
+            "People in the scene photo do not supply cast identity or add performers."
+        )
+    return "\n\n".join(rules)
+
+
 def _compact_lyrics_for_context(
     value: Any,
     *,
@@ -2271,7 +2306,7 @@ class MusicVideoPlanner(BasePlanner):
             kwargs,
             kind="music_video",
             fingerprint_payload={
-                "planner_revision": 27,
+                "planner_revision": 31,
                 **(
                     {"h3_music_physical_state_policy": "visual-prose-v1"}
                     if video_architecture.startswith("minimax_h3") else {}
@@ -2314,6 +2349,7 @@ class MusicVideoPlanner(BasePlanner):
         )
         self._music_arc = self._plan_music_arc(
             clips, scene_description, lyrics=lyrics,
+            reference_rules=_h3_music_reference_rules(kwargs),
         ) if len(clips) >= 4 else []
         if self._music_arc:
             from ..music_arc import arc_allocation
@@ -2496,13 +2532,13 @@ class MusicVideoPlanner(BasePlanner):
 
     # ── Whole-song creative direction ────────────────────────────────
 
-    def _plan_music_arc(self, clips, scene_description, *, lyrics=None):
+    def _plan_music_arc(self, clips, scene_description, *, lyrics=None, reference_rules=""):
         """Plan progression before detail, bounded even for hour-long songs."""
         from ..music_arc import (
             creative_plan_schema, normalize_music_arc, music_arc_quality_issues,
             music_arc_action_issues, music_arc_repetition_findings,
             music_arc_reprise_reason_findings,
-            ground_music_combat_arc, coerce_music_arc_rows,
+            ground_music_combat_arc, coerce_music_arc_rows, recover_music_arc_event_map,
         )
         cached = self._planning_resume_checkpoint.get("music_creative_arc")
         contract = self._music_narrative_contract
@@ -2643,6 +2679,7 @@ class MusicVideoPlanner(BasePlanner):
         # detailed writer develops that beat over its assigned native clips.
         timeline = [{"clip_index": i, **c} for i, c in enumerate(groups)]
         schema = creative_plan_schema()
+        section_schema = copy.deepcopy(schema)
         schema["minItems"] = schema["maxItems"] = len(groups)
         event_field = schema["items"]["properties"]["source_event_ids"]
         event_ids = [event["event_id"] for event in contract.get("events", [])]
@@ -2652,6 +2689,7 @@ class MusicVideoPlanner(BasePlanner):
             # was a bookkeeping trap even when their visual beats were sound.
             schema["items"]["properties"].pop("source_event_ids")
             schema["items"]["required"].remove("source_event_ids")
+            section_schema["items"]["properties"]["source_event_ids"]["items"]["enum"] = event_ids
             response_properties = {
                 "beats": schema,
                 "source_event_clips": {
@@ -2764,6 +2802,8 @@ class MusicVideoPlanner(BasePlanner):
             "later clip-writing pass constructs the model-specific prompt sections. "
             "Return only the JSON object matching the supplied response schema."
         )
+        if reference_rules:
+            outline_system_prompt += "\n\n" + reference_rules
 
         def outline_response_payload(outline):
             """Show repair examples in the same wire format as the response schema."""
@@ -2776,6 +2816,129 @@ class MusicVideoPlanner(BasePlanner):
                 }
             return payload
 
+        class EventMapRepairRequired(ValueError):
+            """A sound outline whose event-to-group map needs a focused repair."""
+
+            def __init__(self, message, *, beats, assignments):
+                super().__init__(message)
+                self.beats = beats
+                self.assignments = copy.deepcopy(assignments)
+
+        def event_map_issue(assignments, *, check_order=True):
+            """Return a detailed map error without changing any event placement."""
+            if not isinstance(assignments, dict):
+                return "source_event_clips must be an object"
+
+            issues = []
+            expected = set(event_ids)
+            actual = set(assignments)
+            missing = [event_id for event_id in event_ids if event_id not in actual]
+            unexpected = sorted((str(key) for key in actual - expected))
+            if missing or unexpected:
+                issues.append(
+                    "source-event keys must match the contract exactly "
+                    f"(missing={missing[:8]!r}, unexpected={unexpected[:8]!r})"
+                )
+
+            valid_indices = {}
+            for event_id in event_ids:
+                if event_id not in assignments:
+                    continue
+                index = assignments[event_id]
+                if not isinstance(index, int) or isinstance(index, bool):
+                    issues.append(
+                        f"{event_id}={index!r} must be an integer group index"
+                    )
+                elif index < 0 or index >= len(groups):
+                    issues.append(
+                        f"{event_id}={index} is outside group indices "
+                        f"0..{len(groups) - 1}"
+                    )
+                else:
+                    valid_indices[event_id] = index
+
+            if check_order:
+                previous = None
+                for event_id in event_ids:
+                    if event_id not in valid_indices:
+                        continue
+                    index = valid_indices[event_id]
+                    if previous is not None and index < previous[1]:
+                        issues.append(
+                            "source-event order decreases from "
+                            f"{previous[0]}={previous[1]} to {event_id}={index}"
+                        )
+                    previous = (event_id, index)
+
+            if not issues:
+                return None
+            return "source_event_clips invalid: " + "; ".join(issues[:8])
+
+        def source_event_map_schema():
+            return {
+                "type": "object",
+                "properties": {
+                    event_id: {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": len(groups) - 1,
+                    }
+                    for event_id in event_ids
+                },
+                "required": event_ids,
+                "additionalProperties": False,
+            }
+
+        def parse_event_map_response(response):
+            """Decode the focused map-only response and enforce its full contract."""
+            mapping = response
+            if isinstance(response, list):
+                if len(response) != 1 or not isinstance(response[0], dict):
+                    raise ValueError("source-event map repair must return one JSON object")
+                mapping = response[0]
+            issue = event_map_issue(mapping)
+            if issue:
+                raise ValueError(issue)
+            return copy.deepcopy(mapping)
+
+        def focused_event_map_prompt(repair):
+            """Ask only for a source-faithful assignment map; keep beats locked."""
+            locked_beats = []
+            for row in repair.beats:
+                item = copy.deepcopy(row)
+                item.pop("source_event_ids", None)
+                locked_beats.append({
+                    "clip_index": item.get("clip_index"),
+                    "visual_beat": item.get("visual_beat"),
+                })
+            event_details = [
+                copy.deepcopy(event) for event in contract.get("events", [])
+                if isinstance(event, dict)
+            ]
+            return (
+                "The whole-song beat outline below has passed its timeline and field checks. "
+                "It is locked: do not rewrite, reorder, split, merge, or add beats. "
+                "Repair only source_event_clips. Map every immutable source event to the "
+                "zero-based group whose visual_beat visibly performs that event. Keep "
+                "event assignments in the listed source order; group indices must be "
+                "nondecreasing, and multiple events may share one group only when their "
+                "actions are both visibly present there. Do not move an event to a beat "
+                "that does not show it merely to make the indices increase. If this locked "
+                "outline cannot support a complete source-faithful ordered map, repeat the "
+                "rejected map so validation can stop safely instead of guessing.\n"
+                "Source events in immutable order:\n"
+                + json.dumps(event_details, ensure_ascii=False)
+                + "\nFixed timeline groups:\n"
+                + json.dumps(timeline, ensure_ascii=False)
+                + "\nLocked visual beats:\n"
+                + json.dumps(locked_beats, ensure_ascii=False)
+                + "\nRejected source_event_clips:\n"
+                + json.dumps(repair.assignments, ensure_ascii=False)
+                + "\nThe rejected map failed validation: " + str(repair)
+                + "\nReturn only the complete source_event_clips object. Required JSON response schema:\n"
+                + json.dumps(source_event_map_schema(), ensure_ascii=False, separators=(",", ":"))
+            )
+
         def parse_candidate(response, baseline=None):
             """Parse and validate one response, preserving locked source assignments."""
             rows = response
@@ -2786,31 +2949,41 @@ class MusicVideoPlanner(BasePlanner):
                     envelope = response[0]
                 if (
                     not isinstance(envelope, dict)
-                    or set(envelope) != {"beats", "source_event_clips"}
+                    or "beats" not in envelope
+                    or set(envelope) - {"beats", "source_event_clips"}
                 ):
                     raise ValueError("outline response must contain beats and source_event_clips")
                 assignments = envelope.get("source_event_clips")
                 rows = envelope.get("beats")
-                if not isinstance(assignments, dict) or set(assignments) != set(event_ids):
-                    raise ValueError("source_event_clips must contain exactly the required source-event keys")
-                for event_id in event_ids:
-                    index = assignments[event_id]
-                    if (
-                        not isinstance(index, int) or isinstance(index, bool)
-                        or index < 0 or index >= len(groups)
-                    ):
-                        raise ValueError(f"source event {event_id} needs a valid zero-based timeline index")
                 rows = coerce_music_arc_rows(rows, len(groups))
                 if any("source_event_ids" in row for row in rows):
                     raise ValueError("outline beats must omit source_event_ids; use source_event_clips")
                 rows = copy.deepcopy(rows)
-                by_index = {row["clip_index"]: row for row in rows}
                 if baseline is None:
+                    map_issue = event_map_issue(assignments)
+                    if map_issue:
+                        unassigned_rows = copy.deepcopy(rows)
+                        for row in unassigned_rows:
+                            row["source_event_ids"] = []
+                        # Validate and retain the authored beat outline before
+                        # asking for a map-only repair. The real contract is
+                        # applied again once the map is valid.
+                        accepted_beats = normalize_music_arc(
+                            unassigned_rows, groups, {"source": "", "events": []},
+                        )
+                        raise EventMapRepairRequired(
+                            map_issue, beats=accepted_beats, assignments=assignments,
+                        )
                     for row in rows:
                         row["source_event_ids"] = []
+                    by_index = {row["clip_index"]: row for row in rows}
                     for event_id in event_ids:
                         by_index[assignments[event_id]]["source_event_ids"].append(event_id)
                 else:
+                    map_issue = event_map_issue(assignments, check_order=False)
+                    if map_issue:
+                        raise ValueError(map_issue)
+                    by_index = {row["clip_index"]: row for row in rows}
                     baseline_by_index = {row["clip_index"]: row for row in baseline}
                     for row in rows:
                         # Source-event ownership is immutable during a creative repair.
@@ -2861,6 +3034,7 @@ class MusicVideoPlanner(BasePlanner):
                         item["source_event_ids"] = []
                     expanded.append(item)
             checkpoint = copy.deepcopy(self._planning_resume_checkpoint)
+            checkpoint.pop("music_creative_outline_draft", None)
             checkpoint["music_creative_arc"] = expanded
             checkpoint["music_arc_assignment_notes"] = copy.deepcopy(self._music_arc_assignment_notes)
             checkpoint["music_arc_quality_notes"] = copy.deepcopy(self._music_arc_quality_notes)
@@ -2908,8 +3082,189 @@ class MusicVideoPlanner(BasePlanner):
         baseline = None
         baseline_findings = []
         best_outline = None
+        saw_empty_outline_response = False
+        focused_map_repair = None
+        draft = self._planning_resume_checkpoint.get("music_creative_outline_draft")
+        if event_ids and isinstance(draft, dict):
+            try:
+                beats = normalize_music_arc(
+                    draft.get("beats"), groups, {"source": "", "events": []},
+                )
+                focused_map_repair = EventMapRepairRequired(
+                    str(draft.get("issue") or ""),
+                    beats=beats, assignments=draft.get("assignments"),
+                )
+            except ValueError:
+                pass
+
+        def response_has_no_outline_rows(response):
+            """Recognize only explicit empty outline containers."""
+            if isinstance(response, list) and not response:
+                return True
+            payload = response
+            if isinstance(response, list):
+                if len(response) != 1 or not isinstance(response[0], dict):
+                    return False
+                payload = response[0]
+            if not isinstance(payload, dict):
+                return False
+            rows = payload.get("beats")
+            return isinstance(rows, list) and not rows
+
+        def plan_sections():
+            from ..music_narrative import music_narrative_row_issue
+
+            state = self._planning_resume_checkpoint
+            mapping = state.get("music_arc_section_event_map", {})
+            if event_ids and event_map_issue(mapping):
+                for _ in range(2):
+                    response = self._call_llm_json(
+                        user_prompt=(
+                            "Assign the requested source actions to the given timeline groups. "
+                            "Use each source ID exactly once, in source order. Honor explicitly "
+                            "requested timing and keep later consequences after their causes. "
+                            "Return only the event-to-group object.\n"
+                            + json.dumps({
+                                "brief": scene_description, "timeline": timeline,
+                                "events": contract.get("events", []),
+                            }, ensure_ascii=False)
+                        ),
+                        system_prompt="Map immutable events to zero-based timeline groups.",
+                        max_tokens=max(512, 32 * len(event_ids) + 128),
+                        temperature=0.2, thinking_budget=0,
+                        json_schema=source_event_map_schema(), remote_json_schema=True,
+                    )
+                    try:
+                        mapping = parse_event_map_response(response)
+                    except ValueError:
+                        continue
+                    if not event_map_issue(mapping):
+                        break
+                if event_map_issue(mapping):
+                    raise RuntimeError("The section planner could not assign every source action in order.")
+                state = copy.deepcopy(self._planning_resume_checkpoint)
+                state["music_arc_section_event_map"] = mapping
+                self._publish_planning_checkpoint(state)
+            mapping = mapping if event_ids else {}
+            allocation = [{"event_id": item, "clip_index": mapping[item]} for item in event_ids]
+            ids_by_group = [[] for _ in groups]
+            for item in allocation:
+                ids_by_group[item["clip_index"]].append(item["event_id"])
+
+            def write_section(_batch, start, section, previous):
+                batch_schema = copy.deepcopy(section_schema)
+                batch_schema["minItems"] = batch_schema["maxItems"] = len(section)
+                rows = self._call_llm_json(
+                    user_prompt=(
+                        "Write only these timeline groups as a JSON array. Use their original "
+                        "clip_index and exact source_event_ids. Perform each assigned action "
+                        "visibly with the stated actor. Use the previous beat for continuity.\n"
+                        + json.dumps({
+                            "brief": scene_description, "previous_beat": previous,
+                            "timeline": [
+                                {**group, "source_event_ids": ids_by_group[start + offset]}
+                                for offset, group in enumerate(section)
+                            ],
+                            "events": [
+                                event for event in contract.get("events", [])
+                                if start <= mapping[event["event_id"]] < start + len(section)
+                            ],
+                        }, ensure_ascii=False)
+                        + lyric_context + "\nRequired JSON schema:\n"
+                        + json.dumps(batch_schema, ensure_ascii=False, separators=(",", ":"))
+                    ),
+                    system_prompt=(
+                        "Write compact section beats with the supplied source actions and camera "
+                        "constraints. Return only the requested JSON array.\n\n" + reference_rules
+                    ).rstrip(),
+                    max_tokens=160 * len(section) + 1024, temperature=0.45, thinking_budget=0,
+                    json_schema=batch_schema, remote_json_schema=True,
+                )
+                return rows
+
+            def validate_section_row(index, row, _prior_rows):
+                if isinstance(row.get("clip_index"), bool) or row.get("clip_index") != index:
+                    return f"Expected outline group {index}."
+                try:
+                    relevant = [event for event in contract.get("events", [])
+                                if mapping[event["event_id"]] == index]
+                    normalize_music_arc(
+                        [{**row, "clip_index": 0}], [groups[index]],
+                        {"source": scene_description, "events": relevant},
+                    )
+                except ValueError as error:
+                    return str(error)
+                return music_narrative_row_issue(
+                    {**row, "video_prompt": row.get("visual_beat", "")},
+                    contract=contract, allocation=allocation, index=index,
+                )
+
+            outline = self._run_checkpointed_json_batches(
+                items=timeline, batch_size=8, checkpoint_key="music_creative_outline_sections",
+                stage="music_creative_arc", progress_label="song outline",
+                call_batch=write_section, row_validator=validate_section_row,
+                repair_batch_size=4, repair_attempts=1,
+            )
+            return normalize_music_arc(outline, groups, contract)
+
+        def candidate_from_event_map(locked_beats, assignments):
+            repaired_beats = [
+                {key: value for key, value in row.items() if key != "source_event_ids"}
+                for row in locked_beats
+            ]
+            candidate = parse_candidate({
+                "beats": repaired_beats,
+                "source_event_clips": assignments,
+            })
+            action_issues = music_arc_action_issues(candidate, contract)
+            if action_issues:
+                raise ValueError(
+                    "focused source_event_clips repair does not match the locked "
+                    "visual beats: " + "; ".join(action_issues[:3])
+                )
+            return candidate
+
+        if self._planning_resume_checkpoint.get("music_creative_outline_sections"):
+            outline = plan_sections()
+            return expand_and_checkpoint(outline, quality_notes_for(outline))
+
         for attempt in range(2):
             self._raise_if_planning_cancelled()
+            if focused_map_repair is not None:
+                self._emit_planning_progress(
+                    message="Repairing source-event timing without rewriting the outline...",
+                    current=0, total=len(clips), stage="music_creative_arc",
+                )
+                map_schema = source_event_map_schema()
+                response = self._call_llm_json(
+                    user_prompt=focused_event_map_prompt(focused_map_repair),
+                    system_prompt=(
+                        "You repair only the source-event-to-timeline map for an accepted "
+                        "music-video outline. Never author or edit visual beats. Assign each "
+                        "source event to a group that visibly contains its action, exactly "
+                        "once and in source order. Return only the map JSON object."
+                    ),
+                    max_tokens=max(512, 32 * len(event_ids) + 128),
+                    temperature=0.2,
+                    thinking_budget=0,
+                    json_schema=map_schema,
+                    remote_json_schema=True,
+                )
+                try:
+                    candidate = candidate_from_event_map(
+                        focused_map_repair.beats, parse_event_map_response(response),
+                    )
+                except ValueError as exc:
+                    issue = str(exc)
+                    repaired = recover_music_arc_event_map(focused_map_repair.beats, contract)
+                    if repaired is None:
+                        break
+                    try:
+                        candidate = candidate_from_event_map(focused_map_repair.beats, repaired)
+                    except ValueError:
+                        break
+                return expand_and_checkpoint(candidate, quality_notes_for(candidate))
+
             self._emit_planning_progress(message="Planning progression across the whole song...",
                                          current=0, total=len(clips), stage="music_creative_arc")
             repair_context = ""
@@ -2953,6 +3308,9 @@ class MusicVideoPlanner(BasePlanner):
                 json_schema=response_schema,
                 remote_json_schema=True,
             )
+            saw_empty_outline_response = (
+                saw_empty_outline_response or response_has_no_outline_rows(response)
+            )
             try:
                 candidate = parse_candidate(response, baseline=baseline)
                 if baseline is None:
@@ -2974,6 +3332,19 @@ class MusicVideoPlanner(BasePlanner):
                     # malformed, or still-repetitive optional edit cannot abort it.
                     chosen = best_outline or baseline
                     return expand_and_checkpoint(chosen, quality_notes_for(chosen))
+            except EventMapRepairRequired as exc:
+                issue = str(exc)
+                if baseline is not None:
+                    # A valid baseline is already safe; a later optional edit
+                    # cannot invalidate its source-event ownership.
+                    return expand_and_checkpoint(baseline, quality_notes_for(baseline))
+                focused_map_repair = exc
+                checkpoint = copy.deepcopy(self._planning_resume_checkpoint)
+                checkpoint["music_creative_outline_draft"] = {
+                    "beats": exc.beats, "assignments": exc.assignments, "issue": issue,
+                }
+                self._publish_planning_checkpoint(checkpoint)
+                continue
             except ValueError as exc:
                 issue = str(exc)
                 if baseline is not None:
@@ -2981,7 +3352,31 @@ class MusicVideoPlanner(BasePlanner):
                     return expand_and_checkpoint(baseline, quality_notes_for(baseline))
         if baseline is not None:
             return expand_and_checkpoint(baseline, quality_notes_for(baseline))
-        raise RuntimeError("Music-video whole-song planning needs revision: " + issue)
+        if len(groups) >= 12:
+            # A long outline can be structurally sound even when its event map
+            # and the focused map-only repair are not. Recover through the
+            # section writer, which validates map order, each assigned actor
+            # action, and every accepted batch checkpoint before publishing.
+            try:
+                outline = plan_sections()
+            except RuntimeError as error:
+                raise RuntimeError(f"Music-video whole-song planning needs revision. {error}") from error
+            return expand_and_checkpoint(outline, quality_notes_for(outline))
+        message = "Music-video whole-song planning needs revision: " + issue
+        if focused_map_repair is not None:
+            message += (
+                " The visual outline was saved. Retry planning to repair the source-action "
+                "assignments without asking the writer to recreate the outline."
+            )
+        if saw_empty_outline_response:
+            message += (
+                " No usable structured outline was returned after JSON repair. "
+                "Check the adjacent LLM completion telemetry; if it shows "
+                "finish=length and answer=0 with reasoning consuming the request "
+                "limit, adjust the provider reasoning/output-token settings. "
+                "Missing actions were not inferred."
+            )
+        raise RuntimeError(message)
 
     # ── Character Building ───────────────────────────────────────────
 
@@ -3862,6 +4257,7 @@ class MusicVideoPlanner(BasePlanner):
         uses_generated_images = bool(
             getattr(self, "_uses_generated_shot_images", True)
         )
+        typed_reference_rules = _h3_music_reference_rules(kwargs)
         char_rules = build_character_rules_block(
             has_reference or bool(num_character_refs),
             char_profiles if char_profiles else None,
@@ -3940,8 +4336,8 @@ class MusicVideoPlanner(BasePlanner):
         h3_direct_rules = (
             "H3 DIRECT-REFERENCE MUSIC VIDEO:\n"
             "- No generated start frame will be supplied. Make each video_prompt "
-            "self-contained with setting, composition, named identities plus "
-            "visible traits, wardrobe, performance, camera, lighting, ambience, "
+            "self-contained with setting, composition, named identities and "
+            "source-established traits, wardrobe, performance, camera, lighting, ambience, "
             "effects, and music.\n"
             "- The per-shot source-audio slice is mapped as driving audio. "
             "Synchronize this shot's assigned actions to it. Only a person "
@@ -4002,7 +4398,7 @@ No visual reference was provided. Follow the Scene Concept, which may be narrati
 
         system_prompt = f"""You are a music video director. Plan each clip AND write its prompts. Output ONLY the JSON array.
 
-{f"You are given a REFERENCE PHOTO. Use it to identify appearance, clothing, and setting." if has_reference else ""}
+{f"You are given a REFERENCE PHOTO. Use it to identify appearance, clothing, and setting." if has_reference and not typed_reference_rules else ""}
 
 {char_rules}
 
@@ -4085,6 +4481,8 @@ Output exactly {len(clips)} objects. Go:"""
         polish_block = kwargs.get("polish_block", "")
         if polish_block:
             system_prompt = f"{system_prompt}\n\n{polish_block}"
+        if typed_reference_rules:
+            system_prompt += "\n\n" + typed_reference_rules
 
         # Inject content guidance (NSFW or safety guardrails)
         system_prompt = inject_nsfw_if_enabled(

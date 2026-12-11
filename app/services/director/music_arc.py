@@ -17,7 +17,10 @@ from typing import Any, Optional
 
 MAX_MUSIC_ARC_ROWS = 48
 MAX_MUSIC_ARC_CLIPS = 2048
-MAX_MUSIC_ARC_EVENTS = 16
+# Bound the total source-action ledger independently from how many IDs one
+# outline row can own. Long songs may legitimately have more than 16 actions.
+MAX_MUSIC_ARC_EVENTS = 48
+MAX_MUSIC_ARC_EVENTS_PER_ROW = 16
 _MAX_BEAT_CHARS = 360
 _MAX_FIELD_CHARS = 240
 _MAX_REPRISE_REASON_CHARS = 200
@@ -80,7 +83,7 @@ def creative_plan_schema() -> dict[str, Any]:
                 "camera": {"type": "string", "minLength": 2, "maxLength": _MAX_FIELD_CHARS},
                 "source_event_ids": {
                     "type": "array",
-                    "maxItems": MAX_MUSIC_ARC_EVENTS,
+                    "maxItems": MAX_MUSIC_ARC_EVENTS_PER_ROW,
                     "items": {"type": "string", "minLength": 1, "maxLength": 80},
                     "uniqueItems": True,
                 },
@@ -648,8 +651,8 @@ def music_arc_quality_issues(
         if not _is_sequence(ids):
             _safe_issue(issues, f"clip {index} source_event_ids must be a list")
         else:
-            if len(ids) > MAX_MUSIC_ARC_EVENTS:
-                _safe_issue(issues, f"clip {index} has more than {MAX_MUSIC_ARC_EVENTS} source_event_ids")
+            if len(ids) > MAX_MUSIC_ARC_EVENTS_PER_ROW:
+                _safe_issue(issues, f"clip {index} has more than {MAX_MUSIC_ARC_EVENTS_PER_ROW} source_event_ids")
             local_seen: set[str] = set()
             for event_id in ids:
                 if not isinstance(event_id, str) or not event_id:
@@ -718,6 +721,29 @@ def music_arc_action_issues(rows: Any, contract: Any) -> list[str]:
         if issue:
             _safe_issue(issues, "Outline action mismatch: " + issue)
     return issues
+
+
+def recover_music_arc_event_map(rows: list[dict], contract: dict) -> dict[str, int] | None:
+    """Reconstruct a broken event map from actions that already appear in the beats."""
+    from .music_narrative import music_narrative_row_issue
+
+    assignments: dict[str, int] = {}
+    row_index = 0
+    for event in contract.get("events", []):
+        event_id = event["event_id"]
+        for row in rows[row_index:]:
+            index = row["clip_index"]
+            single = {"video_prompt": row["visual_beat"], "source_event_ids": [event_id]}
+            if music_narrative_row_issue(
+                single, contract={"events": [event]},
+                allocation=[{"event_id": event_id, "clip_index": index}], index=index,
+            ) is None:
+                assignments[event_id] = index
+                row_index = index
+                break
+        else:
+            return None
+    return assignments
 
 
 def ground_music_combat_arc(rows: Any, contract: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -914,8 +940,8 @@ def normalize_music_arc(rows: Any, clips: Any, contract: Any) -> list[dict[str, 
         seen_indexes.add(index)
 
         ids = raw.get("source_event_ids")
-        if not isinstance(ids, list) or len(ids) > MAX_MUSIC_ARC_EVENTS:
-            raise ValueError(f"music arc row {row_number} source_event_ids must be a list of at most {MAX_MUSIC_ARC_EVENTS} IDs")
+        if not isinstance(ids, list) or len(ids) > MAX_MUSIC_ARC_EVENTS_PER_ROW:
+            raise ValueError(f"music arc row {row_number} source_event_ids must be a list of at most {MAX_MUSIC_ARC_EVENTS_PER_ROW} IDs")
         if any(not isinstance(event_id, str) or not event_id or event_id != event_id.strip() for event_id in ids):
             raise ValueError(f"music arc row {row_number} source_event_ids must use exact nonempty contract IDs")
         if len(set(ids)) != len(ids):

@@ -1,8 +1,10 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { Upload, X, Eye, AlertTriangle, Download } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import { VideoTimelineSelector } from '../shared/VideoTimelineSelector'
 import { GalleryInput } from '../shared/GalleryInput'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import { loadMediaInput } from '../../lib/mediaInput'
 import * as api from '../../api/client'
 
@@ -67,12 +69,18 @@ export function InpaintControls() {
     refreshSamStatus()
   }, [refreshSamStatus])
 
-  const handleUpload = useCallback(async (file: File) => {
+  const handleUpload = useCallback(async (media: File | WebMediaAsset) => {
     setError(null)
     try {
-      const result = await api.uploadImage(file)
-      const { url, duration, resolution } = await loadMediaInput(file)
-      setEditVideo(file, result.path, url, duration, resolution)
+      if (media instanceof File) {
+        const result = await api.uploadImage(media)
+        const { url, duration, resolution } = await loadMediaInput(media)
+        setEditVideo(media, result.path, url, duration, resolution)
+      } else {
+        const source = webMediaSource(media)
+        const resolution = media.width > 0 && media.height > 0 ? `${media.width}x${media.height}` : ''
+        setEditVideo(new File([], source.filename, { type: 'video/mp4' }), source.path, source.url, source.duration_seconds, resolution)
+      }
       // Re-check after upload in case the user just installed SAM in
       // another tab while this Inpaint session was open.
       refreshSamStatus()
@@ -121,6 +129,9 @@ export function InpaintControls() {
   return (
     <div className="space-y-3">
       <GalleryInput kind="video" label="Inpaint source" onFile={handleUpload} />
+      <div className="flex justify-end">
+        <MediaUrlImportButton label="Inpaint source video" kind="video" onAsset={handleUpload} />
+      </div>
       {/* SAM not installed — prominent banner shown the moment the user
           enters Inpaint mode (not gated on upload). Tells them exactly
           which Pinokio menu item to click. Inpaint won't work at all

@@ -45,6 +45,7 @@ export interface ModelDef {
   description?: string
   selector_help?: string
   lora_compatibility_note?: string
+  hardware_requirements_unmet?: string[]
   family: string
   architecture: string
   is_i2v: boolean
@@ -65,6 +66,7 @@ export interface ModelDef {
   supports_image_edit?: boolean
   /** Uses concise natural-language edit instructions with ordered references. */
   supports_instruction_image_edit?: boolean
+  supports_image_edit_workspace?: boolean
   requires_image_reference?: boolean
   supports_image_inpaint?: boolean
   supports_image_outpaint?: boolean
@@ -99,6 +101,9 @@ export interface GenerateParams {
   video_length: number
   num_inference_steps: number
   guidance_scale: number
+  /** Wan 2.2 second-expert guidance defaults and user overrides. */
+  guidance2_scale?: number
+  switch_threshold?: number
   sample_solver?: string
   seed: number
   image_mode: number
@@ -123,14 +128,20 @@ export interface GenerateParams {
   /** Percentage of denoising steps to run before caching may begin. */
   skip_steps_start_step_perc?: number
   /** Per-generation attention override. Sol and Veda are H3-only experiments. */
-  override_attention?: '' | 'sol' | 'sla' | 'veda' | 'sdpa' | 'sage2'
+  override_attention?: '' | 'sol' | 'sol3' | 'sla' | 'veda' | 'sdpa' | 'sage2'
   guidance_phases?: number
   video_prompt_type?: string
   audio_prompt_type?: string
+  /** Include matching words from an exact source soundtrack as video prompt context. */
+  source_audio_transcript_in_prompt?: boolean
+  /** Make the exact source soundtrack transcript available to prompt enhancement. */
+  source_audio_transcript_for_enhancement?: boolean
   image_prompt_type?: string
   input_video_strength?: number
   flow_shift?: number
   audio_guide?: string
+  /** Source audio frame offset for aligned multi-clip transcript windows. */
+  audio_frame_offset?: number
   audio_scale?: number
   /** Optional LTX ID-LoRA voice identity reference. */
   voice_reference?: string
@@ -148,6 +159,11 @@ export interface GenerateParams {
   /** Maestro's friendly UI state for MiniMax H3 FL2VA control-video editing. */
   minimax_h3_control_visual_mode?: 'prompt' | 'whole' | 'inside' | 'outside'
   image_refs?: string[]
+  /** Source-video timestamps paired with ordered H3 Remake reference frames. */
+  viggle_remake_frame_times?: number[]
+  /** H3 Remake trim bounds in absolute source-video seconds. */
+  viggle_trim_start?: number
+  viggle_trim_end?: number
   frames_positions?: string
   injection_strength?: number
   settings_version?: number
@@ -269,7 +285,7 @@ export interface GenerateParams {
   minimax_h3_sequence_memory_override?: boolean
   /** Add bounded generated look/blocking references between sequence clips. */
   minimax_h3_sequence_continuity?: boolean
-  minimax_h3_text_encoder?: 'nvfp4_awq' | 'gguf_q2_k' | 'gguf_q4_k_m' | 'int8' | 'bf16'
+  minimax_h3_text_encoder?: 'nvfp4_awq' | 'gguf_q2_k' | 'gguf_q4_k_m' | 'int8' | 'bf16' | 'distilled_4b'
   minimax_h3_video_vae?: 'auto' | 'full' | 'full_int8' | 'lightvae' | 'lightvae_int8'
   /** LTX-2.5 video decoder. Fast ConvVAE is recommended; NAD is experimental. */
   ltx25_video_vae?: 'fast' | 'nad'
@@ -315,7 +331,7 @@ export interface LTXWindowPlan {
 
 export type MiniMaxH3ReferenceType = 'image' | 'video' | 'audio'
 export type MiniMaxH3AudioIntent = 'voice' | 'drive' | 'style' | 'sound'
-export type MiniMaxH3VideoAudioRole = 'ignore' | 'legacy' | MiniMaxH3AudioIntent
+export type MiniMaxH3VideoAudioRole = 'ignore' | 'legacy' | 'output_only' | MiniMaxH3AudioIntent
 
 export interface MiniMaxH3Reference {
   id: string
@@ -351,6 +367,8 @@ export interface FaceRefinerOptions {
   window_frames: number
   model: 'auto' | 'pruned' | 'fused'
   character_ids: string[]
+  audio_scope?: 'all' | 'largest' | 'none'
+  blend?: number
 }
 
 export interface FaceRefinerAssignment {
@@ -538,7 +556,15 @@ export interface GenerationPreview {
   total_clips: number
 }
 
+export interface GenerationDetails {
+  /** Settings captured for this job, independent of the current form. */
+  params: Record<string, unknown>
+  workspace?: string
+  performance_plan?: Record<string, unknown>
+}
+
 export interface GenerationJob {
+  generationDetails?: GenerationDetails | null
   enhancement?: PromptEnhancementRecord | null
   id: string
   /** First observation is a saved queue snapshot, not a new terminal event. */
@@ -554,6 +580,8 @@ export interface GenerationJob {
   progress: number
   step: number
   totalSteps: number
+  /** Average time per completed denoising step in the active pass. */
+  secondsPerStep?: number | null
   phase: string
   message: string
   outputFiles: string[]
@@ -790,6 +818,63 @@ export interface EditorKeyingSettings {
   spill: number
 }
 
+export interface EditorGraphicRectElement {
+  id: string
+  type: 'rect'
+  x: number
+  y: number
+  width: number
+  height: number
+  fill: string
+  opacity?: number
+  border_color?: string
+  border_width?: number
+  radius?: number
+}
+
+export interface EditorGraphicTextElement {
+  id: string
+  type: 'text'
+  x: number
+  y: number
+  width: number
+  height: number
+  text: string
+  font_family: string
+  font_size: number
+  color: string
+  opacity?: number
+  align?: 'left' | 'center' | 'right'
+  bold?: boolean
+}
+
+export interface EditorGraphicImageElement {
+  id: string
+  type: 'image'
+  x: number
+  y: number
+  width: number
+  height: number
+  asset_id: string
+  opacity?: number
+  fit?: 'contain' | 'cover'
+}
+
+export type EditorGraphicElement =
+  | EditorGraphicRectElement
+  | EditorGraphicTextElement
+  | EditorGraphicImageElement
+
+/** Serializable native composition stored on a text-track item. */
+export interface EditorGraphic {
+  version: 1
+  width: 1344
+  height: 768
+  elements: EditorGraphicElement[]
+}
+
+export type EditorGraphicLayout = 'lower-third' | 'feature-panel' | 'full-title'
+
 export interface EditorTimelineItem {
   /** Correlates an automatically returned title; retained for duplicate protection. */
   animated_title_id?: string
@@ -832,6 +917,8 @@ export interface EditorTimelineItem {
   director?: EditorDirectorClipSource
   text?: string
   style?: EditorTextStyle
+  /** Native editable composition. Absent on legacy plain text titles. */
+  graphic?: EditorGraphic
 }
 
 export interface EditorTrack {
@@ -854,6 +941,13 @@ export interface EditorCanvas {
 
 export type EditorUpscaleMethod =
   | ''
+  | 'relayvsr1'
+  | 'relayvsr1.5'
+  | 'relayvsr2'
+  | 'relayvsr2.5'
+  | 'relayvsr3'
+  | 'relayvsr3.5'
+  | 'relayvsr4'
   | 'flashvsr2'
   | 'flashvsr3'
   | 'flashvsr4'
@@ -866,7 +960,7 @@ export type EditorUpscaleMethod =
   | 'flashvsrplus2pass4'
 
 export interface EditorExportSettings {
-  format?: 'mp4' | 'prores4444'
+  format?: 'mp4' | 'prores422' | 'prores4444'
   quality: 'draft' | 'balanced' | 'high'
   codec: 'h264' | 'h265'
   encoder: 'auto' | 'software' | 'nvidia' | 'intel' | 'apple'
@@ -880,7 +974,7 @@ export interface EditorExportSettings {
 }
 
 export interface EditorExportRecord {
-  format?: 'mp4' | 'prores4444'
+  format?: 'mp4' | 'prores422' | 'prores4444'
   source_item_ids?: string[]
   id: string
   filename: string
@@ -890,7 +984,7 @@ export interface EditorExportRecord {
   width: number
   height: number
   fps: number
-  codec: EditorExportSettings['codec'] | 'prores4444'
+  codec: EditorExportSettings['codec'] | 'prores422' | 'prores4444'
   quality: EditorExportSettings['quality']
   encoder?: EditorExportSettings['encoder']
   spatial_upsampling?: EditorUpscaleMethod
@@ -964,6 +1058,7 @@ export interface EditorMediaPreview {
 
 export interface EditorExportCapabilities {
   prores4444?: boolean
+  prores422?: boolean
   encoders: {
     software: boolean
     nvidia: boolean
@@ -975,7 +1070,7 @@ export interface EditorExportCapabilities {
 
 export type MediaFilter = 'all' | 'images' | 'videos' | 'audio' | 'avatars' | 'multiclip' | 'favorites'
 export type AspectRatio = 'auto' | '21:9' | '16:9' | '9:16' | '1:1' | '4:3' | '3:4'
-export type ResolutionPreset = 'auto' | '480p' | '540p' | '720p' | '768p' | '1080p' | '2k'
+export type ResolutionPreset = 'auto' | '480p' | '540p' | '720p' | '768p' | '1080p' | '1k' | '2k' | '4k'
 export type ScailResolutionProfile = '480p' | '512p' | '704p'
 /** Backward-compatible name for saved Recast/API callers. */
 export type RecastResolutionProfile = ScailResolutionProfile
@@ -1012,6 +1107,7 @@ export type StudioVideoCreateRoute = 'auto' | StudioVideoEffectiveCreateRoute
 /** User-facing Studio Image workflow. */
 export type StudioImageWorkflow =
   | 'generate'
+  | 'image_edit'
   | 'inpaint'
   | 'outpaint'
   | 'upscale'
@@ -1094,6 +1190,9 @@ export interface ModelOptions {
   architecture: string
   guidance_max_phases: number
   lock_guidance_phases: boolean
+  default_guidance_phases?: number | null
+  default_guidance2_scale?: number | null
+  default_switch_threshold?: number | null
   sliding_window: boolean
   video_continuation?: boolean
   motion_amplitude: boolean
@@ -1143,6 +1242,7 @@ export interface ModelOptions {
     protect_audio: boolean
   } | null
   minimax_h3_fused_turbo?: boolean
+  minimax_h3_sampler?: string
   /** Fixed six-evaluation Pika H3 Flex recipe; continuation follows capability flags. */
   minimax_h3_pika_flex?: boolean
   minimax_h3_fasth3?: boolean
@@ -1258,6 +1358,8 @@ export interface ModelOptions {
     values: Partial<Record<AspectRatio, string>>
   }>> | null
   resolution_preset_order?: ResolutionPreset[] | null
+  default_resolution_preset?: ResolutionPreset | null
+  fixed_resolution_presets?: boolean
   supports_auto_aspect?: boolean
   guide_preprocessing: ChoiceConfig | null
   guide_custom_choices: ChoiceConfig | null
@@ -1308,6 +1410,7 @@ export interface ModelOptions {
   frames_minimum: number
   frames_steps: number
   frames_maximum?: number | null
+  video_length_locked?: number | null
   default_num_inference_steps: number | null
   default_guidance_scale: number | null
   hide_resolution_presets: boolean
@@ -1327,7 +1430,14 @@ export interface ModelOptions {
   yue2_composition?: boolean
   pause_between_sentences: boolean
   temperature_enabled: boolean
-  custom_settings_def: { id: string; label: string; name: string; type: string }[] | null
+  custom_settings_def: {
+    id: string
+    label: string
+    name: string
+    type: string
+    default?: string | number | boolean
+    choices?: [string, string | number | boolean][]
+  }[] | null
   music3_structured_caption?: boolean
   music_caption_label?: string
   music_caption_help?: string
@@ -1359,6 +1469,8 @@ export interface SystemConfig {
   active_fish_supported?: boolean | null
   active_fish_limitation?: string | null
   attention_mode: string
+  sagegp_first_step_precise?: boolean
+  inputs_chunker?: 'off' | 'auto' | 'on' | 'extreme'
   transformer_quantization: string
   vae_config: number
   compile: string
@@ -1366,6 +1478,8 @@ export interface SystemConfig {
   image_profile: number
   audio_profile: number
   video_output_codec: string
+  background_video_save?: boolean
+  keep_loras_loaded?: boolean
   image_output_codec: string
   enhancer_enabled: number
   prompt_enhancer_quantization: string
@@ -1454,6 +1568,8 @@ export interface OutputProcessingInfo {
 
 export interface OutputMetadata {
   model_details?: {
+    /** Basename of the UTF-8 self-review report generated with this image. */
+    image_review?: string
     speech_generation?: {
       status?: string
       total_chunks?: number
@@ -1546,7 +1662,7 @@ export interface MultiClip {
   durationFrames?: number
 }
 
-export type SettingsTab = 'performance' | 'integrations' | 'notifications'
+export type SettingsTab = 'performance' | 'integrations' | 'notifications' | 'agent-access'
 
 export interface ServicesConfig {
   llm_model_id: string
@@ -1554,6 +1670,7 @@ export interface ServicesConfig {
   llm_provider: string
   llm_mtp_acceleration?: boolean
   llm_remote_url: string
+  llm_openai_base_url?: string
   llm_remote_api_key: string
   llm_remote_api_key_set: boolean
   enhance_llm_model_id: string
@@ -1729,6 +1846,7 @@ export interface CivitAIModelVersion {
   images: CivitAIImage[]
   description?: string
   localArch?: string | null
+  adapterTargets?: { architecture: string; model_type?: string; name: string }[]
   /** Version release date from CivitAI — persisted into the download
    *  sidecar so My LoRAs can sort by newest release. */
   publishedAt?: string
@@ -1776,6 +1894,10 @@ export interface CivitAIDownload {
   model_type?: string | null
   model_types?: string[]
   source_filename?: string | null
+  source_model_id?: number | null
+  source_version_id?: number | null
+  adapter_architecture?: string | null
+  music_style_id?: string | null
   message?: string
   // Non-fatal warnings raised after the download finished — most
   // commonly the architecture-mismatch warning when a Klein-4B-trained
@@ -1802,6 +1924,8 @@ export interface LoraRecommendedWeights {
 
 export interface LoraInfo {
   filename: string
+  /** Technical acceleration label for list filtering, not compatibility. */
+  is_acceleration?: boolean
   /** Resolved user-facing name: explicit override, site/guide metadata, or file stem. */
   display_name?: string
   /** Explicit user alias, or null when the automatic name is in use. */
@@ -1864,6 +1988,11 @@ export interface LlmStatus {
   device: string | null
   provider: string
   mtp_acceleration?: boolean
+  runtime?: 'wangp'
+  quantization?: string
+  context_tokens?: number
+  speculative_decoding?: 'off' | 'mtp' | 'dflash2'
+  fast_cpu_experts?: boolean
 }
 
 /** Live hardware telemetry for the sidebar status indicators.
@@ -1892,6 +2021,7 @@ export interface LlmModelOption {
   label: string
   size_hint: string
   supports_mtp?: boolean
+  cuda_only?: boolean
 }
 
 export interface AudioBeat {
@@ -2126,6 +2256,7 @@ export interface PipelineClipState {
   keyframe_filenames: string[]
   video_filename: string | null
   video_stale?: boolean
+  shot_reference_cast?: string[] | null
   tag: 'good' | 'needs_work' | null
   image_gen_time_sec: number | null
   video_gen_time_sec: number | null
@@ -2191,6 +2322,7 @@ export interface SavedPipelineState {
   generated_reference_image_filename?: string | null
   character_ref_paths?: string[]
   location_ref_paths?: string[]
+  shot_cast_options?: { id: string; label: string }[]
   auto_mode: boolean
   seamless: boolean
   image_model: string

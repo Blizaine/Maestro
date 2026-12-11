@@ -26,6 +26,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
+from services.video_encoding import ffmpeg_encoder_available
 from services.editor_animation import (
     EditorAnimationError,
     KEYFRAME_VALUE_RANGES,
@@ -38,6 +39,11 @@ from services.editor_keying import (
     EditorKeyingError,
     editor_keying_filters,
     normalize_editor_keying,
+)
+from services.editor_graphics import (
+    EditorGraphicError,
+    normalize_editor_graphic,
+    render_editor_graphic,
 )
 
 
@@ -80,7 +86,8 @@ _EDITOR_AI_TOOLS = {
     "film_grain", "revoice", "director_rerun",
 }
 _EDITOR_UPSCALE_METHODS = {
-    "", "flashvsr2", "flashvsr3", "flashvsr4", "flashvsr2pass2",
+    "", "relayvsr1", "relayvsr1.5", "relayvsr2", "relayvsr2.5", "relayvsr3", "relayvsr3.5", "relayvsr4",
+    "flashvsr2", "flashvsr3", "flashvsr4", "flashvsr2pass2",
     "flashvsr2pass4",
     "flashvsrplus2", "flashvsrplus3", "flashvsrplus4", "flashvsrplus2pass2", "flashvsrplus2pass4",
 }
@@ -807,6 +814,20 @@ def normalize_editor_project(project: Mapping[str, Any], *, workspace: str | Non
                             "text_align": text_align
                             if text_align in {"left", "center", "right"} else "center",
                         }
+                        if "graphic" in item:
+                            try:
+                                item["graphic"] = normalize_editor_graphic(
+                                    item["graphic"], assets=assets
+                                )
+                            except EditorGraphicError as error:
+                                raise EditorProjectError(
+                                    f"Editor track {len(tracks) + 1} item {len(items) + 1}: {error}"
+                                ) from error
+                            item["text"] = str(item.get("text") or "Graphic")[:10_000]
+                    elif "graphic" in item:
+                        raise EditorProjectError(
+                            f"Editor track {len(tracks) + 1} item {len(items) + 1}: graphic layers require a text track"
+                        )
                     try:
                         keyframes = normalize_editor_keyframes(
                             item.get("keyframes"), duration=item["duration"]
@@ -931,9 +952,9 @@ def normalize_editor_project(project: Mapping[str, Any], *, workspace: str | Non
         numeric_frame_rate = 0
     raw_format = export.get("format", "mp4")
     if not isinstance(raw_format, str) or raw_format.strip().lower() not in {
-        "mp4", "prores4444",
+        "mp4", "prores422", "prores4444",
     }:
-        raise EditorProjectError("Editor export format must be 'mp4' or 'prores4444'")
+        raise EditorProjectError("Editor export format must be MP4, ProRes 422, or ProRes 4444")
     export_format = raw_format.strip().lower()
     normalized["export"] = {
         "format": export_format,
@@ -962,12 +983,13 @@ def normalize_editor_project(project: Mapping[str, Any], *, workspace: str | Non
             min(1.0, _finite_number(export.get("film_grain_saturation"), 0.5)),
         ),
     }
-    if export_format == "prores4444" and (
+    if export_format in {"prores422", "prores4444"} and (
         normalized["export"]["spatial_upsampling"]
         or normalized["export"]["film_grain_intensity"] > 1e-6
     ):
+        profile = "ProRes 4444 alpha" if export_format == "prores4444" else "ProRes 422"
         raise EditorProjectError(
-            "ProRes 4444 alpha export does not support spatial upscaling or film grain"
+            f"{profile} export does not support spatial upscaling or film grain"
         )
     raw_exports = normalized.get("exports")
     export_history: list[dict[str, Any]] = []
@@ -983,10 +1005,10 @@ def normalize_editor_project(project: Mapping[str, Any], *, workspace: str | Non
             record_format = (
                 str(raw_record_format).strip().lower()
                 if isinstance(raw_record_format, str)
-                else "prores4444" if record_codec == "prores4444" else "mp4"
+                else record_codec if record_codec in {"prores422", "prores4444"} else "mp4"
             )
-            if record_format not in {"mp4", "prores4444"}:
-                record_format = "prores4444" if record_codec == "prores4444" else "mp4"
+            if record_format not in {"mp4", "prores422", "prores4444"}:
+                record_format = record_codec if record_codec in {"prores422", "prores4444"} else "mp4"
             record_quality = str(raw_record.get("quality") or "high").lower()
             record_encoder = str(raw_record.get("encoder") or "auto").lower()
             record_upscale = str(
@@ -1006,7 +1028,7 @@ def normalize_editor_project(project: Mapping[str, Any], *, workspace: str | Non
                 "height": max(0, int(_finite_number(raw_record.get("height"), 0))),
                 "fps": max(0.0, _finite_number(raw_record.get("fps"), 0.0)),
                 "codec": record_codec
-                if record_codec in {"h264", "h265", "prores4444"}
+                if record_codec in {"h264", "h265", "prores422", "prores4444"}
                 else "h264",
                 "format": record_format,
                 "quality": record_quality
@@ -1122,6 +1144,15 @@ def prepare_editor_overlay_project(
             take_asset = normalized["assets"].get(str(take_id))
             if take_asset and take_asset.get("type") in {"video", "image"}:
                 used_asset_ids.add(str(take_id))
+        graphic = item.get("graphic")
+        if isinstance(graphic, Mapping):
+            for element in graphic.get("elements") or []:
+                if not isinstance(element, Mapping) or element.get("type") != "image":
+                    continue
+                graphic_asset_id = str(element.get("asset_id") or "")
+                graphic_asset = normalized["assets"].get(graphic_asset_id)
+                if graphic_asset and graphic_asset.get("type") == "image":
+                    used_asset_ids.add(graphic_asset_id)
 
     overlay_tracks: list[dict[str, Any]] = []
     for track in normalized["tracks"]:
@@ -1624,13 +1655,38 @@ def _editor_preview_id(path: str) -> str:
     return hashlib.sha256(identity.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
 
 
+def _normalized_path_key(path: str) -> str:
+    """Normalize equivalent Windows DOS and extended-length path spellings."""
+    normalized = os.path.normcase(os.path.normpath(path))
+    if os.name == "nt":
+        if normalized.startswith("\\\\?\\unc\\"):
+            return "\\\\" + normalized[8:]
+        if normalized.startswith("\\\\?\\"):
+            return normalized[4:]
+    return normalized
+
+
+def _same_real_path(path: str, expected: str) -> bool:
+    if _normalized_path_key(path) == _normalized_path_key(expected):
+        return True
+    try:
+        return os.path.samefile(path, expected)
+    except (OSError, ValueError):
+        return False
+
+
 def _editor_media_cache_root(save_root: str, workspace: str) -> str:
     requested_root = os.path.abspath(editor_media_cache_directory(save_root, workspace))
     project_root = os.path.realpath(editor_project_directory(save_root, workspace))
     if os.path.islink(requested_root):
         raise EditorProjectError("Invalid Editor preview cache root")
     resolved_root = os.path.realpath(requested_root)
-    if os.path.dirname(resolved_root) != project_root:
+    resolved_parent = os.path.dirname(resolved_root)
+    if not _same_real_path(resolved_parent, project_root):
+        # On Windows, realpath may return an extended-length (\\?\) path for
+        # a directory created by another preview worker while project_root was
+        # resolved before that directory existed. Compare filesystem identity
+        # for this alias case instead of rejecting a safe direct child.
         raise EditorProjectError("Editor preview cache must stay inside its project cache root")
     return resolved_root
 
@@ -1642,7 +1698,7 @@ def _editor_media_cache_entry_path(root: str, preview_id: str) -> str:
     if os.path.islink(candidate):
         raise EditorProjectError("Invalid Editor preview cache entry")
     resolved = os.path.realpath(candidate)
-    if os.path.dirname(resolved) != root:
+    if not _same_real_path(os.path.dirname(resolved), root):
         raise EditorProjectError("Editor preview cache entry escaped its cache root")
     return resolved
 
@@ -1652,7 +1708,7 @@ def _editor_media_cache_file_path(cache_dir: str, filename: str) -> str:
     if os.path.islink(candidate):
         raise EditorProjectError("Invalid Editor preview cache file")
     resolved = os.path.realpath(candidate)
-    if os.path.dirname(resolved) != cache_dir:
+    if not _same_real_path(os.path.dirname(resolved), cache_dir):
         raise EditorProjectError("Editor preview cache file escaped its cache entry")
     return candidate
 
@@ -1664,7 +1720,7 @@ def _safe_preview_cache_entry(root: str, entry_name: str) -> str | None:
     if os.path.islink(candidate) or not os.path.isdir(candidate):
         return None
     resolved = os.path.realpath(candidate)
-    if os.path.dirname(resolved) != root or resolved == root:
+    if not _same_real_path(os.path.dirname(resolved), root) or _same_real_path(resolved, root):
         return None
     return resolved
 
@@ -1725,7 +1781,11 @@ def _prune_editor_media_cache(
             # Re-resolve immediately before deletion. Never pass an unchecked or
             # nested target to rmtree, even when the directory has been replaced.
             resolved = _safe_preview_cache_entry(root, entry_name)
-            if resolved is None or resolved != cache_dir or resolved in active_entries:
+            if (
+                resolved is None
+                or not _same_real_path(resolved, cache_dir)
+                or _normalized_path_key(resolved) in active_entries
+            ):
                 return False
             try:
                 shutil.rmtree(resolved)
@@ -1735,7 +1795,7 @@ def _prune_editor_media_cache(
 
         candidates: list[tuple[str, str, float, int]] = []
         for entry_name, cache_dir, last_used, size in entries:
-            if cache_dir in active_entries or now - last_used < active_seconds:
+            if _normalized_path_key(cache_dir) in active_entries or now - last_used < active_seconds:
                 continue
             if now - last_used > ttl_seconds:
                 if remove_entry(entry_name, cache_dir):
@@ -1755,14 +1815,15 @@ def _prune_editor_media_cache(
 
 def _cleanup_editor_media_cache_if_due(root: str) -> None:
     root = os.path.realpath(os.path.abspath(root))
+    root_key = _normalized_path_key(root)
     now = time.time()
     with _preview_cache_cleanup_lock:
-        last_cleanup = _preview_cache_cleanup_times.get(root, 0.0)
+        last_cleanup = _preview_cache_cleanup_times.get(root_key, 0.0)
         if now - last_cleanup < EDITOR_MEDIA_PREVIEW_CLEANUP_INTERVAL_SECONDS:
             return
         _prune_editor_media_cache(root, now=now)
-        _preview_cache_cleanup_times[root] = now
-        _preview_cache_cleanup_times.move_to_end(root)
+        _preview_cache_cleanup_times[root_key] = now
+        _preview_cache_cleanup_times.move_to_end(root_key)
         while len(_preview_cache_cleanup_times) > 64:
             _preview_cache_cleanup_times.popitem(last=False)
 
@@ -1791,7 +1852,8 @@ def resolve_editor_media_cache_file(
     # as active for a conservative window. Keep cleanup and URL resolution from
     # racing over the same cache entry.
     with _preview_builds_lock:
-        if _safe_preview_cache_entry(root, preview_id) != cache_dir:
+        safe_entry = _safe_preview_cache_entry(root, preview_id)
+        if safe_entry is None or not _same_real_path(safe_entry, cache_dir):
             raise FileNotFoundError(filename)
         try:
             os.utime(cache_dir, None)
@@ -2004,17 +2066,18 @@ def build_editor_media_preview(
     needs_proxy = _editor_preview_needs_proxy(asset, include_proxy, profile)
     root = _editor_media_cache_root(save_root, workspace)
     cache_dir = _editor_media_cache_entry_path(root, preview_id)
+    cache_key = _normalized_path_key(cache_dir)
 
     while True:
         with _preview_builds_lock:
-            flight = _preview_builds.get(cache_dir)
+            flight = _preview_builds.get(cache_key)
             owner = flight is None
             if owner:
                 flight = _PreviewBuildFlight(
                     needs_proxy=needs_proxy,
                     proxy_profile=profile,
                 )
-                _preview_builds[cache_dir] = flight
+                _preview_builds[cache_key] = flight
         assert flight is not None
         if owner:
             try:
@@ -2041,8 +2104,8 @@ def build_editor_media_preview(
                 raise
             finally:
                 with _preview_builds_lock:
-                    if _preview_builds.get(cache_dir) is flight:
-                        del _preview_builds[cache_dir]
+                    if _preview_builds.get(cache_key) is flight:
+                        del _preview_builds[cache_key]
                     flight.event.set()
 
         flight.event.wait()
@@ -2105,13 +2168,13 @@ def _build_editor_media_preview(
     proxy_profile: str,
     ffmpeg: str,
 ) -> dict[str, Any]:
-    if _editor_media_cache_root(save_root, workspace) != cache_root:
+    if not _same_real_path(_editor_media_cache_root(save_root, workspace), cache_root):
         raise EditorProjectError("Editor preview cache root changed during build")
     os.makedirs(cache_root, exist_ok=True)
-    if _editor_media_cache_root(save_root, workspace) != cache_root:
+    if not _same_real_path(_editor_media_cache_root(save_root, workspace), cache_root):
         raise EditorProjectError("Editor preview cache root changed during build")
     os.makedirs(cache_dir, exist_ok=True)
-    if _editor_media_cache_entry_path(cache_root, preview_id) != cache_dir:
+    if not _same_real_path(_editor_media_cache_entry_path(cache_root, preview_id), cache_dir):
         raise EditorProjectError("Editor preview cache entry changed during build")
 
     metadata_path = _editor_media_cache_file_path(cache_dir, "preview.json")
@@ -2213,39 +2276,7 @@ def editor_export_capabilities(ffmpeg: str = "ffmpeg") -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError):
         listing = ""
     def runtime_available(name: str) -> bool:
-        if name not in listing:
-            return False
-        try:
-            probe = subprocess.run(
-                [
-                    ffmpeg,
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "color=c=black:s=64x64:r=1",
-                    "-frames:v",
-                    "1",
-                    "-an",
-                    "-c:v",
-                    name,
-                    "-f",
-                    "null",
-                    "-",
-                ],
-                capture_output=True,
-                timeout=6,
-                startupinfo=(
-                    subprocess.STARTUPINFO()
-                    if os.name == "nt"
-                    else None
-                ),
-            )
-            return probe.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+        return name in listing and ffmpeg_encoder_available(ffmpeg, name)
 
     encoders = {"software": True}
     for backend, h264, h265 in (
@@ -2267,6 +2298,7 @@ def editor_export_capabilities(ffmpeg: str = "ffmpeg") -> dict[str, Any]:
         # hardware backend probes above. Its listing is the additive feature
         # capability used by the transparent-overlay workflow.
         "prores4444": "prores_ks" in listing,
+        "prores422": "prores_ks" in listing,
     }
 
 
@@ -2383,11 +2415,14 @@ def resolve_editor_export_encoder(
     capabilities: Mapping[str, Any] | None = None,
 ) -> tuple[str, str, list[str]]:
     """Return the selected backend, FFmpeg codec, and quality arguments."""
-    if str(export_settings.get("format") or "mp4").lower() == "prores4444":
+    export_format = str(export_settings.get("format") or "mp4").lower()
+    if export_format == "prores4444":
         # ProRes 4444's alpha plane is only supported by the software encoder.
         # Keep this explicit so render retry logic never attempts a hardware
         # H.264/H.265 encoder for a transparent MOV.
         return "software", "prores_ks", ["-profile:v", "4"]
+    if export_format == "prores422":
+        return "software", "prores_ks", ["-profile:v", "2"]
     codec = str(export_settings.get("codec") or "h264")
     quality = str(export_settings.get("quality") or "high")
     requested = str(export_settings.get("encoder") or "auto")
@@ -2533,7 +2568,10 @@ def compile_editor_render(
     fps = float(canvas["fps"])
     export_width, export_height, export_fps = editor_export_dimensions(project)
     background = str(canvas["background"]).lstrip("#")
-    alpha_export = str((project.get("export") or {}).get("format") or "mp4") == "prores4444"
+    export_format = str((project.get("export") or {}).get("format") or "mp4")
+    alpha_export = export_format == "prores4444"
+    prores_export = export_format in {"prores422", "prores4444"}
+    pixel_format = "yuva444p10le" if alpha_export else "yuv422p10le" if prores_export else "yuv420p"
     assets = project["assets"]
 
     inputs: list[str] = []
@@ -2563,6 +2601,75 @@ def compile_editor_render(
             else:
                 inputs.extend(["-i", path])
             source_entries.append((track, item, asset, input_index))
+
+    # Native graphic title groups are rendered by Pillow into private,
+    # content-addressed PNG inputs next to this job's filter script. The JSON
+    # graphic remains on the timeline item and is never replaced by this cache.
+    graphic_input_by_item: dict[int, int] = {}
+    filter_directory = os.path.dirname(os.path.abspath(filter_script_path))
+    for track in project["tracks"]:
+        if track.get("type") != "text" or track.get("muted"):
+            continue
+        for item in track.get("items") or []:
+            graphic = item.get("graphic")
+            if item.get("disabled") or not isinstance(graphic, Mapping):
+                continue
+
+            def resolve_graphic_image(asset_id: str) -> str:
+                asset = assets.get(str(asset_id))
+                if not isinstance(asset, Mapping) or asset.get("type") != "image":
+                    raise EditorProjectError(
+                        f"Graphic image asset '{asset_id}' is missing or is not an image"
+                    )
+                return resolve_editor_asset(
+                    asset,
+                    save_root=save_root,
+                    workspace=workspace,
+                    uploads_root=uploads_root,
+                )
+
+            try:
+                png_bytes = render_editor_graphic(
+                    graphic,
+                    width=width,
+                    height=height,
+                    resolve_image=resolve_graphic_image,
+                )
+            except EditorGraphicError as error:
+                raise EditorProjectError(
+                    f"Editor graphic item '{item.get('id') or 'title'}': {error}"
+                ) from error
+            png_digest = hashlib.sha256(png_bytes).hexdigest()
+            png_path = os.path.join(filter_directory, f"editor-graphic-{png_digest}.png")
+            if os.path.islink(png_path):
+                raise EditorProjectError("Editor graphic cache cannot be a symbolic link")
+            cached_png_matches = False
+            if os.path.isfile(png_path):
+                try:
+                    with open(png_path, "rb") as handle:
+                        cached_png_matches = handle.read() == png_bytes
+                except OSError:
+                    cached_png_matches = False
+            if not cached_png_matches:
+                os.makedirs(filter_directory, exist_ok=True)
+                temporary_png = ""
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        prefix=".editor-graphic-",
+                        suffix=".tmp",
+                        dir=filter_directory,
+                        delete=False,
+                    ) as handle:
+                        temporary_png = handle.name
+                        handle.write(png_bytes)
+                    os.replace(temporary_png, png_path)
+                finally:
+                    if temporary_png and os.path.exists(temporary_png):
+                        os.remove(temporary_png)
+            input_index = len(source_entries) + len(graphic_input_by_item)
+            inputs.extend(["-loop", "1", "-framerate", f"{fps:.8f}", "-i", png_path])
+            graphic_input_by_item[id(item)] = input_index
 
     base_source = (
         f"color=c=black@0.0:s={width}x{height}:r={fps:.8f}:d={duration:.8f},format=rgba"
@@ -2823,6 +2930,123 @@ def compile_editor_render(
                 text_entries.append((track, item))
     text_entries.sort(key=lambda entry: (int(entry[0].get("z_index") or 0), float(entry[1].get("start") or 0)))
     for text_index, (_track, item) in enumerate(text_entries, start=1):
+        graphic_input = graphic_input_by_item.get(id(item))
+        if graphic_input is not None:
+            start = float(item["start"])
+            clip_duration = float(item["duration"])
+            end = start + clip_duration
+            keyframes = _editor_item_keyframes(item)
+            transform = item.get("transform") if isinstance(item.get("transform"), Mapping) else {}
+            scale = _bounded_number(transform.get("scale"), 1.0, 0.05, 4.0)
+            x = _finite_number(transform.get("x"), 0.0)
+            y = _finite_number(transform.get("y"), 0.0)
+            opacity = _bounded_number(item.get("opacity"), 1.0, 0.0, 1.0)
+            animated_scale = bool(keyframes.get("scale"))
+            animated_opacity = bool(keyframes.get("opacity"))
+            fade_in = min(
+                clip_duration,
+                _bounded_number(item.get("fade_in"), 0.0, 0.0, clip_duration),
+            )
+            fade_out = min(
+                clip_duration,
+                _bounded_number(item.get("fade_out"), 0.0, 0.0, clip_duration),
+            )
+            target_w = max(2, int(round(width * (1.0 if animated_scale else scale) / 2) * 2))
+            target_h = max(2, int(round(height * (1.0 if animated_scale else scale) / 2) * 2))
+            scale_filter = ""
+            if animated_scale:
+                scale_expression = _editor_item_animation_expression(
+                    item, "scale", scale, time_variable="t", clip_start=start
+                )
+                scale_filter = (
+                    ",scale=w='max(2,trunc(iw*("
+                    f"{scale_expression})/2)*2)':"
+                    "h='max(2,trunc(ih*("
+                    f"{scale_expression})/2)*2)':eval=frame"
+                )
+            alpha_filters: list[str] = []
+            if not animated_opacity:
+                if fade_in > 1e-6:
+                    alpha_filters.append(
+                        f"fade=t=in:st={start:.8f}:d={fade_in:.8f}:alpha=1"
+                    )
+                if fade_out > 1e-6:
+                    alpha_filters.append(
+                        f"fade=t=out:st={max(start, end - fade_out):.8f}:"
+                        f"d={fade_out:.8f}:alpha=1"
+                    )
+                alpha_filters.append(f"colorchannelmixer=aa={opacity:.8f}")
+            graphic_source = f"editor_graphic_source_{text_index}"
+            graphic_layer = f"editor_graphic_layer_{text_index}"
+            filters.append(
+                f"[{graphic_input}:v]trim=duration={clip_duration:.8f},"
+                f"setpts=PTS-STARTPTS+{start:.8f}/TB,format=rgba,"
+                f"scale={target_w}:{target_h}{scale_filter}"
+                f"{''.join(',' + value for value in alpha_filters)}"
+                f"[{graphic_source}]"
+            )
+            if animated_opacity:
+                opacity_expression = _editor_item_animation_expression(
+                    item, "opacity", opacity, time_variable="T", clip_start=start
+                )
+                alpha_ramp = _editor_alpha_ramp_expression(
+                    time_variable="T",
+                    clip_start=start,
+                    clip_duration=clip_duration,
+                    fade_in=fade_in,
+                    fade_out=fade_out,
+                )
+                alpha_expression = f"({opacity_expression})*({alpha_ramp})"
+                mask_label = f"editor_graphic_mask_{text_index}"
+                color_label = f"editor_graphic_color_{text_index}"
+                source_alpha_label = f"editor_graphic_source_alpha_{text_index}"
+                alpha_label = f"editor_graphic_alpha_{text_index}"
+                combined_alpha_label = f"editor_graphic_combined_alpha_{text_index}"
+                filters.append(
+                    f"color=c=white:s=2x2:r={fps:.8f}:d={clip_duration:.8f},"
+                    f"setpts=PTS+{start:.8f}/TB,format=gray,"
+                    f"geq=lum='255*({alpha_expression})',"
+                    f"scale={width}:{height}{scale_filter}"
+                    f"[{mask_label}]"
+                )
+                filters.append(
+                    f"[{graphic_source}]split=2[{color_label}][{source_alpha_label}]"
+                )
+                filters.append(
+                    f"[{source_alpha_label}]format=yuva444p,alphaextract,format=gray"
+                    f"[{alpha_label}]"
+                )
+                filters.append(
+                    f"[{alpha_label}][{mask_label}]blend=all_mode=multiply:shortest=1"
+                    f"[{combined_alpha_label}]"
+                )
+                filters.append(
+                    f"[{color_label}][{combined_alpha_label}]alphamerge[{graphic_layer}]"
+                )
+            else:
+                graphic_layer = graphic_source
+            x_expression = _editor_item_animation_expression(
+                item, "x", x, time_variable="t", clip_start=start
+            )
+            y_expression = _editor_item_animation_expression(
+                item, "y", y, time_variable="t", clip_start=start
+            )
+            overlay_eval = (
+                ":eval=frame"
+                if keyframes.get("x") or keyframes.get("y") or animated_scale
+                else ""
+            )
+            output_label = f"editor_text_{text_index}"
+            filters.append(
+                f"[{base_label}][{graphic_layer}]overlay="
+                f"x='(main_w-overlay_w)/2+({x_expression})':"
+                f"y='(main_h-overlay_h)/2+({y_expression})'"
+                f"{':format=auto' if alpha_export else ''}{overlay_eval}:"
+                f"eof_action=pass:shortest=0:"
+                f"enable='between(t,{start:.8f},{end:.8f})'[{output_label}]"
+            )
+            base_label = output_label
+            continue
         text = _escape_drawtext(str(item.get("text") or "Text"))
         style = item.get("style") if isinstance(item.get("style"), Mapping) else {}
         font_size = int(_bounded_number(style.get("font_size"), 64, 8, 400))
@@ -2960,12 +3184,12 @@ def compile_editor_render(
         filters.append(
             f"[{base_label}]scale={export_width}:{export_height}:flags=lanczos,"
             f"{frame_rate_filter}"
-            f"{'format=yuva444p10le' if alpha_export else 'format=yuv420p'}[editor_video]"
+            f"format={pixel_format}[editor_video]"
         )
     else:
         filters.append(
             f"[{base_label}]{frame_rate_filter}"
-            f"{'format=yuva444p10le' if alpha_export else 'format=yuv420p'}[editor_video]"
+            f"format={pixel_format}[editor_video]"
         )
 
     audio_labels: list[str] = []
@@ -3051,9 +3275,9 @@ def compile_editor_render(
         "-t", f"{duration:.8f}",
         "-c:v", video_codec,
         *encoder_args,
-        "-pix_fmt", "yuva444p10le" if alpha_export else "yuv420p",
-        *(["-tag:v", "hvc1"] if codec == "h265" and not alpha_export else []),
-        *(["-c:a", "pcm_s16le"] if include_audio and alpha_export else ["-c:a", "aac", "-b:a", "192k"] if include_audio else ["-an"]),
+        "-pix_fmt", pixel_format,
+        *(["-tag:v", "hvc1"] if codec == "h265" and not prores_export else []),
+        *(["-c:a", "pcm_s16le"] if include_audio and prores_export else ["-c:a", "aac", "-b:a", "192k"] if include_audio else ["-an"]),
         "-movflags", "+faststart",
         "-progress", "pipe:1",
         "-nostats",
@@ -3111,7 +3335,7 @@ def render_editor_project(
     )
     output_extension = (
         ".mov"
-        if (project.get("export") or {}).get("format") == "prores4444"
+        if (project.get("export") or {}).get("format") in {"prores422", "prores4444"}
         else ".mp4"
     )
     output_path = os.path.join(output_dir, f"{stem}{output_extension}")

@@ -1,3 +1,4 @@
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import { useState, useCallback, useRef, useMemo } from 'react'
 import { Upload, Loader2, Music, Zap, RotateCcw, X, ChevronRight, ChevronDown, ImageIcon, Play } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
@@ -178,10 +179,13 @@ export function DirectorPanel() {
           onDragOver={e => { e.preventDefault(); setDragOver(true) }}
           onDragLeave={() => setDragOver(false)}
           onDrop={handleDrop}
-          className={`border-2 border-dashed rounded-lg p-4 text-center transition-colors ${
+          className={`relative border-2 border-dashed rounded-lg p-4 text-center transition-colors ${
             dragOver ? 'border-accent-blue bg-accent-blue/10' : 'border-border hover:border-border-light'
           }`}
         >
+          {!loading && !audioFile && <div className="absolute right-1 top-1">
+            <MediaUrlImportButton kind="audio" label="Director music track" onAsset={asset => { void uploadAndAnalyze(asset) }} />
+          </div>}
           {loading ? (
             <div className="flex flex-col items-center gap-2 py-2">
               <Loader2 size={20} className="animate-spin text-accent-blue" />

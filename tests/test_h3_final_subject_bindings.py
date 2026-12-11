@@ -57,6 +57,145 @@ def _subject_definition_lines(prompt):
 
 
 class H3FinalSubjectBindingTests(unittest.TestCase):
+    def test_shared_scene_uses_actual_shot_ordinals_after_cast_filtering(self):
+        cast = [
+            {"character_id": name.lower(), "speaker_name": name, "visual_description": name}
+            for name in ("Alex", "Riley")
+        ]
+        identities = [
+            {"type": "image", "image_intent": "identity", "role": name}
+            for name in ("Alex", "Riley")
+        ]
+        scene = {
+            "type": "image", "image_intent": "scene",
+            "role": "Alex and Riley singing on the club stage in front of a crowd",
+        }
+
+        for count in (2, 1):
+            with self.subTest(performer_count=count):
+                plan = _plan(
+                    cast[:count], [*identities[:count], scene],
+                    "Alex performs on the club stage. The camera moves closer as the light softens.",
+                )
+                compile_h3_clip_plans([plan])
+                prompt = plan["video_prompt"]
+                ordinal = count + 1
+                setting = _subject_definition_lines(prompt)[ordinal]
+                self.assertIn("the referenced physical setting", setting)
+                self.assertNotIn("Alex and Riley", setting)
+                visual = prompt.split("detailed_description:", 1)[1].split("overall_soundscape:", 1)[0]
+                self.assertIn(f"Use <Subject {ordinal}>, the same physical location shown in <Picture {ordinal}>", visual)
+                self.assertIn("fixed layout, architecture, materials, and fixtures", visual)
+                self.assertIn(f"<Picture {ordinal}> supplies only the physical venue", visual)
+                self.assertIn("identifying features follow <Picture 1>", prompt)
+                self.assertIn("the light softens", visual)
+                self.assertFalse(validate_final_h3_subject_bindings(prompt))
+
+    def test_unresolved_multiple_scene_cards_do_not_force_a_single_location(self):
+        stage, roof = (
+            {"type": "image", "image_intent": "scene", "role": name}
+            for name in ("club stage", "rooftop terrace")
+        )
+        plan = _plan([], [stage, roof], "Begin on the club stage and cut to the rooftop terrace.")
+
+        compile_h3_clip_plans([plan])
+        visual = plan["video_prompt"].split("detailed_description:", 1)[1].split("overall_soundscape:", 1)[0]
+        self.assertNotIn("the same physical location shown in", visual)
+        self.assertIn("<Subject 1> is the environment established by <Picture 1>", visual)
+        self.assertIn("<Subject 2> is the environment established by <Picture 2>", visual)
+
+    def test_generic_image_roles_use_canonical_labels_for_authored_picture_bindings(self):
+        subjects = [
+            {
+                "character_id": "thor",
+                "speaker_name": "Thor",
+                "visual_description": "Thor in armor",
+            },
+            {
+                "character_id": "doctor_doom",
+                "speaker_name": "Doctor Doom",
+                "visual_description": "Doctor Doom in a mask and green armor",
+            },
+        ]
+        references = [
+            {
+                "id": "thor",
+                "type": "image",
+                "role": "character",
+                "label": "Thor",
+                "image_intent": "identity",
+            },
+            {
+                "id": "doom",
+                "type": "image",
+                "role": "character",
+                "label": "Doctor Doom",
+                "image_intent": "identity",
+            },
+        ]
+        prompt = (
+            "subject_definitions: <Subject 1> is Thor, whose identity and armor "
+            "come from <Picture 1>.\n"
+            "<Subject 2> is Doctor Doom, whose identity, mask and green armor "
+            "come from <Picture 2>. Each is one physical person.\n\n"
+            "summary: [reference generation] Thor performs the supplied rap "
+            "while Doctor Doom dances silently.\n\n"
+            "retention_analysis: Preserve both image identities.\n\n"
+            "detailed_description: A graphite warehouse. [Shot 1] Thor performs "
+            "while Doctor Doom dances.\n\n"
+            "overall_soundscape: Use only the supplied source song.\n\n"
+            "non_diegetic_music: Preserve the original supplied soundtrack."
+        )
+        plan = _plan(subjects, [], prompt)
+
+        # Mirror the early preflight, then the final preflight after the native
+        # image manifests have supplied their generic roles and canonical labels.
+        compile_h3_clip_plans(
+            [plan], prompt_modes=["ref2va"], reference_manifests=[[]]
+        )
+        compile_h3_clip_plans(
+            [plan], prompt_modes=["ref2va"], reference_manifests=[references]
+        )
+
+        final_prompt = plan["video_prompt"]
+        definitions = _subject_definition_lines(final_prompt)
+        self.assertEqual(set(definitions), {1, 2})
+        self.assertIn("<Picture 1>", definitions[1])
+        self.assertNotIn("<Picture 2>", definitions[1])
+        self.assertIn("<Picture 2>", definitions[2])
+        self.assertNotIn("<Picture 1>", definitions[2])
+        self.assertEqual(
+            validate_final_h3_subject_bindings(final_prompt, {1: 1, 2: 2}),
+            [],
+        )
+
+    def test_identity_reference_role_and_canonical_name_conflict_fails_closed(self):
+        subjects = [
+            {"character_id": "thor", "speaker_name": "Thor"},
+            {"character_id": "doctor_doom", "speaker_name": "Doctor Doom"},
+        ]
+        plan = _plan(
+            subjects,
+            [],
+            "[Shot 1] Thor stands beside Doctor Doom.",
+        )
+        conflicting_reference = {
+            "type": "image",
+            "image_intent": "identity",
+            "role": "Thor",
+            "label": "Doctor Doom",
+        }
+
+        with self.assertRaisesRegex(
+            H3DialogueContractError,
+            "role 'Thor' and canonical name 'Doctor Doom' map to different visible subjects",
+        ):
+            compile_h3_clip_plans(
+                [plan],
+                prompt_modes=["ref2va"],
+                reference_manifests=[[conflicting_reference]],
+            )
+
     def test_qualified_identity_names_bind_without_appending_another_subject(self):
         references = [{"type": "image", "role": "Kitten"}, {"type": "image", "role": "Dragon"}]
         for name in ("Northern Kingdom Dragon", "northernkingdom_dragon", "nk_realm_dragon"):

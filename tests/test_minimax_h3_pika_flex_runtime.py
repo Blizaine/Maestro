@@ -26,10 +26,16 @@ class PikaFlexRuntimeTests(unittest.TestCase):
             raise unittest.SkipTest("Pika H3 Flex runtime tests require PyTorch") from error
 
         cls.torch = torch
+        from models.minimax_h3.pi_h3 import (
+            pi_h3_adapter_steps,
+            pi_h3_dwd_adapter_steps,
+        )
+
         main_path = APP / "models" / "minimax_h3" / "minimax_h3_main.py"
         tree = ast.parse(main_path.read_text(encoding="utf-8"))
         names = {
             "_h3_video_scheduler_step",
+            "_pika_flex_generated_audio_local_indices",
             "_pika_flex_update_generated_audio_rows",
             "_set_pika_flex_schedules",
             "_verify_pika_flex_base_checkpoint",
@@ -52,6 +58,9 @@ class PikaFlexRuntimeTests(unittest.TestCase):
             "__package__": "models.minimax_h3",
             "torch": torch,
             "MINIMAX_H3_FPS": 24,
+            "MINIMAX_H3_AUDIO_CHANNELS": 2,
+            "pi_h3_adapter_steps": pi_h3_adapter_steps,
+            "pi_h3_dwd_adapter_steps": pi_h3_dwd_adapter_steps,
         }
         cls.generate_ast = model_methods["generate"]
         for name, node in {**selected, **model_methods}.items():
@@ -89,6 +98,9 @@ class PikaFlexRuntimeTests(unittest.TestCase):
         cls.pika_update_audio = staticmethod(
             runtime_namespace["_pika_flex_update_generated_audio_rows"]
         )
+        cls.pika_generated_audio_indices = staticmethod(
+            runtime_namespace["_pika_flex_generated_audio_local_indices"]
+        )
         cls.set_schedules = staticmethod(runtime_namespace["_set_pika_flex_schedules"])
         cls.verify_base_checkpoint = staticmethod(
             runtime_namespace["_verify_pika_flex_base_checkpoint"]
@@ -99,6 +111,7 @@ class PikaFlexRuntimeTests(unittest.TestCase):
         model = self.MiniMaxH3Model.__new__(self.MiniMaxH3Model)
         model.pika_flex = True
         model.omni_reference = reference
+        model.dwd_steps = None
         model._turbo_lora_active = True
         model._turbo_lora_paths = ("stale-turbo.safetensors",)
         model._pdd_lora_active = True
@@ -120,7 +133,8 @@ class PikaFlexRuntimeTests(unittest.TestCase):
                 namespace = {
                     "__package__": "models.minimax_h3", "math": math,
                     "self": SimpleNamespace(pika_flex=pika, _pdd_lora_active=False,
-                                            viggle=False, audio_only=False),
+                                            viggle=False, audio_only=False,
+                                            remake_mode=None, regenerate_ic=False),
                     "frame_num": frames, "fps": 24, "_face_refinement": None,
                     "minimax_h3_extended_duration": False, "MINIMAX_H3_FPS": 24,
                     "MINIMAX_H3_MIN_DURATION": 5, "MINIMAX_H3_MAX_DURATION": 15,
@@ -193,37 +207,43 @@ class PikaFlexRuntimeTests(unittest.TestCase):
             reference=True,
         )
 
-    def test_video_and_audio_schedulers_get_distinct_six_step_ladders(self):
+    def test_video_and_audio_schedulers_use_exact_or_resampled_step_ladders(self):
         from models.minimax_h3.pika_flex import pika_flex_sigmas
 
-        video = self.Scheduler(shift=7.0, solver="res_multistep")
-        audio = self.Scheduler(shift=8.0, solver="res_multistep")
-        self.set_schedules(video, audio, "cpu")
+        for steps in (4, 6, 8, 12):
+            with self.subTest(steps=steps):
+                video = self.Scheduler(shift=7.0, solver="res_multistep")
+                audio = self.Scheduler(shift=8.0, solver="res_multistep")
+                self.set_schedules(video, audio, "cpu", steps)
 
-        self.assertEqual(video.solver, "euler")
-        self.assertEqual(audio.solver, "euler")
-        self.assertEqual(video.shift, 12.0)
-        self.assertEqual(audio.shift, 3.0)
-        self.assertEqual(video.timesteps.numel(), 6)
-        self.assertEqual(audio.timesteps.numel(), 6)
-        self.assertTrue(
-            self.torch.equal(
-                video.sigmas,
-                self.torch.tensor(pika_flex_sigmas(12.0), dtype=self.torch.float32),
-            )
-        )
-        self.assertTrue(
-            self.torch.equal(
-                audio.sigmas,
-                self.torch.tensor(pika_flex_sigmas(3.0), dtype=self.torch.float32),
-            )
-        )
+                self.assertEqual(video.solver, "euler")
+                self.assertEqual(audio.solver, "euler")
+                self.assertEqual(video.shift, 12.0)
+                self.assertEqual(audio.shift, 3.0)
+                self.assertEqual(video.timesteps.numel(), steps)
+                self.assertEqual(audio.timesteps.numel(), steps)
+                self.assertTrue(
+                    self.torch.equal(
+                        video.sigmas,
+                        self.torch.tensor(
+                            pika_flex_sigmas(12.0, steps), dtype=self.torch.float32,
+                        ),
+                    )
+                )
+                self.assertTrue(
+                    self.torch.equal(
+                        audio.sigmas,
+                        self.torch.tensor(
+                            pika_flex_sigmas(3.0, steps), dtype=self.torch.float32,
+                        ),
+                    )
+                )
 
     def test_video_update_and_preview_touch_only_generated_target_rows(self):
         torch = self.torch
 
         video = self.Scheduler()
-        self.set_schedules(video, self.Scheduler(), "cpu")
+        self.set_schedules(video, self.Scheduler(), "cpu", 6)
         index = 2
         packed_rows = torch.tensor(
             [[50.0, 51.0], [60.0, 61.0], [0.25, -0.5], [1.0, 0.125]],
@@ -272,7 +292,7 @@ class PikaFlexRuntimeTests(unittest.TestCase):
         torch = self.torch
 
         audio = self.Scheduler()
-        self.set_schedules(self.Scheduler(), audio, "cpu")
+        self.set_schedules(self.Scheduler(), audio, "cpu", 6)
         index = 3
         packed_audio = torch.tensor(
             [
@@ -291,7 +311,7 @@ class PikaFlexRuntimeTests(unittest.TestCase):
             [[0.8, 0.7], [0.1, -0.2], [-0.1, 0.3], [0.4, 0.5]],
             dtype=torch.float32,
         )
-        generated_indices = torch.tensor([1, 3], dtype=torch.long)
+        generated_indices = self.pika_generated_audio_indices(2, 1, "cpu")
         generator = torch.Generator(device="cpu").manual_seed(201)
         expected_generator = torch.Generator(device="cpu").manual_seed(201)
         sigma = float(audio.sigmas[index].item())
@@ -322,6 +342,115 @@ class PikaFlexRuntimeTests(unittest.TestCase):
         self.assertTrue(torch.equal(packed_audio[5], expected_generated[1]))
         self.assertTrue(torch.equal(generator.get_state(), expected_generator.get_state()))
 
+    def test_exact_drive_audio_stays_clean_for_all_six_steps_while_video_updates(self):
+        from models.minimax_h3.packing import build_packed_sequence, build_row_timesteps
+
+        torch = self.torch
+        video_scheduler = self.Scheduler()
+        audio_scheduler = self.Scheduler()
+        self.set_schedules(video_scheduler, audio_scheduler, "cpu", 6)
+
+        # Reference audio occupies the packed prefix. The exact source song
+        # covers every target audio latent in both channels.
+        layout = build_packed_sequence(
+            torch.tensor([1, 1]),
+            num_latent_frames=2,
+            latent_height=2,
+            latent_width=2,
+            num_audio_latents=4,
+            patch_size=(1, 1, 1),
+            audio_condition_anchors=(("history", 2),),
+            target_condition_audio_latents=4,
+        )
+        reference_audio_rows = torch.full(
+            (layout.num_condition_audio_rows, 2), 300.0, dtype=torch.float32
+        )
+        source_audio_rows = torch.arange(16, dtype=torch.float32).reshape(8, 2) + 10
+        packed_audio = torch.cat((reference_audio_rows, source_audio_rows), dim=0)
+        target_audio_rows = packed_audio[layout.num_condition_audio_rows :]
+        source_audio_before = target_audio_rows.clone()
+        reference_audio_before = packed_audio[: layout.num_condition_audio_rows].clone()
+        generated_indices = self.pika_generated_audio_indices(
+            4, layout.num_target_condition_audio_latents, "cpu"
+        )
+        self.assertEqual(generated_indices.numel(), 0)
+
+        video_rows = torch.tensor(
+            [[0.2, -0.1], [0.4, 0.3], [-0.2, 0.5], [0.1, 0.6]],
+            dtype=torch.float32,
+        )
+        initial_video = video_rows.clone()
+        video_prediction = torch.full_like(video_rows, 0.125)
+        audio_prediction = torch.full_like(target_audio_rows, 999.0)
+        generator = torch.Generator(device="cpu").manual_seed(384)
+        expected_generator = torch.Generator(device="cpu").manual_seed(384)
+
+        target_audio_indices = layout.audio_indices[
+            layout.num_condition_audio_rows :
+        ]
+        reference_audio_indices = layout.audio_indices[
+            : layout.num_condition_audio_rows
+        ]
+        for index in range(6):
+            unique, inverse = build_row_timesteps(
+                layout,
+                video_timestep=float(video_scheduler.timesteps[index]),
+                audio_timestep=float(audio_scheduler.timesteps[index]),
+                condition_video_timestep=0.999,
+                condition_audio_timestep=1.0,
+            )
+            packed_timesteps = unique[inverse]
+            self.assertTrue(
+                torch.equal(
+                    packed_timesteps[target_audio_indices],
+                    torch.ones(target_audio_indices.numel()),
+                )
+            )
+            self.assertTrue(
+                torch.equal(
+                    packed_timesteps[reference_audio_indices],
+                    torch.ones(reference_audio_indices.numel()),
+                )
+            )
+
+            video_rows, _ = self.h3_video_scheduler_step(
+                video_scheduler,
+                video_prediction,
+                video_scheduler.timesteps[index],
+                video_rows,
+                callback=None,
+                index=index,
+                audio_only=False,
+                frozen_target_video=None,
+                generated_video_row_count=video_rows.shape[0],
+                pika_noise_generator=generator,
+            )
+            self.pika_update_audio(
+                target_audio_rows,
+                audio_prediction,
+                generated_indices,
+                audio_scheduler,
+                index,
+                generator,
+            )
+            if index < 5:
+                torch.randn(
+                    video_rows.shape,
+                    dtype=torch.float32,
+                    generator=expected_generator,
+                )
+
+            self.assertTrue(torch.equal(target_audio_rows, source_audio_before))
+            self.assertTrue(
+                torch.equal(
+                    packed_audio[: layout.num_condition_audio_rows],
+                    reference_audio_before,
+                )
+            )
+
+        self.assertFalse(torch.equal(video_rows, initial_video))
+        self.assertTrue(torch.equal(generator.get_state(), expected_generator.get_state()))
+
     def test_request_validation_runs_before_the_two_pass_branch(self):
         model = self._flex_model(reference=False)
         with self.assertRaisesRegex(ValueError, "does not support H3 Two-Pass"):
@@ -334,20 +463,160 @@ class PikaFlexRuntimeTests(unittest.TestCase):
 
     def test_request_validation_rejects_wrong_steps_and_source_audio(self):
         model = self._flex_model(reference=True)
-        with self.assertRaisesRegex(ValueError, "sampling_steps=6"):
-            model.generate("a test prompt", sampling_steps=5)
+        with self.assertRaisesRegex(ValueError, "supports 4-12"):
+            model.generate("a test prompt", sampling_steps=3)
+        with self.assertRaisesRegex(ValueError, "whole number"):
+            model.generate("a test prompt", sampling_steps=6.5)
+        with self.assertRaisesRegex(ValueError, "must match"):
+            model.generate(
+                "a test prompt",
+                sampling_steps=4,
+                num_inference_steps=8,
+            )
         with self.assertRaisesRegex(ValueError, "masking_strength=1"):
             model.generate(
                 "a test prompt",
-                sampling_steps=6,
+                sampling_steps=8,
                 masking_strength=0.5,
             )
         with self.assertRaisesRegex(ValueError, "source-audio prompt modes"):
             model.generate(
                 "a test prompt",
-                sampling_steps=6,
+                sampling_steps=4,
                 audio_prompt_type="A",
             )
+
+    def test_generate_passes_exact_drive_allowlist_only_to_references_validation(self):
+        from models.minimax_h3 import pika_flex
+
+        original_validate = pika_flex.validate_pika_flex_request
+        captured = []
+
+        class ValidationReached(Exception):
+            pass
+
+        def validate_then_stop(inputs, **options):
+            captured.append((inputs, options))
+            original_validate(inputs, **options)
+            raise ValidationReached()
+
+        model = self._flex_model(reference=True)
+        with patch(
+            "models.minimax_h3.pika_flex.validate_pika_flex_request",
+            side_effect=validate_then_stop,
+        ):
+            with self.assertRaises(ValidationReached):
+                model.generate(
+                    "a test prompt",
+                    sampling_steps=6,
+                    audio_prompt_type="AD",
+                    audio_guide="song.wav",
+                )
+
+        self.assertEqual(len(captured), 1)
+        request, options = captured[0]
+        self.assertEqual(request["audio_prompt_type"], "AD")
+        self.assertEqual(request["audio_guide"], "song.wav")
+        self.assertTrue(options["allow_references"])
+        self.assertTrue(options["allow_exact_drive_audio"])
+
+        model = self._flex_model(reference=False)
+        with patch(
+            "models.minimax_h3.pika_flex.validate_pika_flex_request",
+            wraps=original_validate,
+        ) as validate:
+            with self.assertRaisesRegex(ValueError, "exact-drive AD audio in References"):
+                model.generate(
+                    "a test prompt",
+                    sampling_steps=6,
+                    audio_prompt_type="AD",
+                    audio_guide="song.wav",
+                )
+        self.assertTrue(validate.call_args.kwargs["allow_exact_drive_audio"] is False)
+
+    def test_director_global_audio_offset_is_separate_from_pika_sequence_cursor(self):
+        from models.minimax_h3 import pika_flex
+
+        original_validate = pika_flex.validate_pika_flex_request
+        captured = []
+
+        class ValidationReached(Exception):
+            pass
+
+        def validate_then_stop(inputs, **options):
+            captured.append((inputs, options))
+            original_validate(inputs, **options)
+            raise ValidationReached()
+
+        model = self._flex_model(reference=True)
+        with patch(
+            "models.minimax_h3.pika_flex.validate_pika_flex_request",
+            side_effect=validate_then_stop,
+        ):
+            with self.assertRaises(ValidationReached):
+                model.generate(
+                    "independent scene two",
+                    sampling_steps=6,
+                    audio_prompt_type="AD",
+                    audio_guide="full-song.wav",
+                    prefix_frames_count=0,
+                    window_start_frame_no=124,
+                    pika_local_window_start_frame_no=0,
+                )
+
+        # The source origin is retained for Ref2VA preparation by the method
+        # argument; only the strict Pika continuation check sees local zero.
+        request, options = captured[0]
+        self.assertEqual(request["window_start_frame_no"], 0)
+        self.assertEqual(request["prefix_frames_count"], 0)
+        self.assertIsNone(request["input_video"])
+        self.assertEqual(request["audio_prompt_type"], "AD")
+        self.assertEqual(request["audio_guide"], "full-song.wav")
+        self.assertFalse(options["allow_continuation"])
+
+    def test_real_pika_sequence_keeps_positive_local_origin_and_prefix(self):
+        from models.minimax_h3 import pika_flex
+
+        original_validate = pika_flex.validate_pika_flex_request
+        captured = []
+
+        class ValidationReached(Exception):
+            pass
+
+        def validate_then_stop(inputs, **options):
+            captured.append((inputs, options))
+            original_validate(inputs, **options)
+            raise ValidationReached()
+
+        model = self._flex_model(reference=True)
+        video_prefix = self.torch.zeros((3, 18, 8, 8), dtype=self.torch.float32)
+        audio_prefix = self.torch.zeros((24_000, 2), dtype=self.torch.float32)
+        with patch(
+            "models.minimax_h3.pika_flex.validate_pika_flex_request",
+            side_effect=validate_then_stop,
+        ):
+            with self.assertRaises(ValidationReached):
+                model.generate(
+                    "continue the same reference sequence",
+                    sampling_steps=6,
+                    audio_prompt_type="AD",
+                    audio_guide="full-song.wav",
+                    input_video=video_prefix,
+                    prefix_frames_count=18,
+                    input_waveform=audio_prefix,
+                    input_waveform_sample_rate=32_000,
+                    window_start_frame_no=230,
+                    pika_local_window_start_frame_no=106,
+                    minimax_h3_reference_sequence=True,
+                )
+
+        request, options = captured[0]
+        self.assertEqual(request["window_start_frame_no"], 106)
+        self.assertEqual(request["prefix_frames_count"], 18)
+        self.assertIs(request["input_video"], video_prefix)
+        self.assertIs(request["input_waveform"], audio_prefix)
+        self.assertEqual(request["audio_prompt_type"], "AD")
+        self.assertTrue(options["allow_continuation"])
 
     def test_wgp_one_frame_start_carrier_does_not_become_a_continuation(self):
         model = self._flex_model(reference=False)

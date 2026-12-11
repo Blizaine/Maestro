@@ -1,5 +1,5 @@
 import { Eye, FileAudio, Image as ImageIcon, Plus, X } from 'lucide-react'
-import { useRef, useState, type HTMLAttributes } from 'react'
+import { useRef, useState, type HTMLAttributes, type ReactNode } from 'react'
 import { SidebarDialog } from './SidebarPanels'
 import { VideoInputPreview } from '../shared/VideoInputPreview'
 
@@ -41,12 +41,13 @@ export function MediaInputCard({ title, subtitle, preview, mediaUrl, kind = 'ima
   </div>
 }
 
-export function MediaAddTile({ label = 'Add reference', hint, disabled, busy, accept, multiple = true, onFiles }: {
+export function MediaAddTile({ label = 'Add reference', hint, disabled, busy, accept, multiple = true, onFiles, urlImport }: {
   label?: string; hint?: string; disabled?: boolean; busy?: boolean; accept?: string; multiple?: boolean; onFiles: (files: File[]) => void
+  urlImport?: ReactNode
 }) {
   const input = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
-  return <div className={`studio-media-add min-h-[100px] rounded-xl border border-dashed ${dragging ? 'border-accent-blue bg-accent-blue/10' : 'border-border bg-bg-tertiary/30'}`}
+  return <div className={`studio-media-add relative min-h-[100px] rounded-xl border border-dashed ${dragging ? 'border-accent-blue bg-accent-blue/10' : 'border-border bg-bg-tertiary/30'}`}
     onDragOver={event => { event.preventDefault(); if (!disabled) setDragging(true) }} onDragLeave={() => setDragging(false)}
     onDrop={event => { event.preventDefault(); setDragging(false); if (!disabled && !busy) onFiles(Array.from(event.dataTransfer.files)) }}>
     <button type="button" disabled={disabled || busy} onClick={() => input.current?.click()} aria-label={label}
@@ -54,6 +55,7 @@ export function MediaAddTile({ label = 'Add reference', hint, disabled, busy, ac
       <Plus size={18}/><span className="text-[11px]">{busy ? 'Uploading…' : label}</span>
       {hint && <span className="text-[10px] text-text-muted">{hint}</span>}
     </button>
+    {urlImport && <div className="absolute right-0.5 top-0.5">{urlImport}</div>}
     <input ref={input} type="file" multiple={multiple} accept={accept} disabled={disabled || busy} className="hidden" aria-label={`${label} files`}
       onChange={event => { onFiles(Array.from(event.target.files || [])); event.currentTarget.value = '' }}/>
   </div>

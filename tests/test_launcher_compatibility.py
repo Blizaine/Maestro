@@ -44,16 +44,17 @@ class TestPinokioGpuCompatibility(unittest.TestCase):
 
         self.assertNotIn('method: "hf.login"', installer)
 
-    def test_hugging_face_login_is_an_explicit_optional_menu_action(self):
-        login = (_ROOT / "huggingface_login.js").read_text(encoding="utf-8")
+    def test_hugging_face_login_uses_pinokio_settings_not_maestro_launcher(self):
         menu = (_ROOT / "pinokio.js").read_text(encoding="utf-8")
+        rpc = (_ROOT / "scripts" / "pinokio" / "agent_access_rpc.js").read_text(
+            encoding="utf-8"
+        )
 
-        self.assertIn('method: "hf.login"', login)
-        self.assertIn("force: true", login)
-        self.assertIn("wait: true", login)
-        self.assertEqual(menu.count('href: "huggingface_login.js"'), 3)
-        self.assertEqual(menu.count("Connect Hugging Face (Optional)"), 2)
-        self.assertIn("Not required for Maestro", menu)
+        self.assertNotIn("hf.login", menu)
+        self.assertNotIn("huggingface_login.js", menu)
+        self.assertNotIn("Connect Hugging Face", menu)
+        self.assertNotIn("huggingface_login.js", rpc)
+        self.assertFalse((_ROOT / "huggingface_login.js").exists())
 
     def test_start_url_uses_the_required_capture_object(self):
         start = (_ROOT / "start.js").read_text(encoding="utf-8")

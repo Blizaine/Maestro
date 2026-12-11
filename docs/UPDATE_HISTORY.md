@@ -1,28 +1,106 @@
 # Maestro update history
 
-Every dated update announcement from Maestro's first public release onward, newest first. The README shows the ten most recent entries; this page keeps the complete history. Older entries describe behavior at the time of release.
+Every public release announcement from Maestro's first public release onward, newest first. The README shows recent entries; this page keeps the complete history. Older entries describe behavior at the time of release.
 
 [Back to the README](../README.md#updates) · [Detailed changelog](../CHANGELOG.md)
 
-### v4.0.0 (2026-10-29–30) — Dev release candidate
+### v4.5.1 (2026-12-09)
 
-The next major Main release is being prepared on **Dev** as v4.0.0.
+Available on **Main and Dev**. Import and trim video or audio from supported
+links, save character references, and use experimental Qwen4 35B A3B in
+Director and Studio. Music Video can use a specified singer count, separate
+character and scene references, and preserve LTX-2.5 soundtrack cuts. The
+Gallery shows a live audio spectrum.
 
-- **A fresh appearance:** first opening v4 switches to Graphite Studio in Dark
-  mode, including browsers with a saved theme. This happens once; choose another
-  theme or appearance in Settings afterward and that choice stays saved.
+Generate and edit locally with Ideogram 4.6 Dev FP8. Studio Image Edit offers
+SAM 3.1 selection and before/after comparison. H3 References enhancement
+preserves dialogue and speaker assignments. Use Pinokio's saved Hugging Face
+login to download the gated model on first use. Apply material changes to
+broad selections and use **Remove** to target multiple objects in one render.
+The optional GGUF CUDA kernels are now 1.0.34.
+
+[Full v4.5.1 release notes](RELEASE_NOTES_V4.5.1.md) · [Detailed changes](../CHANGELOG.md#451--2026-12-09)
+
+### v4.4.0
+
+Available on **Main and Dev**. Import and trim media from public links, save
+video clips as character references, and see a live spectrum during Gallery
+audio playback. Try experimental Qwen4 35B A3B local writers, choose a singer
+count for music-video analysis and keep soundtrack cuts aligned in LTX-2.5.
+[Release notes](RELEASE_NOTES_V4.4.0.md) · [Detailed changes](../CHANGELOG.md#440)
+
+### v4.3.1 (2026-12-02)
+
+Available on **Main and Dev**. This update expands Ming Image resolutions,
+adds Civitai filters and imports for more image, video, and audio models,
+fixes truncated Ideogram captions, and improves Windows startup recovery.
+[Release notes](RELEASE_NOTES_V4.3.1.md) · [Detailed changes](../CHANGELOG.md#431--2026-12-02)
+
+### v4.3.0 (2026-12-01)
+
+Available on **Main and Dev**. This release adds Ideogram 4.0 FP8, Ming Image
+0.2 Design, SenseNova U1.6, Kandinsky image and video upscaling, ABot-World Iris,
+LingBot-Map 2 reconstruction, and MAGI-2 Preview. It also adds NVIDIA video
+encoding, ProRes 422 export, H3 Fused Self Refiner, Sol3 attention and new
+Director retake and prompt guidance improvements.
+[Release notes](RELEASE_NOTES_V4.3.0.md) · [Detailed changes](../CHANGELOG.md#430--2026-12-01)
+
+### v4.2.0 (2026-11-23)
+
+Available on **Main and Dev**. This release adds 2- and 4-step pi-H3 video,
+experimental H3 HyperFlow Flash, playable Studio Recipes, Remake keyframe
+round-trips, source soundtrack passthrough and Director tools for singing-voice
+conversion, lyric subtitles and upscaling. It also adds faster MiniMax H3 Image
+presets, LongCat Avatar 1.6, experimental ZONOS3 Mini and more attention controls.
+See the [release notes](RELEASE_NOTES_V4.2.0.md) and
+[detailed changes](../CHANGELOG.md#420--2026-11-23).
+
+### v4.1.1 (2026-11-10)
+
+Auto-Tune now switches reference-heavy MiniMax H3 Image jobs to a streaming
+profile when needed, retaining the requested canvas and references. Available
+on **Main and Dev**.
+
+### v4.1.0 (2026-11-10)
+
+- **MiniMax H3 Image (Experimental):** six-step text-to-image and editing with up to 16 ordered references, with native 1K, 2K and 4K canvases.
+- **Agent-led filmmaking:** exact-text title cards, optional Director opening/end cards and intertitles, editable finishing with narration/music/effects, and actual-media review with bounded selected-take polishing.
+- **Video workflows and finishing:** H3 Remake, Regenerate 2K, new H3 accelerators, Director final takes and RelayVSR 2× upscaling.
+- **Reliability and experiments:** PDD BF16 compatibility, Director action validation, H3 reference handoff diagnostics, restored MCP clip durations and experimental Pika 4–12 step controls.
+
+Maestro v4.1.0 is available on **Main and Dev**. See the [release notes](RELEASE_NOTES_V4.1.0.md) and [agent filmmaking guide](Agent-Filmmaking.md) for usage and limits.
+
+### v4.0.0 (2026-11-04)
+
+Maestro v4.0.0 is available on **Main and Dev**.
+
 - **An upgraded Editor and animated titles:** a fuller editing workspace,
-  reviewable Auto-edit plans, chroma key and transparent MOV export; titles can
-  also be generated directly in Studio.
-- **New creative models and tools:** MOSS reference editors, Fibo 2.0, H3
-  accelerators/PTD/two-pass options, FlashVSR+ Turbo and experimental Pika H3
-  Flex with motion/audio sliding windows. Flex is enabled in the default Frames
-  and References lists. Worlds and Profile 0 remain optional experimental tools.
-- **Smoother daily use:** compact pinned Studio controls, clearer startup and
-  mobile loading, resizable thumbnails, image-workflow fixes and quieter logs.
+  reviewable Auto-edit plans with undo, chroma key and transparent ProRes 4444
+  MOV export. Describe animated titles directly in Studio or the Editor.
+- **Pika H3 Flex:** experimental Frames and References generation, source-audio
+  conditioning, SLA with a compatibility fallback, and motion/audio sliding
+  windows. Five resolution tiers include experimental 1080p; saved window
+  choices survive settings reuse and resolution changes.
+- **Built-in MCP:** independent local and remote connections, scoped approval,
+  model-aware authoring guides, saved characters and externally authored
+  music-video plans with native song analysis. Existing browser access stays
+  available.
+- **Optional ComfyUI integration:** reuse model folders, import typed API
+  workflows and route supported native or Director requests through an existing
+  ComfyUI server. Nothing is enabled or installed automatically.
+- **A fresh appearance:** first opening v4 switches to Graphite Studio in Dark
+  mode once. Choose another theme afterward and that choice stays saved.
+  Compact pinned controls, resizable thumbnails and mobile/startup recovery
+  make everyday use smoother.
+- **More creative models and finishing:** MOSS reference editors, Fibo 2.0,
+  Qwen reference caches, H3 accelerators/PTD/two-pass options and FlashVSR+ Turbo.
+  Worlds and Profile 0 remain optional experimental tools.
+- **More reliable writing and review:** clearer reference roles, exact dialogue
+  and speaker recovery, retained rejected drafts, Director planning fixes,
+  failed-job settings/LoRA details, Turbo LoRA filters and quieter logs.
 
 The existing Dev updates are included. See the
-[v4.0.0 candidate notes and testing limits](RELEASE_NOTES_V4.0.0.md).
+[v4.0.0 release notes and testing limits](RELEASE_NOTES_V4.0.0.md).
 
 ### v3.3.0 (2026-10-26) — Dev testing
 

@@ -1,0 +1,31 @@
+{
+  "model": {
+    "name": "ABot-World 0.5 Iris 5B",
+    "architecture": "abot_world_iris_5b",
+    "description": "Explore a world with movement controls, character actions and text events. A new world needs a scene description and a start image. Optional references show the same character in gallery order: head close-up, full-body front, left, right and back.",
+        "selector_help": "Official Apache-2.0 BF16 checkpoint: 10.54 GB. WanGP model code remains under the WanGP Community License 2.0.",
+    "URLs": [
+            "abot_world_iris_5b_bf16.safetensors"
+        ],
+        "download_sources": {
+            "abot_world_iris_5b_bf16.safetensors": {
+                "url": "https://huggingface.co/acvlab/ABot-World-0-5-5B-Iris/resolve/d2a58150d2362d36bbbe30093a6120e688707280/diffusion_pytorch_model.safetensors",
+                "sha256": "b703b8413cb973a456211258c85f706b8d2e63b41ed86cb6fd11f3aed2079f97",
+                "size_bytes": 10540744264,
+                "anonymous": true
+            }
+        },
+        "source_repo": "https://huggingface.co/acvlab/ABot-World-0-5-5B-Iris",
+        "source_revision": "d2a58150d2362d36bbbe30093a6120e688707280",
+        "source_sha256": "b703b8413cb973a456211258c85f706b8d2e63b41ed86cb6fd11f3aed2079f97",
+        "license_name": "Apache-2.0",
+        "license_url": "https://huggingface.co/acvlab/ABot-World-0-5-5B-Iris/blob/d2a58150d2362d36bbbe30093a6120e688707280/LICENSE",
+        "model_size_gb": 10.54
+  },
+  "prompt": "A hiker follows a trail through a redwood forest.",
+  "num_inference_steps": 4,
+  "guidance_scale": 1,
+  "video_length": 49,
+  "resolution": "1280x704",
+  "image_prompt_type": "S"
+}

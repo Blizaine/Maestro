@@ -6,6 +6,7 @@ appended for both reference edits and text-to-image prompts.
 """
 
 from .guide_loader import load_guide
+from ..enhance_guides import get_enhance_guide
 from ..image_prompt_style import IMAGE_STYLE_GUIDANCE
 
 
@@ -121,5 +122,15 @@ matches them to the correct reference image.
             base = "Describe one static opening image with full scene details."
         blocks = [seamless_block, extra_refs_block, base]
 
+    if image_model:
+        native_guide = get_enhance_guide(
+            image_model, "image",
+            has_images=bool(has_reference or num_character_refs or num_location_refs),
+        )
+        blocks.append(
+            "Use the selected model's wording in image_prompt and keyframe_prompts. "
+            "Keep the Director plan's outer schema and opening-frame requirements.\n\n"
+            + native_guide
+        )
     blocks.extend([IMAGE_STYLE_GUIDANCE, _REFERENCE_ROLE_GUIDANCE])
     return (chr(10) + chr(10)).join(block.strip() for block in blocks if block and block.strip())

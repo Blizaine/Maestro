@@ -19,6 +19,7 @@ export function normalizeH3Attention(
   if (requested === 'sol' && options.sol_attention && options.sol_attention_status?.supported) {
     return 'sol'
   }
+  if (requested === 'sol3' && options.sol_attention && !options.minimax_h3_pika_flex) return 'sol3'
   if (options.minimax_h3_pika_flex) {
     return options.sla_attention
       && (options.sla_attention_default ?? options.minimax_h3_fused_turbo) === true

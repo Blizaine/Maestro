@@ -1,11 +1,12 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useState, type CSSProperties } from 'react'
-import { useStore } from '../../stores/useStore'
+import { ALIGNED_REMAKE_SWAP_MODEL, remakeEditSubMode, useStore } from '../../stores/useStore'
 import { AvatarControls } from './AvatarControls'
 import { ViggleControls } from './ViggleControls'
 import { useIsMobileSidecar } from '../../lib/useIsMobile'
 import { GenerationModeSelector } from './GenerationModeSelector'
 import { InputsPanel } from './InputsPanel'
 import { OmniReferenceSection } from './OmniReferenceSection'
+import { SourceAudioTranscriptControls } from './SourceAudioTranscriptControls'
 import { PromptInput } from './PromptInput'
 import { ImageRefSection } from './ImageRefSection'
 import { AudioModeSection } from './AudioModeSection'
@@ -21,14 +22,18 @@ import { OutpaintControls } from './OutpaintControls'
 import { RetakeControls } from './RetakeControls'
 import { EditAnythingControls } from './EditAnythingControls'
 import { RecastControls } from './RecastControls'
+import { EditClipTaskSelector } from './EditClipTaskSelector'
+import { ViggleRemakeControls } from './ViggleRemakeControls'
 import { BlendControls } from './BlendControls'
 import { AnchorReturnBanner } from './AnchorReturnBanner'
 import { VoiceRefSection } from './VoiceRefSection'
 import { ToolsPanel } from './ToolsPanel'
 import { HardwareStatusBar } from './HardwareStatusBar'
 import { VideoWorkflowSelector } from './VideoWorkflowSelector'
+import { ComfyUIEngineControl } from './ComfyUIEngineControl'
 import { ImageWorkflowSelector } from './ImageWorkflowSelector'
 import { ImageWorkflowControls } from './ImageWorkflowControls'
+import { StudioImageEditInputs } from './StudioImageEditInputs'
 import { ControlVideoSection } from './ControlVideoSection'
 import { SidebarHeader } from './SidebarHeader'
 import { CharacterToolbarContext, PromptDock, SidebarLayoutContext } from './SidebarPanels'
@@ -90,7 +95,9 @@ export function Sidebar({ onOpenWorlds, embedded = false }: { onOpenWorlds?: () 
     let focusFrame = 0
     const resize = () => {
       const input = document.activeElement
-      const editing = sidebarOpen && !!sidebarElement?.contains(input) && isKeyboardInput(input)
+      const insideKeyboardSurface = !!sidebarElement?.contains(input)
+        || !!input?.closest('[data-sidebar-overlay]')
+      const editing = sidebarOpen && insideKeyboardSurface && isKeyboardInput(input)
       // Browser chrome and restored tabs can leave innerHeight much taller
       // than the visible page without a keyboard. Measure the actual viewport
       // while idle, retaining that baseline only during text entry. This also
@@ -210,6 +217,8 @@ export function Sidebar({ onOpenWorlds, embedded = false }: { onOpenWorlds?: () 
   const isOutpaint = isEdit && editSubMode === 'outpaint'
   const isEditAnything = isEdit && editSubMode === 'edit_anything'
   const isRecast = isEdit && editSubMode === 'recast'
+  const remakeMode = remakeEditSubMode(selectedModel?.model_type)
+  const isRemakeControls = isEdit && remakeMode !== null && remakeMode === editSubMode
   const isOmniReference = isVideo && Boolean(
     selectedModel?.omni_reference
     || selectedModel?.director?.video_strategy === 'omni_reference'
@@ -227,7 +236,9 @@ export function Sidebar({ onOpenWorlds, embedded = false }: { onOpenWorlds?: () 
   const hasPrompt = !isStandaloneTool && !isAnimate && !isTitles && !(isAudio && ['sfx', 'mixer', 'music'].includes(audioSubMode))
 
   // Video Transform controls backed by the legacy edit-mode engines.
-  const editControls = (
+  const editControls = isRemakeControls ? (
+    <ViggleRemakeControls key={selectedModel?.model_type} aligned={selectedModel?.model_type === ALIGNED_REMAKE_SWAP_MODEL} />
+  ) : (
     <>
       {isRetake && (
         <>
@@ -280,6 +291,9 @@ export function Sidebar({ onOpenWorlds, embedded = false }: { onOpenWorlds?: () 
         {isVideoWorkspace && <VideoWorkflowSelector onOpenWorlds={onOpenWorlds} />}
         {isImageWorkspace && <ImageWorkflowSelector />}
         {isAudioWorkspace && <AudioSubModeToggle />}
+        {(isVideoWorkspace || isImageWorkspace || isAudioWorkspace) && (
+          <ComfyUIEngineControl modelType={selectedModel?.model_type || ''} kind={isImageWorkspace ? 'image' : isAudioWorkspace ? 'audio' : 'video'} />
+        )}
       </div>}
       {isTitles ? (
         <Suspense fallback={<p role="status" className="m-3 text-xs text-text-muted">Loading Titles…</p>}>
@@ -300,6 +314,7 @@ export function Sidebar({ onOpenWorlds, embedded = false }: { onOpenWorlds?: () 
           <ControlVideoSection galleryOnly />
         )}
         {/* Video Transform workflows use the established Edit engines. */}
+        {isEdit && ['retake', 'recast', 'edit_anything', 'restyle'].includes(editSubMode) && <EditClipTaskSelector />}
         {isEdit && editControls}
 
         {/* Blend mode manages its own duration (overlap_sec) and its own
@@ -321,11 +336,12 @@ export function Sidebar({ onOpenWorlds, embedded = false }: { onOpenWorlds?: () 
           </div>
         )}
         {isReferencesWorkflow && <OmniReferenceSection />}
+        {(isFramesWorkflow || isReferencesWorkflow) && <SourceAudioTranscriptControls />}
         {isBlend && <BlendControls />}
 
         {/* Image workflows expose only the inputs their native pipeline uses. */}
-        {isImage && <ImageWorkflowControls />}
-        {isImage && (imageWorkflow === 'generate' || !!modelOptions?.image_ref_inpaint) && <ImageRefSection />}
+        {isImage && (imageWorkflow === 'image_edit' ? <StudioImageEditInputs /> : <ImageWorkflowControls />)}
+        {isImage && imageWorkflow !== 'image_edit' && (imageWorkflow === 'generate' || !!modelOptions?.image_ref_inpaint) && <ImageRefSection />}
 
         {/* Video/Image mode: audio controls (soundtrack, control video, etc.).
             In Frames mode (video, image_mode 0) the unified InputsPanel routes

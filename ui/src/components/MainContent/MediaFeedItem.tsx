@@ -2,13 +2,15 @@ import { outputIdentity } from '../../lib/galleryIdentity'
 import { directorGalleryGroupKey } from '../../lib/directorGalleryGroups'
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import { Play, Pencil, RefreshCw, Copy, Trash2, Check, Combine, Loader2, Heart, ArrowLeftToLine, Download, FolderInput, Scissors, FastForward, BookMarked, Info, ChevronDown, ChevronUp, MoreHorizontal, ScanFace, Maximize2, Columns2 } from 'lucide-react'
+import { Pencil, RefreshCw, Copy, Trash2, Check, Combine, Loader2, Heart, ArrowLeftToLine, Download, FolderInput, Scissors, FastForward, BookMarked, Info, ChevronDown, ChevronUp, MoreHorizontal, ScanFace, Maximize2, Columns2, WandSparkles } from 'lucide-react'
 import { SaveRecipeDialog } from '../Recipes/SaveRecipeDialog'
 import { FaceRefinerDialog } from '../Characters/FaceRefiner'
 import { MediaTrimDialog } from '../shared/MediaTrimDialog'
 import { useStore } from '../../stores/useStore'
+import { readStudioImageEditReceipt, useStudioImageEdit } from '../../stores/useStudioImageEdit'
 import { isKreaIdentityEdit, normalizeKreaIdentitySettings } from '../../lib/kreaIdentityControls'
 import { getUploadUrl, fetchOutputMetadata, getFileUrl, moveOutput, uploadImage } from '../../api/client'
+import { requestOpenComfyUIWorkflow, type ComfyUIScalar } from '../../api/comfyui'
 import type { EditorAsset, OutputFile, OutputMetadata } from '../../types'
 import { formatGenerationDuration } from '../../lib/format'
 import { formatDuration } from '../../lib/durationPlanning'
@@ -21,6 +23,7 @@ import { useMediaDuration } from '../../lib/mediaDuration'
 import { getMediaTimestamp } from '../../lib/mediaTimestamp'
 import { MediaMetadataDetails } from './MediaMetadataDetails'
 import { MediaDurationBadge } from './MediaDurationBadge'
+import { GalleryAudioPlayer } from './GalleryAudioPlayer'
 
 interface Props {
   file: OutputFile
@@ -240,6 +243,16 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
   }, [isActive])
 
   const params = meta?.params as Record<string, unknown> | null
+  const comfyWorkflowId = params?.generation_engine === 'comfyui' && typeof params.comfyui_workflow_id === 'string'
+    ? params.comfyui_workflow_id
+    : null
+  const comfyInputs = (() => {
+    const value = params?.comfyui_inputs
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+    return Object.fromEntries(Object.entries(value).filter(([, item]) =>
+      typeof item === 'string' || typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item)),
+    )) as Record<string, ComfyUIScalar>
+  })()
   const uploadFilenames = meta?.upload_filenames as Record<string, string | string[]> | undefined
   const mediaTimestamp = getMediaTimestamp(meta?.timestamp, file.created_at)
 
@@ -441,9 +454,13 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
   }, [index, onPlaybackStart])
 
   const handleLoadSettings = useCallback(() => {
+    if (comfyWorkflowId) {
+      requestOpenComfyUIWorkflow(comfyWorkflowId, comfyInputs)
+      return
+    }
     setSelectedOutput(index)
     setTimeout(() => loadSettingsFromOutput(), 50)
-  }, [index, setSelectedOutput, loadSettingsFromOutput])
+  }, [comfyWorkflowId, comfyInputs, index, setSelectedOutput, loadSettingsFromOutput])
 
   const handleReroll = useCallback(() => {
     setSelectedOutput(index)
@@ -823,14 +840,30 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
     }
   }
 
-  const handleDownload = () => {
+  const handleDownloadFile = (name: string) => {
     const link = document.createElement('a')
-    link.href = getFileUrl(file.name, file.workspace)
-    link.download = file.name
+    link.href = getFileUrl(name, file.workspace)
+    link.download = name
     document.body.appendChild(link)
     link.click()
     document.body.removeChild(link)
   }
+
+  const handleDownload = () => handleDownloadFile(file.name)
+
+  const critiqueFilename = (() => {
+    if (
+      file.type !== 'image'
+      || !meta
+      || meta.source !== 'sidecar'
+      || file.name.includes('/')
+      || file.name.includes('\\')
+    ) return null
+    const match = /^(.+)\.(?:png|jpe?g|webp)$/i.exec(file.name)
+    if (!match) return null
+    const expectedName = `${match[1]}_critique.txt`
+    return meta.model_details?.image_review === expectedName ? expectedName : null
+  })()
 
   return (
     <div
@@ -886,21 +919,7 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
             onLoadedMetadata={videoFit.onLoadedMetadata}
           />
         ) : file.type === 'audio' ? (
-          <div className="flex flex-col items-center gap-4">
-            <div className="w-16 h-16 rounded-2xl bg-bg-active flex items-center justify-center">
-              <Play size={24} className="text-text-muted" />
-            </div>
-            <p className="text-xs text-text-muted mb-2">{file.name}</p>
-            <audio
-              ref={audioRef}
-              key={file.url}
-              src={file.url}
-              controls
-              className="w-64"
-              data-gallery-media="true"
-              onPlay={handlePlaybackStart}
-            />
-          </div>
+          <GalleryAudioPlayer key={file.url} audioRef={audioRef} name={file.name} src={file.url} onPlay={handlePlaybackStart} />
         ) : onOpenViewer ? (
           <button type="button" className="h-full w-full cursor-zoom-in focus-visible:outline-2 focus-visible:outline-accent-blue"
             aria-label={`Enlarge ${file.name}`} title="Click to enlarge"
@@ -1029,8 +1048,8 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
                 handleLoadSettings()
               }}
               className="rounded-lg p-1.5 text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary"
-              title="Load settings"
-              aria-label="Load settings"
+              title={comfyWorkflowId ? 'Use ComfyUI settings' : 'Load settings'}
+              aria-label={comfyWorkflowId ? 'Use ComfyUI settings' : 'Load settings'}
             >
               <Pencil size={14} />
             </button>
@@ -1092,6 +1111,23 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
                   onClick={() => { setShowActionMenu(false); onOpenViewer(file, {compare: true}) }}
                   className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-text-secondary hover:bg-bg-hover hover:text-text-primary">
                   <Columns2 size={14} className="text-accent-blue" /><span>Compare images</span>
+                </button>
+              )}
+              {file.type === 'image' && (
+                <button type="button" role="menuitem" onClick={async () => {
+                  setShowActionMenu(false)
+                  const asset = { id: file.url, url: file.url, label: file.name }
+                  const edit = useStudioImageEdit.getState()
+                  const studio = useStore.getState()
+                  const editMeta = meta ?? await fetchOutputMetadata(file.name, file.workspace ?? studio.activeWorkspace).catch(() => null)
+                  const receipt = readStudioImageEditReceipt((editMeta?.params as Record<string, unknown> | undefined)?._studio_image_edit)
+                  studio.setSidebarMode('studio')
+                  studio.setStudioImageWorkflow('image_edit')
+                  studio.setSidebarOpen(false)
+                  if (receipt) edit.reopen(receipt, asset)
+                  else edit.begin(asset)
+                }} className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-text-secondary hover:bg-bg-hover hover:text-text-primary">
+                  <WandSparkles size={14} className="text-accent-blue" /><span>Edit Image</span>
                 </button>
               )}
               {file.type === 'video' && (
@@ -1211,6 +1247,19 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
                 <Download size={14} />
                 <span>Download</span>
               </button>
+              {critiqueFilename && (
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    handleDownloadFile(critiqueFilename)
+                    setShowActionMenu(false)
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary"
+                >
+                  <Download size={14} />
+                  <span>Download critique</span>
+                </button>
+              )}
               {!browsingUploads && (
                 <>
                   <button
@@ -1378,6 +1427,14 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
             {meta?.model_details?.sample_rate && <>
               <dt className="text-text-muted">Audio</dt>
               <dd className="text-text-secondary">{meta.model_details.sample_rate / 1000} kHz · {meta.model_details.channels === 2 ? 'stereo' : `${meta.model_details.channels} channel`}</dd>
+            </>}
+            {meta?.model_details?.speech_generation && <>
+              <dt className="text-text-muted">Speech parts</dt>
+              <dd className={meta.model_details.speech_generation.incomplete ? 'text-amber-400' : 'text-text-secondary'}>
+                {meta.model_details.speech_generation.completed_chunks ?? 0} / {meta.model_details.speech_generation.total_chunks ?? 0} generated
+                {meta.model_details.speech_generation.incomplete ? ' · Partial output' : ''}
+                {meta.model_details.speech_generation.warnings?.map((warning, index) => <p key={index} className="mt-1 text-amber-400">{warning}</p>)}
+              </dd>
             </>}
             {(meta?.model_details?.artists?.length || meta?.model_details?.artist) && <>
               <dt className="text-text-muted">Music LoRAs</dt>
