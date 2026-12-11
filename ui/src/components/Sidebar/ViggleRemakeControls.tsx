@@ -1,9 +1,11 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { Film, ImagePlus, Loader2, Upload, WandSparkles, X } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import { loadMediaInput } from '../../lib/mediaInput'
 import { VideoTimelineSelector } from '../shared/VideoTimelineSelector'
 import { GalleryInput } from '../shared/GalleryInput'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import * as api from '../../api/client'
 
 const MAX_FRAMES = 4
@@ -97,14 +99,36 @@ export function ViggleRemakeControls({ aligned = false }: { aligned?: boolean })
     setParam('viggle_remake_frame_times', aligned ? undefined : ordered.map(frame => frame.time))
   }, [aligned, setParam])
 
-  const handleSourceUpload = useCallback(async (file: File) => {
+  const handleSourceUpload = useCallback(async (media: File | WebMediaAsset) => {
     setUploadingSource(true)
     try {
-      const [uploaded, media] = await Promise.all([api.uploadImage(file), loadMediaInput(file)])
-      setEditVideo(file, uploaded.path, media.url, media.duration, media.resolution)
-      setParam('video_guide', uploaded.path)
-      setGuideVideoFps(uploaded.fps && uploaded.fps > 0 ? uploaded.fps : null)
-      const range = defaultTrim(media.duration || DEFAULT_TRIM_END)
+      let path: string
+      let url: string
+      let duration: number
+      let resolution: string
+      let fps: number
+      let displayFile: File
+      if (media instanceof File) {
+        const [uploaded, loaded] = await Promise.all([api.uploadImage(media), loadMediaInput(media)])
+        path = uploaded.path
+        url = loaded.url
+        duration = loaded.duration
+        resolution = loaded.resolution
+        fps = uploaded.fps || 0
+        displayFile = media
+      } else {
+        const source = webMediaSource(media)
+        path = source.path
+        url = source.url
+        duration = source.duration_seconds
+        resolution = media.width > 0 && media.height > 0 ? `${media.width}x${media.height}` : ''
+        fps = source.fps
+        displayFile = new File([], source.filename, { type: 'video/mp4' })
+      }
+      setEditVideo(displayFile, path, url, duration, resolution)
+      setParam('video_guide', path)
+      setGuideVideoFps(fps > 0 ? fps : null)
+      const range = defaultTrim(duration || DEFAULT_TRIM_END)
       setParam('viggle_trim_start', range.start)
       setParam('viggle_trim_end', range.end)
       setSelectedFrameTime(range.start)
@@ -247,8 +271,11 @@ export function ViggleRemakeControls({ aligned = false }: { aligned?: boolean })
       <GalleryInput kind="video" label="Remake source video" onFile={handleSourceUpload}
         getImages={() => videoUrl ? [{ url: videoUrl, name: editVideoFile?.name || basename(editVideoPath) }] : []}
         disabledReason={uploadingSource ? 'Uploading source video…' : undefined} />
-              <div>
-        <label className="mb-1.5 block text-[11px] uppercase tracking-wider text-text-muted">Source video</label>
+      <div>
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <label className="text-[11px] uppercase tracking-wider text-text-muted">Source video</label>
+          <MediaUrlImportButton label="Remake source video" kind="video" disabled={uploadingSource} onAsset={handleSourceUpload} />
+        </div>
         {editVideoPath ? (
           <div className="relative space-y-2 rounded-lg border border-border bg-bg-tertiary p-2">
             <button type="button" onClick={clearSource} title="Remove source video"

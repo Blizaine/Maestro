@@ -80,6 +80,22 @@ def _two_window_context(*, continuity: bool = True) -> dict:
 
 
 class Ref2VAReferenceHandoffTests(unittest.TestCase):
+    def test_handoff_preflight_binds_explicit_subject_to_declared_name(self):
+        references = _character("Alice", "alice") + _character("Bob", "bob")
+        result = compile_ref2va_prompt_handoff(
+            "subject_definitions: <Subject 1> is Bob: Alice's friend from the harbor.\n"
+            "detailed_description: <Subject 1> Bob says <d>Hello.</d>",
+            references,
+            duration_seconds=5,
+        )
+
+        self.assertEqual(result["alignment_remap"]["Subject"], {"1": 2})
+        self.assertIn("<Subject 2> is Bob:", result["compiled_prompt"])
+        speaker = result["trace"]["speaker_bindings"][0]
+        self.assertEqual(speaker["subject"], "Subject 2")
+        self.assertEqual(speaker["voice_reference_id"], "bob-voice")
+
+
     def test_named_dialogue_keeps_subject_and_first_speaker_ordinals_distinct(self):
         references = _character("Mira", "mira") + _character("Rae", "rae")
         result = compile_ref2va_prompt_handoff(

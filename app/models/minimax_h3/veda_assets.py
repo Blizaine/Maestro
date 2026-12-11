@@ -6,6 +6,7 @@ import hashlib
 import os
 import threading
 from functools import lru_cache
+from time import time_ns
 
 
 VEDA_REPO = "DeepBeepMeep/MiniMax-H3"
@@ -35,9 +36,7 @@ def predictor_spec(reference_mode: bool, convrot: bool) -> dict:
     }
 
 
-@lru_cache(maxsize=16)
-def _verified_digest(path: str, size: int, modified: int, changed: int) -> str:
-    # The stat fields invalidate the cache when an installed file changes.
+def _predictor_digest(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as source:
         for chunk in iter(lambda: source.read(8 << 20), b""):
@@ -45,12 +44,24 @@ def _verified_digest(path: str, size: int, modified: int, changed: int) -> str:
     return digest.hexdigest()
 
 
+@lru_cache(maxsize=16)
+def _verified_digest(path: str, size: int, modified: int, changed: int) -> str:
+    # The stat fields invalidate the cache when an installed file changes.
+    return _predictor_digest(path)
+
+
 def verify_predictor(path: str, spec: dict) -> None:
+    path = os.path.abspath(path)
     stat = os.stat(path)
-    if stat.st_size != spec["size"] or _verified_digest(
-        os.path.abspath(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-    ) != spec["sha256"]:
-        raise ValueError(f"H3 Veda predictor failed size/SHA-256 verification: {path}. Re-download the pinned predictor.")
+    if stat.st_size == spec["size"]:
+        # A rapid rewrite can preserve every stat field on some filesystems.
+        if time_ns() - stat.st_mtime_ns < 2_000_000_000:
+            digest = _predictor_digest(path)
+        else:
+            digest = _verified_digest(path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        if digest == spec["sha256"]:
+            return
+    raise ValueError(f"H3 Veda predictor failed size/SHA-256 verification: {path}. Re-download the pinned predictor.")
 
 
 def ensure_predictor(reference_mode: bool, convrot: bool, progress=None) -> str:

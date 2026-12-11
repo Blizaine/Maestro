@@ -13,12 +13,19 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .auth import AuthStore
+
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_SYNCHRONIZE = 0x00100000
+_WAIT_OBJECT_0 = 0
+_WAIT_TIMEOUT = 258
 
 
 def _windows_pid_presence(
@@ -102,7 +109,7 @@ def _windows_liveness_from_probe(
 
 
 def windows_process_alive(pid: int) -> bool:
-    """Windows liveness probe with a complete PID-list fallback for ambiguity."""
+    """Check whether a Windows process has exited, with a fallback for limited access."""
     if type(pid) is not int or pid <= 0:
         raise ValueError("A verified process ID is required")
     import ctypes
@@ -115,7 +122,21 @@ def windows_process_alive(pid: int) -> bool:
     kernel.GetExitCodeProcess.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
     kernel.CloseHandle.restype = wintypes.BOOL
-    handle = kernel.OpenProcess(0x1000, False, pid)
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+
+    # A terminated process object can still be listed while another program
+    # holds a handle to it. Its signal state is independent of its exit code.
+    handle = kernel.OpenProcess(_SYNCHRONIZE, False, pid)
+    if handle:
+        try:
+            wait_result = kernel.WaitForSingleObject(handle, 0)
+            if wait_result in (_WAIT_OBJECT_0, _WAIT_TIMEOUT):
+                return wait_result == _WAIT_TIMEOUT
+        finally:
+            kernel.CloseHandle(handle)
+
+    handle = kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         return _windows_liveness_from_probe(
             pid, open_error=ctypes.get_last_error(), pid_presence=_windows_pid_presence,
@@ -149,6 +170,67 @@ def process_alive(pid: int) -> bool:
     except (PermissionError, OSError):
         return True
     return True
+
+
+def _backend_process_start_time(pid: int) -> float | None:
+    """Read the Windows process creation time without requiring the model environment."""
+    if os.name != "nt":
+        return None
+
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+        kernel.GetProcessTimes.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+            if not kernel.GetProcessTimes(
+                handle, ctypes.byref(created), ctypes.byref(exited),
+                ctypes.byref(kernel_time), ctypes.byref(user_time),
+            ):
+                return None
+            ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+            unix_epoch_ticks = 116_444_736_000_000_000
+            return (ticks - unix_epoch_ticks) / 10_000_000 if ticks > unix_epoch_ticks else None
+        finally:
+            kernel.CloseHandle(handle)
+    except (AttributeError, OSError, OverflowError, ValueError, ctypes.ArgumentError):
+        return None
+
+
+def backend_process_alive(
+    record: Mapping[str, object], *, pid_checker: Callable[[int], bool] | None = None,
+) -> bool:
+    """Check the registered backend rather than just the current holder of its PID."""
+    pid = record.get("pid")
+    if type(pid) is not int or pid <= 0 or not (pid_checker or process_alive)(pid):
+        return False
+
+    started_at = _backend_process_start_time(pid)
+    if started_at is None:
+        return True
+
+    if "process_started_at" in record:
+        expected = record["process_started_at"]
+        if type(expected) in (int, float) and 0 < expected < float("inf"):
+            return started_at == expected
+        return True
+
+    # Older registrations record when the backend wrote the file. A process
+    # created later could not have written it. Allow for Windows clock granularity.
+    registered_at = record.get("updated_at")
+    return not (
+        type(registered_at) in (int, float) and 0 < registered_at < started_at - 0.05
+    )
 
 
 class ControllerLock:
@@ -424,7 +506,7 @@ class RuntimeState:
             enabled and self.auth.enabled and origin
             and origin == _pinokio_web_origin(active_evidence)
             and controller.get("status") == "ready" and process_alive(controller.get("pid"))
-            and backend.get("ready") and process_alive(backend.get("pid"))
+            and backend.get("ready") and backend_process_alive(backend)
             and backend.get("auth_boundary_version", 0) >= 3
         )
         return {"available": False, "phase": "unsupported", "browser_url": None,
@@ -649,12 +731,17 @@ class RuntimeState:
             raise ValueError("The backend must be this installation's loopback HTTP listener")
         if launcher_script not in {"start.js", "start_sol.js", "start_classic.js"}:
             raise ValueError("Invalid Maestro launcher")
-        atomic_json(self.directory / "backend.json", {
+        pid = os.getpid()
+        record = {
             "schema": 1, "installation_id": self.installation_id,
             "auth_boundary_version": auth_boundary_version,
-            "url": url.rstrip("/"), "pid": os.getpid(), "ready": bool(ready),
+            "url": url.rstrip("/"), "pid": pid, "ready": bool(ready),
             "session_id": session_id, "launcher_script": launcher_script, "updated_at": time.time(),
-        })
+        }
+        started_at = _backend_process_start_time(pid)
+        if started_at is not None:
+            record["process_started_at"] = started_at
+        atomic_json(self.directory / "backend.json", record)
 
     def backend(self) -> dict:
         value = read_json(self.directory / "backend.json")
@@ -699,7 +786,7 @@ class RuntimeState:
             "controller_status": controller_status,
             "certificate_sha256": controller.get("certificate_sha256", ""),
             "discovery_status": controller.get("discovery_status", "disabled"),
-            "backend_online": bool(backend.get("ready") and process_alive(backend.get("pid"))),
+            "backend_online": bool(backend.get("ready") and backend_process_alive(backend)),
         }
 
 

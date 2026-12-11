@@ -1,3 +1,5 @@
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import { useEffect, useRef, useState } from 'react'
 import { useStore } from '../../stores/useStore'
 import { uploadAudio } from '../../api/client'
@@ -22,11 +24,11 @@ export function Yue2Controls() {
     if (params.model_mode == null) setParam('model_mode', 2)
   }, [params.model_mode, setParam])
   const source = params.audio_prompt_type === 'A' ? params.audio_guide : ''
-  const handleSourceUpload = async (file: File) => {
+  const handleSourceUpload = async (file: File | WebMediaAsset) => {
     setUploading(true)
     setError('')
     try {
-      const result = await uploadAudio(file)
+      const result = file instanceof File ? await uploadAudio(file) : webMediaSource(file)
       setParam('audio_guide', result.path)
       setParam('audio_prompt_type', 'A')
     } catch (reason) {
@@ -67,8 +69,11 @@ export function Yue2Controls() {
           await handleSourceUpload(file)
           event.target.value = ''
         }} />
-        <button type="button" disabled={mode === 2 || uploading} onClick={() => input.current?.click()}
-          className="rounded border border-border px-2 py-1 disabled:opacity-40">{uploading ? 'Uploading…' : source ? 'Replace source song' : 'Choose source song'}</button>
+        <div className="flex items-center gap-1.5">
+          <button type="button" disabled={mode === 2 || uploading} onClick={() => input.current?.click()}
+            className="rounded border border-border px-2 py-1 disabled:opacity-40">{uploading ? 'Uploading…' : source ? 'Replace source song' : 'Choose source song'}</button>
+          <MediaUrlImportButton kind="audio" label="source song" disabled={mode === 2 || uploading} onAsset={handleSourceUpload} />
+        </div>
         {source && <div className="flex items-center gap-2"><span className="min-w-0 truncate">{source.split(/[\\/]/).pop()}</span>
           <button type="button" onClick={() => {setParam('audio_guide', undefined); setParam('audio_prompt_type', '')}}>Remove</button></div>}
         {!source && mode !== 2 && <AutoGrowTextarea value={String(params.custom_settings?.abc || '')}

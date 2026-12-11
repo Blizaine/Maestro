@@ -1,5 +1,7 @@
 FLUX.2 KLEIN 9B IMAGE-EDIT PROMPT GUIDE
 
+This editing format also applies to FLUX.2 Klein 4B, Base, Dev, and pi-FLUX.2.
+
 GOAL
 Write a focused editing instruction grounded in the user's request and supplied
 images. State the requested changes and the important features to preserve.

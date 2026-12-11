@@ -8,6 +8,7 @@ the race behavior testable without loading the generation engine.
 """
 from __future__ import annotations
 
+import json
 import os
 import threading
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
@@ -52,6 +53,7 @@ def collect_job_outputs(
     before: set[str] | None = None,
     *,
     allow_legacy_fallback: bool = False,
+    job_id: str | None = None,
 ) -> list[str]:
     """Return only files explicitly registered by this generation state.
 
@@ -125,6 +127,16 @@ def collect_job_outputs(
                 or not os.path.isfile(os.path.join(out_dir, filename))
             ):
                 continue
+            sidecar = os.path.join(out_dir, os.path.splitext(filename)[0] + ".meta.json")
+            if job_id and os.path.isfile(sidecar):
+                try:
+                    with open(sidecar, encoding="utf-8") as file:
+                        metadata = json.load(file)
+                    owner = metadata.get("job_id")
+                except (AttributeError, OSError, ValueError):
+                    continue
+                if owner and owner != job_id:
+                    continue
             candidates.append(filename)
     except OSError:
         return []
@@ -376,9 +388,15 @@ def request_cancel(
 def finish_job(
     job: MutableMapping[str, Any],
     status: str,
+    *,
+    publish: Callable[[], None] | None = None,
     **updates: Any,
 ) -> bool:
-    """Publish a completed/failed result unless cancellation already won."""
+    """Publish a completed/failed result unless cancellation already won.
+
+    An optional callback commits already-written files while the job is live.
+    It must do only bounded local publication work, with no encoding or I/O waits.
+    """
     if status not in {"completed", "failed"}:
         raise ValueError(f"Invalid terminal job status: {status}")
     if "status" in updates:
@@ -390,6 +408,8 @@ def finish_job(
             return False
         if job.get("status") != "running":
             return False
+        if publish is not None:
+            publish()
         job.update(updates)
         job["status"] = status
         snapshot = dict(job)

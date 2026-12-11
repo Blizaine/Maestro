@@ -695,6 +695,78 @@ class TestEditorProjects(unittest.TestCase):
         self.assertEqual(maximum_builds, editor_projects.EDITOR_MEDIA_PREVIEW_WORKERS)
         self.assertLessEqual(maximum_builds, 2)
 
+    def test_preview_build_and_publication_accept_windows_extended_path_alias(self):
+        if os.name != "nt":
+            self.skipTest("Windows may return an extended-length path for a new directory")
+
+        source = self._media("extended-path-preview.mp4")
+        asset = {
+            "id": "extended-path-preview",
+            "name": os.path.basename(source),
+            "path": source,
+            "type": "video",
+            "origin": "output",
+            "duration": 4,
+            "width": 640,
+            "height": 360,
+            "has_audio": False,
+            "size": os.path.getsize(source),
+        }
+        cache_path = editor_projects.editor_media_cache_directory(
+            self.save_root, "default"
+        )
+        cache_path = os.path.abspath(cache_path)
+        cache_key = editor_projects._normalized_path_key(cache_path)
+        original_realpath = os.path.realpath
+        aliases_seen = []
+
+        def realpath_with_extended_cache(path):
+            resolved = original_realpath(path)
+            path_key = editor_projects._normalized_path_key(path)
+            if (
+                os.path.isdir(cache_path)
+                and (
+                    path_key == cache_key
+                    or path_key.startswith(cache_key + os.sep)
+                )
+            ):
+                aliases_seen.append(resolved)
+                resolved = resolved.removeprefix("\\\\?\\")
+                return "\\\\?\\" + resolved
+            return resolved
+
+        def fake_preview_command(command, *, timeout=180):
+            del timeout
+            with open(command[-1], "wb") as handle:
+                handle.write(b"thumbnail")
+            return True
+
+        with patch(
+            "services.editor_projects.os.path.realpath",
+            side_effect=realpath_with_extended_cache,
+        ), patch(
+            "services.editor_projects._run_preview_command",
+            side_effect=fake_preview_command,
+        ):
+            result = build_editor_media_preview(
+                asset,
+                save_root=self.save_root,
+                workspace="default",
+                uploads_root=self.uploads_root,
+            )
+            published = resolve_editor_media_cache_file(
+                self.save_root,
+                "default",
+                result["preview_id"],
+                "thumbnail",
+            )
+
+        self.assertTrue(result["thumbnail"])
+        self.assertTrue(aliases_seen, "the build should encounter the extended-length spelling")
+        self.assertTrue(published.startswith("\\\\?\\"))
+        with open(published, "rb") as handle:
+            self.assertEqual(handle.read(), b"thumbnail")
+
     def test_preview_cache_pruning_removes_expired_entries_only_inside_root(self):
         cache_root = editor_projects.editor_media_cache_directory(
             self.save_root, "default"
@@ -949,6 +1021,30 @@ class TestEditorProjects(unittest.TestCase):
         self.assertIn("saturation=0.75000000", filters[2])
         self.assertIn("rr=1.10000000", filters[3])
         self.assertIn("bb=0.90000000", filters[3])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools are required")
+    def test_prores_422_exports_opaque_10_bit_mov_with_pcm_audio(self):
+        project = create_editor_project(name="ProRes 422")
+        project["canvas"].update({"width": 256, "height": 256, "fps": 24})
+        project["export"].update({"format": "prores422", "include_audio": True})
+        project["tracks"][2]["items"] = [{
+            "id": "title", "text": "ProRes 422", "start": 0, "duration": 0.5,
+        }]
+        output = render_editor_project(
+            project,
+            save_root=self.save_root,
+            workspace="default",
+            uploads_root=self.uploads_root,
+        )
+        self.assertTrue(output.endswith(".mov"))
+        probe = subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_streams", "-of", "json", output,
+        ])
+        streams = json.loads(probe)["streams"]
+        video = next(stream for stream in streams if stream["codec_type"] == "video")
+        audio = next(stream for stream in streams if stream["codec_type"] == "audio")
+        self.assertEqual((video["codec_name"], video["pix_fmt"]), ("prores", "yuv422p10le"))
+        self.assertEqual(audio["codec_name"], "pcm_s16le")
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is not installed")
     def test_cpu_export_opacity_multiplies_source_alpha(self):

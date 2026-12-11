@@ -40,6 +40,7 @@ class StartupMemoryTests(unittest.TestCase):
         state = cuda_memory.apply_startup_settings(["launch.py", "--vram-allocator=vmm"], str(self.config))
         self.allocator.install.assert_called_once_with(spill=False)
         self.assertEqual(state["active"], "vmm")
+        self.assertTrue(cuda_memory.mmgp_vram_allocator())
         status = cuda_memory.allocator_status({"vram_allocator": "default"})
         self.assertEqual(status["vram_allocator_cli_override"], "vmm")
         self.assertFalse(status["vram_allocator_restart_required"])
@@ -61,6 +62,7 @@ class StartupMemoryTests(unittest.TestCase):
         self.allocator.install.side_effect = OSError("unsupported library")
         state = cuda_memory.apply_startup_settings(["--vram-allocator", "vmm"], str(self.config))
         self.assertEqual(state["active"], "default")
+        self.assertFalse(cuda_memory.mmgp_vram_allocator())
         self.assertIn("unsupported library", state["fallback_reason"])
         self.assertFalse(cuda_memory.allocator_status({"vram_allocator": "vmm"})["vram_allocator_restart_required"])
 

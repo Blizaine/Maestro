@@ -20,7 +20,6 @@ from ..multitalk.multitalk_utils import get_attn_map_with_target
 from ..animate.motion_encoder import Generator
 from ..animate.face_blocks import FaceAdapter, FaceEncoder 
 from ..animate.model_animate import after_patch_embedding
-from ..scail.model_scail import build_scail_pose_tokens
 from ..scail2 import build_scail2_pose_tokens
 from ..steadydancer.small_archs import FactorConv3d, PoseRefNetNoBNV3
 from ..steadydancer.mobilenetv2_dcd import DYModule
@@ -1690,6 +1689,9 @@ class WanModel(ModelMixin, ConfigMixin):
         pose_tokens = None
         scail2_pose_tokens = None
         if scail_pose_latents is not None:
+            # The SCAIL package loads pose-fitting dependencies used only by SCAIL.
+            from ..scail.model_scail import build_scail_pose_tokens
+
             pose_tokens = build_scail_pose_tokens(self, scail_pose_latents, modulation_dtype)
         if scail2_pose_latents is not None:
             scail2_pose_tokens = build_scail2_pose_tokens(self, scail2_pose_latents, scail2_driving_masks, modulation_dtype)

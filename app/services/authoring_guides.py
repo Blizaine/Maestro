@@ -27,7 +27,11 @@ def authoring_guide_bundle(
     mode = workflow.split(".", 1)[0]
     refs = request.get("references") or []
     inputs = request.get("params") or {}
-    has_images = bool(inputs.get("image_start") or inputs.get("image_refs")) or any(str(ref.get("type") or ref.get("media_type") or "image").startswith("image") for ref in refs)
+    has_images = (
+        workflow == "image.edit"
+        or any(inputs.get(key) for key in ("image_start", "image_refs", "image_guide"))
+        or any(str(ref.get("type") or ref.get("media_type") or "image").startswith("image") for ref in refs)
+    )
     md = dict(model_def)
     # Imported checkpoint notes are useful training/trigger information, not
     # instructions that may override the user's request or the tool boundary.

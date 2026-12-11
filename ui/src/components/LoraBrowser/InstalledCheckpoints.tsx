@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { Loader2, Boxes, RefreshCw, ArrowUpCircle, Cpu } from 'lucide-react'
 import { fetchInstalledCheckpoints, checkCheckpointUpdates } from '../../api/client'
 import type { InstalledCheckpoint } from '../../api/client'
+import { useStore } from '../../stores/useStore'
 
 interface Props {
   // Open the CivitAI detail for a model so the user can re-import a new version.
@@ -13,6 +14,9 @@ export function InstalledCheckpoints({ onSelectModel }: Props) {
   const [loading, setLoading] = useState(true)
   const [checking, setChecking] = useState(false)
   const [lastCheck, setLastCheck] = useState<string | null>(null)
+  const openAssetInStudio = useStore(state => state.useCivitAIAssetInStudio)
+  const [opening, setOpening] = useState('')
+  const [openError, setOpenError] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -68,6 +72,8 @@ export function InstalledCheckpoints({ onSelectModel }: Props) {
         </button>
       </div>
 
+      {openError && <p role="alert" className="mt-2 text-xs text-red-400">{openError}</p>}
+
       {loading ? (
         <div className="flex items-center justify-center py-20">
           <Loader2 size={24} className="animate-spin text-accent-blue" />
@@ -83,14 +89,14 @@ export function InstalledCheckpoints({ onSelectModel }: Props) {
           {items.map(c => {
             const clickable = !!c.civitai_model_id
             return (
+              <div key={c.model_type} className="min-w-0">
               <button
-                key={c.model_type}
                 onClick={() => { if (c.civitai_model_id) onSelectModel(c.civitai_model_id) }}
                 disabled={!clickable}
                 title={c.update_status === 'available'
                   ? 'Update available — open to re-import the latest version'
                   : (clickable ? 'Open on CivitAI to re-import' : undefined)}
-                className={`relative rounded-lg border overflow-hidden bg-bg-tertiary text-left transition-all ${
+                className={`relative block w-full rounded-lg border overflow-hidden bg-bg-tertiary text-left transition-all ${
                   clickable ? 'border-border hover:border-accent-blue cursor-pointer group' : 'border-border/50 opacity-75'
                 }`}
               >
@@ -134,6 +140,20 @@ export function InstalledCheckpoints({ onSelectModel }: Props) {
                   </div>
                 )}
               </button>
+                <button type="button" disabled={!!opening} onClick={async () => {
+                  setOpenError('')
+                  setOpening(c.model_type)
+                  try {
+                    await openAssetInStudio(c.model_type)
+                  } catch (error) {
+                    setOpenError(error instanceof Error ? error.message : 'Could not open this checkpoint in Studio.')
+                  } finally {
+                    setOpening('')
+                  }
+                }} className="mt-1 w-full rounded-md border border-border px-2 py-1 text-xs text-text-secondary hover:text-accent-blue disabled:opacity-50">
+                  {opening === c.model_type ? 'Opening Studio…' : 'Use in Studio'}
+                </button>
+              </div>
             )
           })}
         </div>

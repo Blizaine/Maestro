@@ -1,7 +1,7 @@
 import { outputIdentity } from '../../lib/galleryIdentity'
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react'
-import { Film, Music, X } from 'lucide-react'
+import { AudioLines, Film, X } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
 import { requestThumbnail } from '../../lib/thumbnailCache'
 import { useMediaDuration } from '../../lib/mediaDuration'
@@ -193,8 +193,8 @@ function VirtualizedThumbnailList({
               {file.type === 'video' ? (
                 <VideoThumbnail file={file} />
               ) : file.type === 'audio' ? (
-                <div className="w-full h-full bg-bg-active flex items-center justify-center">
-                  <Music size={14} className="text-text-muted" />
+                <div className="gallery-audio-thumbnail flex h-full w-full items-center justify-center">
+                  <AudioLines size={24} aria-hidden="true" />
                 </div>
               ) : (
                 <img src={file.url} alt={file.name} className="w-full h-full object-cover" />

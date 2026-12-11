@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import urllib.request
+from time import time_ns
 from typing import Any, Callable
 
 from postprocessing.flashvsr.sparse_backend_config import (
@@ -18,6 +19,9 @@ from postprocessing.flashvsr.sparse_backend_config import (
 _PLUS_PROMPT_DOWNLOAD_LOCK = threading.Lock()
 _PLUS_ASSET_VERIFY_LOCK = threading.Lock()
 _PLUS_VERIFIED_ASSETS: dict[tuple[str, str, str], tuple[int, int, int, int]] = {}
+# A filesystem timestamp can stay unchanged across two writes in the same tick.
+# Only reuse a checksum after the file's last write is outside that window.
+_PLUS_ASSET_SETTLE_NS = 2_000_000_000
 
 
 def _file_fingerprint(path: str) -> tuple[int, int, int, int]:
@@ -113,8 +117,9 @@ class FlashVSRBridge:
                 f"FlashVSR+ asset size mismatch for {path}: expected {expected_size}, got {fingerprint[0]}"
             )
         cache_key = (path, "sha256", str(metadata["sha256"]))
+        settled = time_ns() - fingerprint[1] >= _PLUS_ASSET_SETTLE_NS
         with _PLUS_ASSET_VERIFY_LOCK:
-            if _PLUS_VERIFIED_ASSETS.get(cache_key) == fingerprint:
+            if settled and _PLUS_VERIFIED_ASSETS.get(cache_key) == fingerprint:
                 return
             digest = hashlib.sha256()
             with open(path, "rb") as source:
@@ -125,7 +130,8 @@ class FlashVSRBridge:
                 raise RuntimeError(
                     f"FlashVSR+ SHA-256 mismatch for {path}: expected {metadata['sha256']}, got {actual}"
                 )
-            _PLUS_VERIFIED_ASSETS[cache_key] = fingerprint
+            if settled:
+                _PLUS_VERIFIED_ASSETS[cache_key] = fingerprint
 
     @classmethod
     def verify_plus_assets(cls, paths, variant: str) -> None:
@@ -504,16 +510,18 @@ class FlashVSRBridge:
         # smaller than FlashVSR's 2.7 GB of weights (notably profiles 4/5),
         # requiring repeated RAM-to-GPU copies. The whole FlashVSR pipe is
         # ~3.4 GB: when free VRAM comfortably fits it, promote to
-        # profile 3 (HighVRAM, "*" budget 70%) so weights load once and stay
-        # resident. Low-VRAM cards keep the caller's profile untouched.
+        # a HighVRAM profile so weights load once. Profile 5 deliberately
+        # avoids pinning model weights in RAM. Preserve that choice with
+        # profile 3.5, even if there's ample room on the GPU.
         if profile in (2, 4, 5):
             try:
                 import torch
                 if torch.cuda.is_available():
                     free_bytes, _total = torch.cuda.mem_get_info()
                     if free_bytes > 8 * (1 << 30):
-                        print(f"[FlashVSR] {free_bytes / (1 << 30):.1f} GB VRAM free — promoting offload profile {profile} -> 3 (weights stay VRAM-resident)")
-                        profile = 3
+                        resident_profile = 3.5 if profile == 5 else 3
+                        print(f"[FlashVSR] {free_bytes / (1 << 30):.1f} GB VRAM free — promoting offload profile {profile} -> {resident_profile} (weights stay VRAM-resident)")
+                        profile = resident_profile
             except Exception:
                 pass
         self.download(process_files, model=model, variant=variant)

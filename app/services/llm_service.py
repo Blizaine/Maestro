@@ -1,9 +1,4 @@
-"""Local LLM service using Qwen3.5-0.8B via llama-server subprocess.
-
-Launches llama-server (from pre-built llama.cpp binaries) as a subprocess
-and communicates via its OpenAI-compatible HTTP API.
-Runs on CPU by default to avoid VRAM conflicts with WanGP.
-"""
+"""Manage local writer subprocesses and remote providers through their chat APIs."""
 
 import os
 import gc
@@ -17,6 +12,7 @@ from contextlib import contextmanager
 from typing import Optional
 from urllib.parse import urlparse
 
+from services import qwen4_wangp
 from services.text_integrity import repair_text
 from promptbench.trace import traced, record_payload, record_metrics, record_response
 from services.dialogue_timing import (
@@ -40,6 +36,7 @@ _device: str = ""
 _server_port: int = 0
 _vision_available: bool = False
 _mtp_acceleration: bool = False
+_runtime_details: dict = {}
 
 # Rolling tail of llama-server's stdout/stderr, drained by a background
 # thread once the server is up. Two jobs: (1) keep the OS pipe from
@@ -163,6 +160,9 @@ LLM_ARCHITECTURES = {
     # K/V cache estimated here. The recurrent state has a separate, much
     # smaller allocation managed by llama.cpp.
     "qwen38-27b": {"layers": 16, "kv_heads": 4,  "head_dim": 256, "sliding_window": None, "global_layer_ratio": 1.0},
+    # Qwen4 has ten sparse-attention layers. The estimate excludes separate
+    # indexer buffers, recurrent state, and GPU workspace.
+    "qwen4-35b": {"layers": 10, "kv_heads": 2, "head_dim": 256, "sliding_window": None, "global_layer_ratio": 1.0},
     # Gemma 3/4: 5:1 local:global attention pattern, local window 4096.
     # Most layers' KV is bounded by the window regardless of total ctx.
     "gemma4-2b":  {"layers": 26, "kv_heads": 4,  "head_dim": 256, "sliding_window": 4096, "global_layer_ratio": 1/6},
@@ -289,6 +289,67 @@ def _build_size_hint(info: dict) -> str:
 # size_hint is built automatically from weights_gb + mmproj_gb + KV-cache
 # estimate at module load (see post-loop below).
 MODEL_REGISTRY = {
+    "kitaniai/Qwen4-35B-A3B-Uncensored-GGUF": {
+        "label": "Qwen4 35B A3B Uncensored (Text, Experimental)",
+        "gguf_file": "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+        "hf_revision": "4701ec8c1c1ed131546f1d7614e46fdf4d8f3a76",
+        "mmproj_file": None,
+        # 33.60 GiB on disk, including a CPU n-gram table (13.11 GiB)
+        # and an optional prediction head (0.52 GiB).
+        "weights_gb": 19.96, "arch": "qwen4-35b",
+        "llama_min_tag": "b12973",
+        "llama_runtime_subdir": "qwen4",
+        "thinking_style": "qwen",
+        "enable_thinking_by_default": False,
+        "default_reasoning_effort": "low",
+        "default_thinking_budget": 1024,
+        "reasoning_efforts": ("low", "high", "xhigh"),
+        "reasoning_effort_aliases": {"medium": "high"},
+        "enable_thinking_for_prompt_enhancement": True,
+        "prompt_enhancement_thinking_budget": 1024,
+        "sampling_defaults_thinking": {
+            "temperature": 1.0, "top_p": 0.95, "top_k": 20,
+            "min_p": 0.0, "repeat_penalty": 1.0,
+            "frequency_penalty": 0.0, "presence_penalty": 0.0,
+        },
+        "sampling_defaults_nonthinking": {
+            "temperature": 0.7, "top_p": 0.80, "top_k": 20,
+            "min_p": 0.0, "repeat_penalty": 1.0,
+        },
+        "extra_flags": [
+            "-c", "32768", "-np", "1", "-b", "1024", "-ub", "256",
+            "-fa", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+            "--lazy-mode", "off", "-ngl", "auto", "--fit-target", "1536",
+            "--min-p", "0.0",
+        ],
+    },
+    "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF": {
+        "label": "Inkling 2 Mini Q2_K_XL (Experimental)",
+        "gguf_file": "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf",
+        "mmproj_file": "mmproj-Inkling-2-Mini-BF16.gguf",
+        "hf_revision": "f0da1097633dd7c2f5733e4077cff861be122245",
+        "weights_gb": 9.79, "mmproj_gb": 0.64, "arch": "inkling2-loop",
+        "llama_min_tag": "b12651",
+        "thinking_style": "inkling",
+        "extra_flags": [
+            "-c", "16384", "-np", "1", "-ub", "16", "-fa", "on",
+            "--cache-type-k", "q4_0", "--cache-type-v", "q4_0", "--no-op-offload",
+        ],
+    },
+    "prism-ml/Ternary-Bonsai-2.5-27B-GGUF": {
+        "label": "Bonsai 2.5 27B Q2 (Experimental)",
+        # The upstream runtime supports Q2_0. PTQ1_0/PQ2_0 require PrismML's fork.
+        "gguf_file": "Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+        "mmproj_file": "Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf",
+        "hf_revision": "28a7093cc25bc151cc2b284c5570f12ce343fdcf",
+        "weights_gb": 7.67, "mmproj_gb": 0.93, "arch": "qwen38-27b",
+        "llama_min_tag": "b11556",
+        "thinking_style": "qwen",
+        "extra_flags": [
+            "-c", "16384", "-np", "1", "-fa", "on",
+            "--cache-type-k", "q4_0", "--cache-type-v", "q4_0",
+        ],
+    },
     "ghost-actual/Inkling-2-Mini-Uncensored-GGUF": {
         "label": "Inkling 2 Mini Uncensored (Experimental)",
         "gguf_file": "Inkling-2-Mini-Uncensored-Q4_K_M.gguf",
@@ -641,6 +702,31 @@ MODEL_REGISTRY = {
     },
 }
 
+# Both local Qwen4 runtimes use the same writing and bounded reasoning defaults.
+# The WanGP entries provision split weights and use their own 64K worker.
+_qwen4_writer_options = {
+    key: value
+    for key, value in MODEL_REGISTRY["kitaniai/Qwen4-35B-A3B-Uncensored-GGUF"].items()
+    if key.startswith(("thinking_", "enable_thinking", "default_reasoning", "default_thinking",
+                       "reasoning_effort", "prompt_enhancement_thinking", "sampling_defaults"))
+}
+MODEL_REGISTRY.update({
+    qwen4_wangp.AUTO_ID: {
+        **_qwen4_writer_options,
+        "label": "Qwen4 35B A3B — WanGP Auto (Experimental)",
+        "size_hint": "NVIDIA 8 GB+",
+        "supports_mtp": True,
+        "cuda_only": True,
+    },
+    qwen4_wangp.LOW_VRAM_ID: {
+        **_qwen4_writer_options,
+        "label": "Qwen4 35B A3B — WanGP Low VRAM (Experimental)",
+        "size_hint": "NVIDIA 8 GB+ · IQ2_XS",
+        "cuda_only": True,
+    },
+})
+
+
 # Build size_hint strings once at module load. Re-runs if you `import importlib;
 # importlib.reload(llm_service)` after editing the registry.
 for _repo_id, _info in MODEL_REGISTRY.items():
@@ -657,13 +743,58 @@ for _repo_id, _info in MODEL_REGISTRY.items():
 _PUBLIC_MODEL_ORDER = [
     "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF",
     "Kujira/Underdog-Saluki-27B-1.0-MTP-Abliterated-GGUF",
+    "kitaniai/Qwen4-35B-A3B-Uncensored-GGUF",
+    qwen4_wangp.AUTO_ID,
+    qwen4_wangp.LOW_VRAM_ID,
     "Youssofal/Qwen3.6-27B-Abliterated-Heretic-Uncensored-GGUF",
     "Nesuwka/gemma-4-E2B-it-heretic-ara-Q4_K_M-GGUF",
     "Abhiray/gemma-4-E4B-it-heretic-GGUF",                         # default (Recommended)
     "Jiunsong/supergemma4-26b-uncensored-gguf-v2",
     "paperscarecrow/Gemma-4-31B-it-abliterated-gguf",
     "ghost-actual/Inkling-2-Mini-Uncensored-GGUF",
+    "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+    "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
 ]
+
+
+def _openai_compatible_server_url(provider: str, remote_url: str) -> str:
+    """Resolve URLs consistently for model discovery and inference."""
+    url = str(remote_url or "").strip().rstrip("/")
+    if not url:
+        if provider == "openai":
+            return "https://api.openai.com"
+        raise ValueError("Enter a server URL for the Remote LLM provider in Settings.")
+    try:
+        parsed = urlparse(url)
+        valid = (
+            parsed.scheme in {"http", "https"} and parsed.hostname
+            and not (parsed.username or parsed.password or parsed.query or parsed.fragment)
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("Enter a valid HTTP or HTTPS server URL without credentials.")
+    return url.removesuffix("/v1")
+
+
+def provider_base_url(provider: str, settings: dict) -> str:
+    if provider == "openai":
+        return settings.get("llm_openai_base_url", "") or (
+            settings.get("llm_remote_url", "")
+            if "llm_openai_base_url" not in settings and settings.get("llm_provider") == "openai"
+            else ""
+        )
+    return settings.get("llm_remote_url", "") if provider == "remote" else ""
+
+
+def provider_model_id(provider: str, settings: dict) -> str:
+    saved = settings.get("llm_model_ids")
+    saved = saved if isinstance(saved, dict) else {}
+    if provider == settings.get("llm_provider", "local"):
+        model = settings.get("llm_model_id")
+        if model and (provider == "local" or model not in MODEL_REGISTRY or saved.get(provider) == model):
+            return model
+    return saved.get(provider) or (DEFAULT_HF_REPO if provider == "local" else "")
 
 
 def get_available_models(provider: str = "local", remote_url: str = "", api_key: str = "") -> list:
@@ -680,6 +811,7 @@ def get_available_models(provider: str = "local", remote_url: str = "", api_key:
             "size_hint": MODEL_REGISTRY[repo_id]["size_hint"],
             "provider": "local",
             "supports_mtp": MODEL_REGISTRY[repo_id].get("supports_mtp") is True,
+            "cuda_only": MODEL_REGISTRY[repo_id].get("cuda_only") is True,
         }
         for repo_id in _PUBLIC_MODEL_ORDER
         if repo_id in MODEL_REGISTRY
@@ -688,12 +820,12 @@ def get_available_models(provider: str = "local", remote_url: str = "", api_key:
     remote_models: list[dict] = []
 
     # Query remote OpenAI-compatible server (LM Studio, etc.)
-    if provider in ("remote", "openai") and remote_url:
+    if (provider == "remote" and remote_url) or (provider == "openai" and api_key):
         try:
             headers = {}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
-            url = remote_url.rstrip("/")
+            url = _openai_compatible_server_url(provider, remote_url)
             resp = requests.get(f"{url}/v1/models", headers=headers, timeout=10)
             if resp.ok:
                 data = resp.json()
@@ -707,7 +839,7 @@ def get_available_models(provider: str = "local", remote_url: str = "", api_key:
                             "provider": provider,
                         })
         except Exception as e:
-            print(f"[LLM] Failed to query remote models at {remote_url}: {e}")
+            print(f"[LLM] Failed to query {provider} models ({type(e).__name__})")
 
     # Anthropic models (curated list — no /models endpoint)
     if provider == "anthropic" and api_key:
@@ -717,6 +849,10 @@ def get_available_models(provider: str = "local", remote_url: str = "", api_key:
         ])
 
     return local_models + remote_models
+
+
+def local_model_device(model_id: str, device: str) -> str:
+    return "cuda" if MODEL_REGISTRY.get(model_id, {}).get("cuda_only") else device
 
 
 def _find_free_port() -> int:
@@ -865,8 +1001,8 @@ def _finalize_payload(payload: dict) -> dict:
 
 
 def _server_url() -> str:
-    if _provider in ("remote", "openai") and _remote_url:
-        return _remote_url.rstrip("/")
+    if _provider in ("remote", "openai"):
+        return _openai_compatible_server_url(_provider, _remote_url)
     return f"http://127.0.0.1:{_server_port}"
 
 
@@ -1105,13 +1241,11 @@ def _prepare_thinking(system_prompt: str, enable_thinking: Optional[bool], think
         if not stripped.startswith("<|think|>"):
             system_prompt = "<|think|>\n" + system_prompt
     elif style == "qwen":
-        # Qwen3.8's template thinks by default, but make that contract
-        # explicit for registered models so a llama.cpp template-default
-        # change cannot silently downgrade Director planning quality.
+        # Use the writer profile unless a caller requests a thinking budget.
+        if enable_thinking is None and "enable_thinking_by_default" in entry:
+            enable_thinking = entry["enable_thinking_by_default"] or thinking_budget > 0
         if enable_thinking is False:
             return system_prompt, False, 0
-        if entry.get("enable_thinking_by_default", False):
-            enable_thinking = True
         if thinking_budget <= 0:
             try:
                 thinking_budget = max(0, int(entry.get("default_thinking_budget", 0)))
@@ -1162,10 +1296,12 @@ def _apply_reasoning_controls(
         resolved_effort = str(
             reasoning_effort or entry.get("default_reasoning_effort") or ""
         ).strip().lower() or None
-        if resolved_effort and resolved_effort not in _QWEN_REASONING_EFFORTS:
+        resolved_effort = entry.get("reasoning_effort_aliases", {}).get(resolved_effort, resolved_effort)
+        allowed_efforts = entry.get("reasoning_efforts", _QWEN_REASONING_EFFORTS)
+        if resolved_effort and resolved_effort not in allowed_efforts:
             raise ValueError(
                 "Unsupported Qwen reasoning effort "
-                f"{resolved_effort!r}; expected low, medium, or xhigh."
+                f"{resolved_effort!r}; expected one of {', '.join(sorted(allowed_efforts))}."
             )
         if resolved_effort:
             # llama.cpp accepts the OpenAI-style top-level field, while the
@@ -1301,6 +1437,7 @@ def get_status() -> dict:
         "device": _device if loaded else None,
         "provider": _provider,
         "mtp_acceleration": bool(loaded and _mtp_acceleration),
+        **(_runtime_details if loaded and _provider == "local" else {}),
     }
 
 
@@ -1886,7 +2023,7 @@ def _ensure_llama_server(bin_dir: str, device: str = "cpu", *, minimum_tag=None)
     print(f"[LLM] llama-server installed to {exe_path}")
 
 
-def _get_server_exe(device: str = "cpu", *, minimum_tag=None) -> str:
+def _get_server_exe(device: str = "cpu", *, minimum_tag=None, runtime_subdir=None) -> str:
     """Find the llama-server executable, downloading it on first use if missing.
 
     Lazy-download pattern matches the model-weights flow: nothing is
@@ -1895,6 +2032,8 @@ def _get_server_exe(device: str = "cpu", *, minimum_tag=None) -> str:
     subsequent loads are instant.
     """
     bin_dir = os.path.abspath(os.environ.get("MAESTRO_LLAMA_BIN", DEFAULT_BIN_DIR))
+    if runtime_subdir:
+        bin_dir = os.path.join(bin_dir, runtime_subdir)
     runtime_options = {"minimum_tag": minimum_tag} if minimum_tag else {}
     _ensure_llama_server(bin_dir, device=device, **runtime_options)
     if os.name == "nt":
@@ -1997,11 +2136,15 @@ def load_model(
         mtp_acceleration: Enable native MTP only for a local registry model
             whose exact weights are marked as MTP-capable.
     """
-    global _process, _model_id, _device, _server_port, _vision_available, _mtp_acceleration
+    global _model_id, _device, _server_port, _vision_available, _mtp_acceleration, _runtime_details
     global _provider, _remote_url, _api_key
 
     # Handle remote/API providers — no subprocess needed
     if provider in ("remote", "openai", "anthropic"):
+        if provider in ("remote", "openai"):
+            remote_url = _openai_compatible_server_url(provider, remote_url)
+        if not str(model_id or "").strip():
+            raise ValueError("Choose a model for the selected LLM provider in Settings.")
         with _lock:
             if (
                 is_loaded()
@@ -2031,7 +2174,8 @@ def load_model(
 
     repo_id = model_id or DEFAULT_HF_REPO
     registry_entry = MODEL_REGISTRY.get(repo_id, {})
-    mtp_active = (
+    device = local_model_device(repo_id, device)
+    mtp_requested = (
         provider == "local"
         and mtp_acceleration is True
         and registry_entry.get("supports_mtp") is True
@@ -2045,24 +2189,45 @@ def load_model(
             is_loaded()
             and _model_id == repo_id
             and _device == device
-            and _mtp_acceleration == mtp_active
+            and _runtime_details.get("mtp_requested", _mtp_acceleration) == mtp_requested
             and not force_reload
         ):
             return
 
-        if is_loaded():
-            _unload_inner()
-        else:
-            # Clear stale state after a server crash before starting a new one.
-            _mtp_acceleration = False
-
+        _unload_inner()
         print(f"[LLM] Loading model: {repo_id} on {device}")
+
+        if repo_id in qwen4_wangp.MODEL_IDS:
+            port = _find_free_port()
+            launch = qwen4_wangp.prepare(repo_id, get_model_dir(), port, prefer_mtp=mtp_requested)
+            _server_port = port
+            _launch_local_server(
+                launch.command, launch.env, label="WanGP Qwen4 worker",
+                cwd=launch.cwd, load_timeout=540,
+            )
+            profile = launch.profile
+            _model_id = repo_id
+            _device = device
+            _mtp_acceleration = profile.draft == "mtp"
+            _runtime_details = {
+                "runtime": "wangp",
+                "mtp_requested": mtp_requested,
+                "quantization": profile.quantization,
+                "context_tokens": qwen4_wangp.CONTEXT_TOKENS,
+                "speculative_decoding": profile.draft,
+                "fast_cpu_experts": profile.fast_cpu_experts,
+                "lm_kernels": profile.lm_parts,
+            }
+            print(f"[LLM] WanGP Qwen4 model loaded: {repo_id} on {device}, port {port}")
+            return
 
         # Detect CPU-only/missing CUDA runtimes before downloading large weights.
         minimum_tag = registry_entry.get("llama_min_tag")
         runtime_options = {"minimum_tag": minimum_tag} if minimum_tag else {}
+        if runtime_subdir := registry_entry.get("llama_runtime_subdir"):
+            runtime_options["runtime_subdir"] = runtime_subdir
         server_exe = _get_server_exe(device=device, **runtime_options)
-        if mtp_active:
+        if mtp_requested:
             _check_mtp_runtime_capability(server_exe)
         cuda_devices = []
         if device == "cuda":
@@ -2092,13 +2257,14 @@ def load_model(
 
         # Try to download mmproj for vision support (optional — not all models have it)
         mmproj_path = None
-        try:
-            mmproj_path, mmproj_repo = _resolve_mmproj(
-                repo_id, registry_entry, cache_dir
-            )
-            print(f"[LLM] Vision support: mmproj loaded from {mmproj_repo}")
-        except Exception as e:
-            print(f"[LLM] No mmproj available (vision disabled): {e}")
+        if registry_entry.get("mmproj_file", DEFAULT_MMPROJ_FILE) is not None:
+            try:
+                mmproj_path, mmproj_repo = _resolve_mmproj(
+                    repo_id, registry_entry, cache_dir
+                )
+                print(f"[LLM] Vision support: mmproj loaded from {mmproj_repo}")
+            except Exception as e:
+                print(f"[LLM] No mmproj available (vision disabled): {e}")
 
         _vision_available = mmproj_path is not None or registry_entry.get("native_vision", False)
 
@@ -2156,64 +2322,60 @@ def load_model(
         else:
             cmd += ["--n-gpu-layers", "0", "--device", "none", "--no-mmproj-offload"]
 
-        if mtp_active:
+        if mtp_requested:
             cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]
 
-        print(f"[LLM] Starting llama-server on port {_server_port}")
+        file_size_gb = os.path.getsize(gguf_path) / 1e9
+        _launch_local_server(
+            cmd, _llama_server_env(server_exe), label="llama-server",
+            load_timeout=max(60, int(file_size_gb * 15)),
+        )
+        _model_id = repo_id
+        _device = device
+        _mtp_acceleration = mtp_requested
+        print(f"[LLM] Model loaded: {repo_id} ({file_size_gb:.2f} GB) on {device}, port {_server_port}")
+
+
+def _launch_local_server(cmd, env, *, label, load_timeout, cwd=None):
+    """Supervise either local server and keep the startup diagnostics."""
+    global _process
+    print(f"[LLM] Starting {label} on port {_server_port}")
+    try:
         _process = subprocess.Popen(
             cmd,
-            env=_llama_server_env(server_exe),
+            env=env,
+            cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
-        # Loading emits enough diagnostics to fill the pipe too. Drain from
-        # process start, so device/offload diagnostics survive loading failures.
         _start_log_reader(_process)
-
-        # Wait for server to be ready (poll /health)
-        # Scale timeout with model size — large models need more time to load
-        file_size_gb = os.path.getsize(gguf_path) / 1e9
-        load_timeout = max(60, int(file_size_gb * 15))  # ~15s per GB, min 60s
-        ready = False
-        for i in range(load_timeout):
+        for _ in range(load_timeout):
             if _process.poll() is not None:
-                # Process exited — read output for error details
-                exit_code = _process.returncode
                 if _log_reader:
                     _log_reader.join(timeout=1)
                 output = _server_log_tail(30)
-                _process = None
-                _model_id = ""
-                _mtp_acceleration = False
-                raise RuntimeError(f"llama-server exited with code {exit_code}:\n{output[-2000:]}")
+                raise RuntimeError(f"{label} exited with code {_process.returncode}:\n{output[-2000:]}")
             try:
-                resp = requests.get(f"{_server_url()}/health", timeout=1)
-                if resp.status_code == 200:
-                    data = resp.json() if resp.text else {}
-                    status = data.get("status", "ok")
-                    if status == "ok":
-                        ready = True
-                        break
-                    elif status == "loading model":
-                        pass  # still loading
+                response = requests.get(f"{_server_url()}/health", timeout=1)
+                if response.status_code == 200:
+                    data = response.json() if response.text else {}
+                    if data.get("status", "ok") in {"ok", "ready"}:
+                        return
+                elif label == "WanGP Qwen4 worker" and response.status_code == 503:
+                    data = response.json()
+                    if data.get("status") == "error":
+                        raise RuntimeError(f"{label} could not load: {data.get('error') or _server_log_tail(15)}")
             except (requests.ConnectionError, requests.Timeout):
                 pass
             time.sleep(1)
-
-        if not ready:
-            server_output = _server_log_tail(30)
-            _unload_inner()
-            raise RuntimeError(
-                f"llama-server did not become ready within {load_timeout}s (model: {file_size_gb:.1f}GB)\n"
-                f"Server output:\n{server_output}"
-            )
-
-        _model_id = repo_id
-        _device = device
-        _mtp_acceleration = mtp_active
-        file_size = os.path.getsize(gguf_path) / 1e6
-        print(f"[LLM] Model loaded: {repo_id} ({file_size:.0f}MB) on {device}, port {_server_port}")
+        raise RuntimeError(
+            f"{label} did not become ready within {load_timeout}s.\n"
+            f"Server output:\n{_server_log_tail(30)}"
+        )
+    except BaseException:
+        _unload_inner()
+        raise
 
 
 def _cancel_idle_timer():
@@ -2447,7 +2609,7 @@ def _diagnose_llm_image_request_failure(
 
 
 def _unload_inner():
-    global _process, _model_id, _device, _server_port, _vision_available, _mtp_acceleration
+    global _process, _model_id, _device, _server_port, _vision_available, _mtp_acceleration, _runtime_details
     _cancel_idle_timer()
     if _process is not None:
         try:
@@ -2464,6 +2626,7 @@ def _unload_inner():
     _server_port = 0
     _vision_available = False
     _mtp_acceleration = False
+    _runtime_details = {}
     gc.collect()
 
 
@@ -2670,8 +2833,8 @@ def generate(
             the content budget.
         enable_thinking: If False, disables Qwen3.5's thinking mode via the
             --jinja chat template. If None, uses model default (thinking on).
-        reasoning_effort: Optional Qwen3.8 reasoning tier. When omitted,
-            registered Qwen3.8 creative calls use ``xhigh``.
+        reasoning_effort: Optional reasoning tier. Registered writers can
+            specify an effort for creative calls that omit this parameter.
         json_schema: Optional JSON Schema dict. Local llama-server uses its
             grammar extension. Remote/OpenAI providers receive strict JSON
             Schema only when ``remote_json_schema`` is explicitly enabled.
@@ -3098,6 +3261,14 @@ def generate_streaming(
                 break
             try:
                 chunk = _json_mod.loads(data_str)
+            except _json_mod.JSONDecodeError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            if _runtime_details.get("runtime") == "wangp" and isinstance(chunk.get("error"), dict):
+                message = chunk["error"].get("message", "Unknown worker error")
+                raise RuntimeError(f"WanGP Qwen4 generation failed: {message}")
+            try:
                 if isinstance(chunk.get("usage"), dict):
                     final_usage = chunk["usage"]
                 if isinstance(chunk.get("timings"), dict):
@@ -3563,18 +3734,34 @@ def enhance_prompt(
         and not is_h3_ref2va
     )
     is_h3_structured = is_h3_context_ir or is_h3_ref2va
+    is_magi2_video = mode == "video" and (model_type or "").lower().startswith("magi2")
     if is_h3_structured:
         # Keep offsets, admission, immutable dialogue and fallback compilation
         # on the same normalized copy; the user's stored source stays intact.
         prompt = normalize_h3_dialogue_tags(prompt)
     is_flux3_image = mode == "image" and (model_type or "").lower().startswith("flux3")
-    from services.enhance_guides import is_minimax_h3_image_model
+    from services.enhance_guides import (
+        is_ideogram46_image_model,
+        is_ideogram4_image_model,
+        is_ming_image_design_model,
+        is_minimax_h3_image_model,
+    )
     is_minimax_h3_image = mode == "image" and is_minimax_h3_image_model(model_type or "")
+    is_ming_image = mode == "image" and is_ming_image_design_model(model_type)
+    is_ideogram4_image = mode == "image" and is_ideogram4_image_model(model_type)
+    ideogram46_mode = ("edit" if image_paths else "generate") if (
+        mode == "image" and is_ideogram46_image_model(model_type)
+    ) else None
+    if ideogram46_mode and prompt.lstrip().startswith(("{", "```")):
+        from models.ideogram46.runtime import clean_prompt
+
+        # Explicit layouts and instructions already express the author's intent.
+        return clean_prompt(prompt, mode=ideogram46_mode)
     from services.enhance_guides import moss_image_enhancement_kind
     moss_enhancement_kind = moss_image_enhancement_kind(model_type or "", mode)
     is_moss_image_edit = moss_enhancement_kind == "edit"
     is_moss_image = moss_enhancement_kind == "layout"
-    if is_moss_image or is_moss_image_edit or is_minimax_h3_image:
+    if is_moss_image or is_moss_image_edit or is_minimax_h3_image or is_ming_image or is_ideogram4_image or ideogram46_mode:
         # These models have native image-writing guides. A dedicated raw
         # enhancer bypasses those guides, so use the shared guided enhancer.
         raw_enhancer_mode = False
@@ -3925,6 +4112,12 @@ def enhance_prompt(
     if is_moss_image:
         from services.moss_image_prompt import enhancement_canvas_context
         user_prompt = f"{enhancement_canvas_context(resolution)}\n\n{user_prompt}"
+    elif is_ming_image and resolution:
+        user_prompt = f"Selected Ming Image canvas: {resolution}.\n\n{user_prompt}"
+    elif is_ideogram4_image and resolution:
+        user_prompt = f"Selected Ideogram 4 canvas: {resolution}.\n\n{user_prompt}"
+    elif ideogram46_mode == "generate" and resolution:
+        user_prompt = f"Selected Ideogram 4.6 canvas: {resolution}.\n\n{user_prompt}"
     if audio_driven:
         user_prompt = (
             f"Duration: {duration_seconds or 'the supplied audio duration'} seconds. "
@@ -4000,10 +4193,15 @@ def enhance_prompt(
                 "source roles requested by the user.\n\n"
                 f"{ordered_map}\n\n{user_prompt}"
             )
-        elif mode == "image":
-            user_prompt = f"I have attached a reference image. Enhance this prompt based on what you see in the image:\n\n{user_prompt}"
         else:
-            user_prompt = f"I have attached a start frame image. Enhance this video prompt to match what you see in the image and describe what should happen:\n\n{user_prompt}"
+            image_context = (
+                f"Use the {len(image_paths)} attached image(s) in the order supplied, "
+                "taking only the roles specified by the brief and any reference notes."
+            )
+            # Audio transcript context is quoted separately below.
+            if reference_context and "SOURCE_AUDIO_TRANSCRIPT_CONTEXT" not in reference_context:
+                image_context += f"\n\nReference notes:\n{reference_context}"
+            user_prompt = f"{image_context}\n\n{user_prompt}"
         print(f"[Enhance] Sending {len(image_paths)} image(s) to vision LLM")
     elif is_h3_ref2va and reference_context:
         user_prompt = f"Ordered Omni-reference label map:\n{reference_context}\n\n{user_prompt}"
@@ -4155,6 +4353,30 @@ def enhance_prompt(
             "centered-pixel boxes. JSON keys and exact text fields are required model syntax. "
             "No reference-image tokens, pixel masks, Markdown fences or explanations."
         )
+    elif is_ideogram4_image:
+        system += (
+            "\n\nIDEOGRAM 4 OUTPUT CONTRACT: Return exactly one complete, valid JSON caption using "
+            "the Ideogram 4 schema from the guide. Include compositional_deconstruction with "
+            "background and elements. Use color_palette arrays even for one color, with uppercase "
+            "#RRGGBB values; omit an optional palette when unsure. Preserve exact visible copy, "
+            "subject identity, requested style, and any user-authored bbox values. Do not use Ming "
+            "canvas_settings/layers or its coordinate format. No prose, Markdown fences, comments, "
+            "or explanations. Lead high_level_description with the actual subject and requested "
+            "visual medium; attach traits like hair, makeup, and accessories to that subject without "
+            "changing its species or identity. Use a short scene summary. Describe each subject, "
+            "setting, and piece of lettering where it belongs. Keep the user's requested details "
+            "and avoid repeating the brief across fields."
+        )
+    elif is_ming_image:
+        system += (
+            "\n\nReturn only the image prompt. Keep an ordinary brief in prose. For a requested "
+            "or supplied Ming layout, return the complete native JSON with its canvas and layers."
+        )
+    elif is_magi2_video:
+        system += (
+            "\n\nReturn only the native MAGI-2 caption. Its labels, subject and object bindings, "
+            "and timed entries are required parts of the prompt. Keep the complete 10-second timeline."
+        )
     elif speech_writer_active:
         system += (
             "\n\nCRITICAL SPEECH SCRIPT OUTPUT CONTRACT: Output only the complete requested spoken script. "
@@ -4167,7 +4389,12 @@ def enhance_prompt(
             "Preserve the selected model's native language, speaker, voice, and tag conventions exactly."
         )
     else:
-        system += "\n\nCRITICAL: Output ONLY the enhanced prompt text. No headers, no labels, no markdown, no explanation, no \"Enhancement Logic\", no \"Edit Prompt:\". No LoRA filenames or display names; exact creator-declared trainedWords tokens from active-LoRA guidance may appear when relevant. Just the raw prompt text."
+        system += (
+            "\n\nReturn only the enhanced prompt. Keep native tags, labels, and delimiters from "
+            "the selected model's guide. Omit commentary, Markdown, and introductory labels "
+            "such as \"Enhancement Logic\" and \"Edit Prompt:\". Include only relevant creator-declared "
+            "trainedWords tokens from active LoRA guidance, with adapter filenames and display names omitted."
+        )
 
     if needs_h3_dialogue:
         dialogue_requirement = _build_h3_dialogue_requirement(prompt, duration_seconds, planning_style)
@@ -4178,8 +4405,17 @@ def enhance_prompt(
     if audio_driven:
         system += "\n\n" + performance_audio_guidance(reference_context)
 
-    # Scale max tokens for multi-window video prompts
+    # The Ideogram writer must finish the entire caption, including the
+    # background and element list. A prose-sized budget can cut it off mid-JSON.
+    writer_output_options = {}
+    if is_ideogram4_image:
+        from models.ideogram4.prompting import IDEOGRAM4_WRITER_SCHEMA
+
+        writer_output_options["json_schema"] = IDEOGRAM4_WRITER_SCHEMA
+
     effective_max_tokens = max_new_tokens
+    if is_magi2_video:
+        effective_max_tokens = max(effective_max_tokens, 1024)
     if mode == "image":
         # A detailed imported brief needs answer space, not thousands of
         # reasoning tokens. Keep small prompts quick and longer rewrites whole.
@@ -4190,6 +4426,8 @@ def enhance_prompt(
             effective_max_tokens = max(effective_max_tokens, 4096)
     if window_count and window_count > 1:
         effective_max_tokens = max(max_new_tokens, window_count * 300 + 256)
+    if is_ideogram4_image or ideogram46_mode:
+        effective_max_tokens = max(effective_max_tokens, 2048)
     if is_h3_ref2va:
         effective_max_tokens = max(effective_max_tokens, 1200)
     elif is_h3_context_ir:
@@ -4284,6 +4522,7 @@ def enhance_prompt(
         thinking_budget=prompt_thinking_budget,
         frequency_penalty=0.3,  # prevent repetition loops
         presence_penalty=0.1,   # encourage variety
+        **writer_output_options,
     )
     result = repair_text(result)
     if fish_script_format and result:
@@ -4356,6 +4595,123 @@ def enhance_prompt(
                     thinking_budget=0,
                 ))
 
+    if is_ming_image and result:
+        import json
+
+        layout = result.strip()
+        fence = _re.fullmatch(
+            r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", layout, flags=_re.DOTALL | _re.IGNORECASE,
+        )
+        if fence:
+            layout = fence.group(1).strip()
+        if layout.startswith("{") or prompt.lstrip().startswith("{"):
+            try:
+                document = json.loads(layout)
+            except json.JSONDecodeError as error:
+                raise ValueError("Ming Image enhancement returned an invalid JSON layout.") from error
+            if (
+                not isinstance(document, dict)
+                or not isinstance(document.get("canvas_settings"), dict)
+                or not isinstance(document.get("layers"), list)
+            ):
+                raise ValueError("Ming Image layout requires canvas_settings and layers.")
+            # Punctuation inside JSON strings and repeated layer keys are data.
+            return layout
+
+    if ideogram46_mode:
+        from models.ideogram46.runtime import clean_prompt
+        from services.enhancement_diagnostics import record_advisory
+
+        candidate = str(result or "").strip()
+        fence = _re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", candidate, flags=_re.DOTALL | _re.IGNORECASE)
+        if fence:
+            candidate = fence.group(1).strip()
+        try:
+            if not candidate.startswith("{"):
+                raise ValueError("The writer returned prose instead of an Ideogram 4.6 caption.")
+            return clean_prompt(candidate, mode=ideogram46_mode)
+        except ValueError as error:
+            record_advisory("ideogram46_plain_prompt_fallback", {"message": str(error)})
+            return prompt
+
+    if is_ideogram4_image:
+        from models.ideogram4.prompting import clean_ideogram4_writer_caption
+
+        try:
+            return clean_ideogram4_writer_caption(str(result or ""), source_prompt=prompt)
+        except ValueError as error:
+            from services.enhancement_diagnostics import record_advisory, record_rejection
+            from services.studio_enhancement import check_cancelled, fidelity_retry_limit
+
+            truncated = bool(_last_generation_metrics.get("truncated"))
+            final_budget = effective_max_tokens
+            initial_issue = (
+                f"The writer reached its {final_budget}-token limit before finishing the caption"
+                if truncated else str(error)
+            )
+            record_rejection([initial_issue], stage="ideogram4_initial_validation")
+            if fidelity_retry_limit():
+                check_cancelled()
+                if truncated:
+                    # A partial caption can omit parts of the brief and waste
+                    # the next call's context. Redraft with room for valid JSON.
+                    retry_prompt = user_prompt
+                    retry_instruction = (
+                        "\n\nCOMPLETE CAPTION: Write a complete concise JSON caption from the "
+                        "original brief. Distribute the visual details across the native fields "
+                        "without repetition. Keep exact visible wording, style and placement."
+                    )
+                    final_budget = max(effective_max_tokens, 3072)
+                else:
+                    retry_prompt = (
+                        user_prompt + "\n\nPREVIOUS DRAFT TO REPAIR:\n" + str(result or "")
+                        + "\n\nVALIDATION ISSUE: " + initial_issue
+                    )
+                    retry_instruction = (
+                        "\n\nFORMAT REPAIR ONLY: Preserve the original brief, exact visible strings, "
+                        "style, subjects, relationships, and described placement. Do not elaborate or "
+                        "rewrite the image. Correct only JSON syntax or native schema. Ideogram bbox "
+                        "must be a flat [y_min, x_min, y_max, x_max] list. Do not mechanically flatten "
+                        "or transpose nested/ambiguous coordinates. Use a bbox only when its intended "
+                        "y-first placement is clear from the description; for example, a wide horizontal "
+                        "headline near the top can use [100, 50, 200, 950]. If a malformed optional bbox "
+                        "is ambiguous, omit that bbox and preserve the placement in desc. Keep any valid "
+                        "bbox from the original user prompt exactly. Use an uppercase #RRGGBB list for "
+                        "each color_palette, including a one-color palette; omit an uncertain optional "
+                        "palette. Restore native key order without changing text or values. Return only "
+                        "the complete corrected JSON."
+                    )
+                repaired = repair_text(generate(
+                    prompt=retry_prompt,
+                    system_prompt=system + retry_instruction,
+                    max_new_tokens=final_budget,
+                    temperature=min(float(temperature), 0.35),
+                    image_paths=None,
+                    enable_thinking=False,
+                    thinking_budget=0,
+                    **writer_output_options,
+                ))
+                truncated = bool(_last_generation_metrics.get("truncated"))
+                try:
+                    cleaned = clean_ideogram4_writer_caption(str(repaired or ""), source_prompt=prompt)
+                    record_advisory("ideogram4_format_repair", {
+                        "repaired": True,
+                        "initial_issue": initial_issue,
+                    })
+                    return cleaned
+                except ValueError as repair_error:
+                    error = repair_error
+                    record_rejection([str(repair_error)], stage="ideogram4_repair_validation")
+
+            detail = (
+                f"the writer reached its {final_budget}-token limit before finishing the caption"
+                if truncated else str(error)
+            )
+            raise ValueError(
+                "Ideogram 4 enhancement did not produce valid native JSON: "
+                f"{detail}. Your original prompt is unchanged. Use Enhance Now to preview a new draft."
+            ) from error
+
     # Preserve native structure and complete spoken scripts. Repeated words or
     # whole refrains are legitimate speech: the generic substring-loop heuristic
     # must never discard a story's remainder on a phrase such as "I told myself".
@@ -4367,7 +4723,7 @@ def enhance_prompt(
             result,
             preserve_structure=(
                 is_h3_structured or is_minimax_h3_image or is_flux3_image or is_moss_image
-                or is_moss_image_edit or speech_writer_active
+                or is_moss_image_edit or is_magi2_video or speech_writer_active
             ),
         )
     if is_h3_context_ir and result:
@@ -4380,6 +4736,7 @@ def enhance_prompt(
             require_existing_tags=not adaptive_scripted_dialogue,
         )
     if is_h3_ref2va and result:
+        result = _discard_repeated_h3_ref2va_draft(result)
         # Reference ownership is data, not prose. Preserve the LLM's creative
         # timeline while replacing its fallible numbering with the exact UI
         # inventory and correcting explicit dialogue to the mapped speaker.
@@ -4390,7 +4747,10 @@ def enhance_prompt(
             result, prompt, reference_context
         )
 
-    if mode in ("video", "avatar") and planning_style in {"creative", "adaptive"} and result and not audio_driven:
+    if (
+        mode in ("video", "avatar") and planning_style in {"creative", "adaptive"}
+        and result and not audio_driven and not is_magi2_video
+    ):
         if planning_style == "adaptive" and is_h3_structured:
             result = _fit_adaptive_dialogue(prompt, result, duration_seconds, generate)
         else:
@@ -4506,6 +4866,8 @@ def enhance_prompt(
             )
             retry = repair_text(retry)
             retry = _clean_enhance_output(retry, preserve_structure=True) if retry else ""
+            if is_h3_ref2va and retry:
+                retry = _discard_repeated_h3_ref2va_draft(retry)
             if planning_style == "adaptive" and retry and not audio_driven:
                 retry = _fit_adaptive_dialogue(prompt, retry, duration_seconds, generate)
             if is_h3_context_ir and retry:
@@ -5146,8 +5508,43 @@ def _h3_source_speaker_marker_match_for_dialogue(
         prefix = prefix[clip[-1].end():]
     speech_verbs = list(_SPEECH_VERB_RE.finditer(prefix))
     if speech_verbs:
-        before_verb = prefix[:speech_verbs[-1].start()]
+        final_verb = speech_verbs[-1]
+        before_verb = prefix[:final_verb.start()]
         markers = list(re.finditer(r"\(\s*S(\d+)\s*\)", before_verb, re.IGNORECASE))
+        if markers:
+            marker = markers[-1]
+            actor_gap = before_verb[marker.end():]
+            # Prefer a marker attached directly to the subject side of the
+            # speech verb. A later marker can be the addressee in a cue such
+            # as ``(S1) asks (S2) with a focused look``.
+            if re.fullmatch(r"\s*[:,—-]?\s*", actor_gap):
+                return (
+                    prefix_offset + marker.start(),
+                    prefix_offset + marker.end(),
+                    int(marker.group(1)),
+                )
+
+        # A stable ID placed directly after the verbal cue belongs to this
+        # line. Prefer it over IDs in an earlier cast description in the same
+        # shot (for example, Jerry speaks after the cast was listed as S1/S2/S3).
+        after_verb = prefix[final_verb.end():]
+        post_verb_markers = list(re.finditer(r"\(\s*S(\d+)\s*\)", after_verb, re.IGNORECASE))
+        if post_verb_markers:
+            marker = post_verb_markers[-1]
+            before_marker = after_verb[:marker.start()]
+            suffix = after_verb[marker.end():]
+            if (
+                re.fullmatch(r"\s*[:,—-]?\s*", before_marker)
+                and len(suffix.strip()) <= 24
+            ):
+                marker_start = final_verb.end() + marker.start()
+                marker_end = final_verb.end() + marker.end()
+                return (
+                    prefix_offset + marker_start,
+                    prefix_offset + marker_end,
+                    int(marker.group(1)),
+                )
+
         if markers:
             marker = markers[-1]
             return prefix_offset + marker.start(), prefix_offset + marker.end(), int(marker.group(1))
@@ -5234,7 +5631,14 @@ def _extract_h3_source_dialogue_entries(
     first from stealing a line spoken first by another character.
     """
     import re
-    from models.minimax_h3.speakers import is_h3_spoken_quote
+    from models.minimax_h3.speakers import (
+        _ref2va_alias_values,
+        _resolve_ref2va_dialogue_owner_name,
+        build_ref2va_speaker_aliases,
+        is_ambiguous_ref2va_speaker,
+        is_h3_spoken_quote,
+        resolve_ref2va_dialogue_owners,
+    )
     from services.h3_authored_brief import production_note_spans
     from services.h3_story_ledger import _screenplay_dialogue_spans
 
@@ -5319,19 +5723,12 @@ def _extract_h3_source_dialogue_entries(
         subject for subject in manifest
         if int(subject["index"]) not in scene_subjects
     ]
+    valid_subjects = {int(subject["index"]) for subject in speaker_manifest}
+    subject_aliases = build_ref2va_speaker_aliases(
+        (int(subject["index"]), subject["name"]) for subject in speaker_manifest
+    )
     cast_speakers = _h3_explicit_cast_speakers(source)
     if cast_speakers:
-        from models.minimax_h3.speakers import (
-            _ref2va_alias_values,
-            _resolve_ref2va_dialogue_owner_name,
-            resolve_ref2va_dialogue_owners,
-        )
-
-        valid_subjects = {int(subject["index"]) for subject in speaker_manifest}
-        subject_aliases: dict[str, set[int]] = {}
-        for subject in speaker_manifest:
-            for alias in _ref2va_alias_values({"character_name": subject["name"]}):
-                subject_aliases.setdefault(alias, set()).add(int(subject["index"]))
         cast_by_normalized_name = {
             _h3_ref2va_normalized_name(name): name
             for name in cast_speakers.values()
@@ -5374,23 +5771,21 @@ def _extract_h3_source_dialogue_entries(
             if owner:
                 owner_aliases = _ref2va_alias_values({"character_name": owner})
                 candidates = {
-                    next(iter(subject_aliases[alias]))
+                    subject_aliases[alias]
                     for alias in owner_aliases
-                    if alias in subject_aliases and len(subject_aliases[alias]) == 1
+                    if subject_aliases.get(alias) is not None
                 }
                 if len(candidates) == 1:
                     subject = next(iter(candidates))
-            if subject is None and not owner and valid_subjects:
+            if subject is None and valid_subjects and (
+                not owner or is_ambiguous_ref2va_speaker(owner, subject_aliases)
+            ):
                 # Keep the established strict ambiguity behavior for dialogue
                 # without a source-cast attribution.
                 owners = resolve_ref2va_dialogue_owners(
                     source,
                     [(int(entry["start"]), int(entry["end"]), entry["words"])],
-                    {
-                        alias: next(iter(subjects))
-                        for alias, subjects in subject_aliases.items()
-                        if len(subjects) == 1
-                    },
+                    subject_aliases,
                     valid_subjects,
                 )
                 subject, owner = owners[0]
@@ -5408,24 +5803,10 @@ def _extract_h3_source_dialogue_entries(
             )
             previous_end = max(previous_end, int(entry["end"]))
     elif speaker_manifest:
-        from models.minimax_h3.speakers import (
-            _ref2va_alias_values,
-            resolve_ref2va_dialogue_owners,
-        )
-
-        valid_subjects = {int(subject["index"]) for subject in speaker_manifest}
-        alias_candidates: dict[str, set[int]] = {}
-        for subject in speaker_manifest:
-            for alias in _ref2va_alias_values({"character_name": subject["name"]}):
-                alias_candidates.setdefault(alias, set()).add(int(subject["index"]))
-        aliases = {
-            alias: next(iter(subjects))
-            for alias, subjects in alias_candidates.items() if len(subjects) == 1
-        }
         owners = resolve_ref2va_dialogue_owners(
             source,
             [(int(entry["start"]), int(entry["end"]), entry["words"]) for entry in spans],
-            aliases,
+            subject_aliases,
             valid_subjects,
         )
         vocal_speakers: dict[tuple, int] = {}
@@ -5437,7 +5818,6 @@ def _extract_h3_source_dialogue_entries(
             key = ("subject", subject) if subject is not None else ("name", owner.casefold())
             entry["speaker_id"] = vocal_speakers.setdefault(key, len(vocal_speakers) + 1)
     else:
-        from models.minimax_h3.speakers import _resolve_ref2va_dialogue_owner_name
         vocal_speakers: dict[tuple, int] = {}
         previous_end = 0
         for index, entry in enumerate(spans, start=1):
@@ -8032,9 +8412,13 @@ def _canonicalize_h3_ref2va_dialogue_speakers(
         speaker_id = entry.get("speaker_id")
         if not speaker_id:
             continue
-        words_pattern = _h3_dialogue_words_pattern(entry["words"])
+        source_words = entry["words"]
+        spoken_words = source_words.rstrip(".!?") or source_words
+        # Writers often normalize curly apostrophes or supply end punctuation.
+        # Recognize that presentation change, then restore the literal quote.
+        words_pattern = re.sub(r"['’‘]", "['’‘]", _h3_dialogue_words_pattern(spoken_words))
         match = re.compile(
-            rf"<d>\s*\[[^\]]+\]\s*{words_pattern}\s*</d>",
+            rf"(?P<opening><d>\s*\[[^\]]+\]\s*){words_pattern}[.!?]*\s*</d>",
             flags=re.DOTALL | re.IGNORECASE,
         ).search(text, cursor)
         if not match:
@@ -8065,8 +8449,9 @@ def _canonicalize_h3_ref2va_dialogue_speakers(
                 r"(?:referenced\s+from|from|of)\s+<Audio\s+\d+>",
                 lambda _match: voice, prefix, flags=re.I,
             )
-        text = text[:prefix_start] + prefix + text[match.start():]
-        cursor = prefix_start + len(prefix) + match.end() - match.start()
+        block = f"{match.group('opening')}{source_words}</d>"
+        text = text[:prefix_start] + prefix + block + text[match.end():]
+        cursor = prefix_start + len(prefix) + len(block)
     if _extract_h3_dialogue_blocks(text) and not re.search(
         r"(?i)no other (?:subject|character).{0,80}(?:repeat|echo|mouth|paraphrase)",
         text,
@@ -8355,6 +8740,25 @@ def _h3_voice_binding_contract_satisfied(
 ) -> bool:
     """Compatibility wrapper for the full immutable Omni reference contract."""
     return _h3_ref2va_reference_contract_satisfied(result, reference_context)
+
+
+def _discard_repeated_h3_ref2va_draft(text: str) -> str:
+    """Keep a complete native draft if the writer starts replaying it."""
+    import re
+
+    starts = [match.start() for match in re.finditer(
+        r"(?mi)^[ \t]*subject_definitions[ \t]*:", text,
+    )]
+    if len(starts) < 2:
+        return text
+
+    first, repeated = starts[:2]
+    first_draft = text[:repeated].rstrip()
+    draft_body = first_draft[first:]
+    repeated_body = text[repeated:].rstrip()
+    if draft_body.startswith(repeated_body) and _has_complete_h3_ref2va_structure(first_draft):
+        return first_draft
+    return text
 
 
 def _has_complete_h3_ref2va_structure(text: str) -> bool:

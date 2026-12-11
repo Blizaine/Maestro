@@ -37,6 +37,7 @@ class RuntimeModelDefinitionTests(unittest.TestCase):
             "get_base_model_type": lambda _: "test",
             "model_types_handlers": {"test": SimpleNamespace(resolve_runtime_model_def=resolve)},
             "transformer_quantization": "int8",
+            "text_encoder_quantization": "int8",
         }
         execute([function("get_runtime_model_def")], namespace)
         self.assertEqual(namespace["get_runtime_model_def"]("test"), {"vae": "int8"})

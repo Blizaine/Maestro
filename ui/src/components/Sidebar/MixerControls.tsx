@@ -1,3 +1,5 @@
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import { useEffect, useState } from 'react'
 import { Plus, Trash2, Play, ArrowRight } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
@@ -69,13 +71,14 @@ export function MixerControls() {
     setError(null)
   }, [restoredTracks])
 
-  const handleFileUpload = async (file: File, track: MixerTrack, update: (t: MixerTrack) => void) => {
+  const handleFileUpload = async (file: File | WebMediaAsset, track: MixerTrack, update: (t: MixerTrack) => void) => {
     try {
-      const result = await api.uploadImage(file)
-      const dur = await getAudioDuration(file)
+      const result = file instanceof File ? await api.uploadImage(file) : webMediaSource(file)
+      const dur = file instanceof File ? await getAudioDuration(file) : file.duration
       update({ ...track, filename: file.name, path: result.path, durationSec: dur })
     } catch (e) {
       console.error('Upload failed:', e)
+      return false
     }
   }
 
@@ -157,6 +160,8 @@ export function MixerControls() {
           label="Drop base audio (.wav, .mp3)"
           accept=".wav,.mp3,.flac,.ogg,.m4a"
           filename={baseTrack.filename}
+          urlImport={<MediaUrlImportButton kind="audio" label="mixer base track"
+            onAsset={asset => handleFileUpload(asset, baseTrack, setBaseTrack)} />}
           onFile={f => handleFileUpload(f, baseTrack, setBaseTrack)}
           onClear={() => setBaseTrack({ ...emptyTrack(), volume: 100 })}
         />
@@ -211,6 +216,8 @@ export function MixerControls() {
                       label="Drop audio"
                       accept=".wav,.mp3,.flac,.ogg,.m4a"
                       filename={track.filename}
+                      urlImport={<MediaUrlImportButton kind="audio" label={'mixer overlay track ' + (idx + 1)}
+                        onAsset={asset => handleFileUpload(asset, track, next => updateOverlay(track.id, next))} />}
                       onFile={f => handleFileUpload(f, track, t => updateOverlay(track.id, t))}
                       onClear={() => removeOverlay(track.id)}
                     />

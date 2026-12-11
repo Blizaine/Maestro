@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
+import { useVideoFilmstrip } from './useVideoFilmstrip'
 
 interface Props {
   videoUrl: string
@@ -25,59 +26,10 @@ export function VideoTimelineSelector({
 }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const trackRef = useRef<HTMLDivElement>(null)
-  const [filmstrip, setFilmstrip] = useState<{url: string; frames: string[]}>({url: '', frames: []})
-  const thumbnails = filmstrip.url === videoUrl ? filmstrip.frames : []
+  const filmstrip = useVideoFilmstrip(videoUrl, 0, duration)
+  const thumbnails = filmstrip?.complete ? filmstrip.frames : []
   const [dragging, setDragging] = useState<'start' | 'end' | 'frame' | null>(null)
   const [previewTime, setPreviewTime] = useState<number | null>(null)
-  const thumbCount = 10
-
-  // Generate thumbnail filmstrip
-  useEffect(() => {
-    if (!videoUrl || duration <= 0) return
-    const canvas = document.createElement('canvas')
-    const ctx = canvas.getContext('2d')
-    const video = document.createElement('video')
-    video.crossOrigin = 'anonymous'
-    video.muted = true
-    video.playsInline = true
-    video.preload = 'auto'
-    video.src = videoUrl
-    let cancelled = false
-
-    const frames: string[] = []
-    let idx = 0
-
-    video.onloadeddata = () => {
-      canvas.width = 96
-      canvas.height = Math.round(96 * (video.videoHeight / video.videoWidth))
-      captureNext()
-    }
-
-    function captureNext() {
-      if (idx >= thumbCount) {
-        if (!cancelled) setFilmstrip({url: videoUrl, frames})
-        return
-      }
-      const t = (idx / (thumbCount - 1)) * Math.max(0, duration - 1 / 24)
-      const capture = () => {
-        if (cancelled || !ctx) return
-        try {
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-          frames.push(canvas.toDataURL('image/jpeg', 0.6))
-        } catch { return }
-        idx++
-        captureNext()
-      }
-      if (Math.abs(video.currentTime - t) < 0.001) capture()
-      else { video.onseeked = capture; video.currentTime = t }
-    }
-    return () => {
-      cancelled = true
-      video.onloadeddata = video.onseeked = null
-      video.removeAttribute('src')
-      video.load()
-    }
-  }, [videoUrl, duration])
 
   // Scrub video preview to handle position
   useEffect(() => {
@@ -198,7 +150,7 @@ export function VideoTimelineSelector({
             <img key={i} src={src} alt="" className="h-full min-w-0 flex-1 object-cover" draggable={false} />
           )) : (
             <div className="w-full h-full bg-bg-tertiary flex items-center justify-center">
-              <span className="text-[9px] text-text-muted">Loading thumbnails...</span>
+              <span className="text-[9px] text-text-muted">{filmstrip?.complete ? 'Frame previews unavailable' : 'Loading thumbnails...'}</span>
             </div>
           )}
         </div>

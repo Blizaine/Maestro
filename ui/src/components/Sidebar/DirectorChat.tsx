@@ -1,3 +1,5 @@
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
+import type { WebMediaAsset } from '../../api/webMedia'
 import { DirectorSingingControls } from './DirectorSingingControls'
 import { isModelEnabledInScope } from '../../lib/modelVisibility'
 import { DirectorMusicClipLength } from './DirectorMusicClipLength'
@@ -142,6 +144,34 @@ function AudioScaleSlider() {
         <span>5x</span>
       </div>
     </div>
+  )
+}
+
+function ExpectedSingerCountControl({
+  value,
+  onChange,
+  disabled = false,
+}: {
+  value: number | null
+  onChange: (count: number | null) => void
+  disabled?: boolean
+}) {
+  return (
+    <label className="flex items-center gap-2 text-[10px] text-text-secondary">
+      <span className="whitespace-nowrap">Singer count</span>
+      <select
+        aria-label="Singer count"
+        value={value ?? ''}
+        disabled={disabled}
+        onChange={event => onChange(event.target.value ? Number(event.target.value) : null)}
+        className="rounded border border-border bg-bg-secondary px-2 py-1 text-[10px] text-text-primary focus:outline-none focus:border-accent-blue disabled:opacity-50"
+      >
+        <option value="">Auto</option>
+        {[1, 2, 3, 4, 5, 6].map(count => (
+          <option key={count} value={count}>{count}</option>
+        ))}
+      </select>
+    </label>
   )
 }
 
@@ -462,6 +492,10 @@ export function DirectorChat() {
   const isGenerating = useStore(s => s.isGenerating)
   const error = useStore(s => s.directorError)
   const analysis = useStore(s => s.directorAnalysis)
+  const audioPath = useStore(s => s.directorAudioPath)
+  const expectedSingerCount = useStore(s => s.directorExpectedSingerCount)
+  const setExpectedSingerCount = useStore(s => s.setDirectorExpectedSingerCount)
+  const reanalyzeTrack = useStore(s => s.directorReanalyzeTrack)
   const plannedClips = useStore(s => s.directorPlannedClips)
   const energyBias = useStore(s => s.directorEnergyBias)
   const clipPlans = useStore(s => s.directorClipPlans)
@@ -642,6 +676,10 @@ export function DirectorChat() {
       uploadAndAnalyze(file)
     }
   }, [uploadAndAnalyze, shortFilmUploadAndAnalyze, isShortFilm])
+
+  const handleImportedAudio = (asset: WebMediaAsset) => {
+    void (isShortFilm ? shortFilmUploadAndAnalyze(asset) : uploadAndAnalyze(asset))
+  }
 
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault()
@@ -925,6 +963,15 @@ export function DirectorChat() {
                       ? 'Upload or generate a track, then add ordered H3 Omni identity, motion, scene, voice, or style references.'
                       : 'Upload or generate a track, then add optional visual references.'}
                 </p>
+                {skill === 'music_video' && (
+                  <div className="mb-3 rounded-md border border-border/60 bg-bg-secondary/60 px-2.5 py-2 space-y-1">
+                    <ExpectedSingerCountControl
+                      value={expectedSingerCount}
+                      onChange={setExpectedSingerCount}
+                      disabled={loading || pipelineActive || isGenerating}
+                    />
+                  </div>
+                )}
                 <div className="space-y-3">
                   {/* Music Video: upload a track OR generate one with the selected music model. */}
                   {!isShortFilm && (
@@ -953,6 +1000,7 @@ export function DirectorChat() {
                       setDragOver={setDragOver}
                       handleDrop={handleDrop}
                       handleFile={handleFile}
+                      onImportAudio={handleImportedAudio}
                       loading={loading && atStep('analyze')}
                       loadingMessage={loadingMessage}
                       audioFile={audioFile}
@@ -988,6 +1036,7 @@ export function DirectorChat() {
                     setDragOver={setDragOver}
                     handleDrop={handleDrop}
                     handleFile={handleFile}
+                    onImportAudio={handleImportedAudio}
                     loading={loading}
                     loadingMessage={loadingMessage}
                     audioFile={audioFile}
@@ -1032,6 +1081,28 @@ export function DirectorChat() {
               isShortFilm={isShortFilm}
               isMusicVideo={skill === 'music_video'}
             />
+            {skill === 'music_video' && !pastStep('style') && (
+              <div className="mt-3 pt-2 border-t border-border/50 space-y-1.5" data-testid="director-singer-count-analysis">
+                <div className="flex items-center justify-between gap-2">
+                  <ExpectedSingerCountControl
+                    value={expectedSingerCount}
+                    onChange={setExpectedSingerCount}
+                    disabled={loading || pipelineActive || isGenerating}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => { void reanalyzeTrack().catch(() => {}) }}
+                    disabled={!audioPath || loading || pipelineActive || isGenerating}
+                    className="shrink-0 rounded border border-border px-2 py-1 text-[10px] text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:opacity-40"
+                    title="Run analysis again on the selected track without uploading it again"
+                  >
+                    {loading ? <Loader2 size={11} className="mr-1 inline animate-spin" /> : <RotateCcw size={11} className="mr-1 inline" />}
+                    Reanalyze track
+                  </button>
+                </div>
+                <p className="text-[9px] text-text-muted">Change this count, then reanalyze to correct singer detection without uploading again.</p>
+              </div>
+            )}
             {skill === 'music_video' && !pastStep('style') && <DirectorSingingControls />}
             {/* Allow adding/changing reference photo after analysis */}
             {!pastStep('style') && (
@@ -1650,12 +1721,13 @@ function PathChooser({ onSelect }: { onSelect: (path: ShortFilmPath) => void }) 
 }
 
 function UploadZone({
-  dragOver, setDragOver, handleDrop, handleFile, loading, loadingMessage, audioFile, isShortFilm,
+  dragOver, setDragOver, handleDrop, handleFile, onImportAudio, loading, loadingMessage, audioFile, isShortFilm,
 }: {
   dragOver: boolean
   setDragOver: (v: boolean) => void
   handleDrop: (e: React.DragEvent) => void
   handleFile: (file: File) => void
+  onImportAudio: (asset: WebMediaAsset) => void
   loading: boolean
   /** Sub-status string from the analyze polling loop. Falls back
    *  to the default ("Analyzing audio..." / "Transcribing dialogue...")
@@ -1669,12 +1741,15 @@ function UploadZone({
       onDragOver={e => { e.preventDefault(); setDragOver(true) }}
       onDragLeave={() => setDragOver(false)}
       onDrop={handleDrop}
-      className={`border-2 border-dashed rounded-lg p-4 text-center transition-colors ${
+      className={`relative border-2 border-dashed rounded-lg p-4 text-center transition-colors ${
         dragOver ? 'border-accent-blue bg-accent-blue/10' : 'border-border hover:border-border-light'
       }`}
     >
       {!loading && !audioFile && <GalleryInput kind="audio"
         label={isShortFilm ? 'Director dialogue audio' : 'Director music track'} onFile={handleFile} />}
+      {!loading && !audioFile && <div className="absolute right-1 top-1">
+        <MediaUrlImportButton kind="audio" label={isShortFilm ? 'dialogue audio' : 'music track'} onAsset={onImportAudio} />
+      </div>}
       {loading ? (
         <div className="flex flex-col items-center gap-2 py-2">
           <Loader2 size={20} className="animate-spin text-accent-blue" />
@@ -1998,15 +2073,18 @@ function AdditionalRefsSection({ disabled = false }: { disabled?: boolean }) {
               disabledReason={disabled ? 'References are currently locked.' : undefined} />}
             <div className="flex items-center justify-between mb-1">
               <span className="text-[10px] text-text-secondary"><Mic size={9} className="inline mr-0.5" />Voice ref</span>
-              {!voiceRef ? (
-                <label className="cursor-pointer text-[9px] text-accent-blue hover:underline">
-                  + Add
-                  <input type="file" accept={AUDIO_ACCEPT} className="hidden"
-                    onChange={e => { const f = e.target.files?.[0]; if (f) setVoiceRef(f); e.target.value = '' }} />
-                </label>
-              ) : (
-                <button onClick={() => setVoiceRef(null)} className="text-[9px] text-red-400 hover:text-red-300">Remove</button>
-              )}
+              <div className="flex items-center gap-1.5">
+                {!voiceRef ? (
+                  <label className="cursor-pointer text-[9px] text-accent-blue hover:underline">
+                    + Add
+                    <input type="file" accept={AUDIO_ACCEPT} className="hidden"
+                      onChange={e => { const f = e.target.files?.[0]; if (f) setVoiceRef(f); e.target.value = '' }} />
+                  </label>
+                ) : (
+                  <button onClick={() => setVoiceRef(null)} className="text-[9px] text-red-400 hover:text-red-300">Remove</button>
+                )}
+                <MediaUrlImportButton kind="audio" label="Director voice reference" disabled={disabled} onFile={setVoiceRef} />
+              </div>
             </div>
             {voiceRef ? (
               <div className="space-y-1">

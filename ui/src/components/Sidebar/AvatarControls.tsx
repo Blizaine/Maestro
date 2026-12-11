@@ -1,3 +1,5 @@
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
 import { ArrowLeftRight, ImagePlus, Mic, RotateCcw, Upload, X } from 'lucide-react'
 import * as api from '../../api/client'
@@ -296,7 +298,7 @@ export function AvatarControls() {
     else state.setAudioGuide2Filename(null)
   }
 
-  const uploadAudio = async (file: File, slot: AudioSlot): Promise<boolean> => {
+  const uploadAudio = async (file: File | WebMediaAsset, slot: AudioSlot): Promise<boolean> => {
     const stateAtStart = useStore.getState()
     const modelAtStart = stateAtStart.models.find(model => model.model_type === stateAtStart.params.model_type)
       || { model_type: String(stateAtStart.params.model_type || '') }
@@ -304,7 +306,7 @@ export function AvatarControls() {
       || stateAtStart.studioVideoWorkflow !== 'avatar'
       || stateAtStart.generationMode !== 'video'
       || (slot === 'voice2' && !isMultiSpeakerAvatarModel(modelAtStart))) return false
-    if (!file.type.startsWith('audio/')) {
+    if (file instanceof File ? !file.type.startsWith('audio/') : file.type !== 'audio') {
       setAudioErrors(previous => ({ ...previous, [slot]: 'Choose an audio file for this voice.' }))
       return false
     }
@@ -336,7 +338,7 @@ export function AvatarControls() {
     if (slot === 'voice1') replacing.setAudioGuideFilename(null)
     else replacing.setAudioGuide2Filename(null)
     try {
-      const uploaded = await api.uploadAudio(file)
+      const uploaded = file instanceof File ? await api.uploadAudio(file) : webMediaSource(file)
       if (!isCurrent()) return false
       const current = useStore.getState()
       current.setParam(AUDIO_SLOT_KEYS[slot], uploaded.path)
@@ -473,6 +475,7 @@ export function AvatarControls() {
           onDrop={event => handleAudioDrop('voice1', event)}
           onChange={event => handleAudioInput('voice1', event)}
           onClear={() => clearAudio('voice1')}
+          onImportAudio={asset => uploadAudio(asset, 'voice1')}
         />
         <GalleryInput
           kind="audio"
@@ -491,6 +494,7 @@ export function AvatarControls() {
               onDrop={event => handleAudioDrop('voice2', event)}
               onChange={event => handleAudioInput('voice2', event)}
               onClear={() => clearAudio('voice2')}
+              onImportAudio={asset => uploadAudio(asset, 'voice2')}
             />
             <GalleryInput
               kind="audio"
@@ -558,7 +562,7 @@ export function AvatarControls() {
   )
 }
 
-function AudioUploadInput({ slot, filename, uploading, error, inputRef, onDrop, onChange, onClear }: {
+function AudioUploadInput({ slot, filename, uploading, error, inputRef, onDrop, onChange, onClear, onImportAudio }: {
   slot: AudioSlot
   filename: string
   uploading: boolean
@@ -567,6 +571,7 @@ function AudioUploadInput({ slot, filename, uploading, error, inputRef, onDrop, 
   onDrop: (event: DragEvent<HTMLDivElement>) => void
   onChange: (event: ChangeEvent<HTMLInputElement>) => void
   onClear: () => void
+  onImportAudio: (asset: WebMediaAsset) => Promise<boolean>
 }) {
   const inputLabel = slot === 'voice1' ? 'Choose Voice audio #1' : 'Choose Voice audio #2'
   const cancelLabel = slot === 'voice1' ? 'Cancel Voice audio #1 upload' : 'Cancel Voice audio #2 upload'
@@ -592,6 +597,8 @@ function AudioUploadInput({ slot, filename, uploading, error, inputRef, onDrop, 
           <input ref={inputRef} type="file" accept="audio/*" aria-label={inputLabel} className="sr-only" onChange={onChange} />
         </label>
       )}
+      <MediaUrlImportButton kind="audio" label={slot === 'voice1' ? 'voice audio #1' : 'voice audio #2'}
+        disabled={uploading} onAsset={onImportAudio} />
       {uploading && <span role="status" className="shrink-0 text-[10px] text-text-muted">Uploading…</span>}
       {(filename || uploading) && (
         <button type="button" aria-label={uploading && !filename ? cancelLabel : removeLabel} onClick={onClear}

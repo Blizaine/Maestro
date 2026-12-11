@@ -126,6 +126,7 @@ const previewModels = [
         enhancement: {version: 1, state: 'failed'},
       }),
     };
+    const statusPollCalls = new Map();
 
     const openPage = async context => {
       const page = await context.newPage();
@@ -143,6 +144,7 @@ const previewModels = [
         if (endpoint === '/api/v1/jobs') return jsonResponse(route, {jobs});
         if (endpoint.startsWith('/api/v1/status/')) {
           const id = decodeURIComponent(endpoint.slice('/api/v1/status/'.length));
+          statusPollCalls.set(id, (statusPollCalls.get(id) || 0) + 1);
           return jsonResponse(route, polled[id] || status(id));
         }
         if (endpoint === '/api/v1/previews/broken.svg') {
@@ -591,6 +593,27 @@ const previewModels = [
       return job?.status === 'failed' && job.preview === null && job.previewNotice === null;
     }, null, {timeout: 5000});
     assert.equal(await terminalCard.locator('[data-generation-preview]').count(), 0, 'terminal null clears the preview');
+
+    // Start just after an ordinary poll so the next two-second tick cannot
+    // accidentally satisfy the foreground refresh assertion.
+    await jobsPage.waitForResponse(response => response.url().endsWith('/api/v1/status/image-job'));
+    polled['image-job'] = status('image-job', {preview: preview('image.svg', 'image', 5)});
+    const imagePollsBeforeForeground = statusPollCalls.get('image-job');
+    await jobsPage.evaluate(() => {
+      window.__setPreviewVisibility('hidden');
+      window.__setPreviewVisibility('visible');
+    });
+    await jobsPage.waitForFunction(() => window.store.getState().jobs.find(job => job.id === 'image-job')?.preview?.revision === 5, null, {timeout: 1000});
+    assert.equal(statusPollCalls.get('image-job'), imagePollsBeforeForeground + 1, 'foregrounding triggers one immediate status refresh');
+
+    const emptyPollsBeforeRemoval = statusPollCalls.get('empty-job') || 0;
+    await jobsPage.evaluate(() => {
+      window.store.setState(state => ({jobs: state.jobs.filter(job => job.id !== 'empty-job')}));
+      window.__setPreviewVisibility('hidden');
+      window.__setPreviewVisibility('visible');
+    });
+    await jobsPage.waitForTimeout(2100);
+    assert.equal(statusPollCalls.get('empty-job') || 0, emptyPollsBeforeRemoval, 'removed jobs do not poll after visibility return');
     assert.deepEqual(errors, [], 'preview errors stay local to the media tile');
     await jobsContext.close();
     console.log('Generation previews passed: settings persistence, image/video rendering, Safari-safe play initiation and recovery, pause controls and async races, null-gap preference, per-job isolation, older backend, errors, progress, and terminal clearing.');

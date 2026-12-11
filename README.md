@@ -2,7 +2,7 @@
 
 A one-click local AI **creative studio, director, and video editor** for creators. Maestro combines a modern interface with powerful image, video, and audio generation, an LLM-directed production workflow, and a non-destructive multi-track editor. Optimized for LTX-2.5, MiniMax H3, and the latest local creative models and LoRAs.
 
-![Maestro v4 Studio in Graphite Dark with an experimental Pika H3 Flex video](docs/images/maestro-ui-october-2026.png)
+![Maestro Studio in References mode with the media gallery](docs/images/maestro-studio.jpg)
 
 [Features](#what-it-does) · [Install](#install) · [Updates](#updates) · [Guides](docs/README.md) · [Full update history](docs/UPDATE_HISTORY.md)
 
@@ -36,6 +36,70 @@ The version you are running is shown next to the Maestro title in the UI. To upd
 Runtime upgrades are explicit menu actions. A missing performance-runtime marker
 does not automatically run Update when you open the launcher. If offered,
 **Start with Compatibility Runtime** keeps the existing runtime available.
+
+### v4.5.1 (2026-12-09)
+
+- **Import video and audio from links.** Paste a direct media URL or an eligible
+  public YouTube, X, Vimeo, or Instagram Reel link. Trim on the filmstrip, save
+  at a smaller resolution, extract audio, or save a short clip as a character.
+- **Qwen4 local writing.** Use experimental Qwen4 35B A3B in Director and Studio
+  Prompt Enhancer. Choose Kitani's Uncensored GGUF or the WanGP Auto and Low VRAM
+  profiles.
+- **Director Music Video.** Set an optional singer count, keep character and
+  venue references separate, and preserve soundtrack cuts in LTX-2.5.
+- **Gallery audio visualization.** Audio cards display a live spectrum during
+  playback.
+- **Ideogram 4.6 Dev FP8.** Generate and edit locally with ordered image
+  references and a visual Layout composer for text and object regions.
+- **Studio Image Edit.** Select details with SAM 3.1, refine with touch or brush
+  controls, and compare the finished image directly on the canvas. Apply a
+  material change across a broad selection or type **Remove** to target several
+  selected objects in one render.
+- **H3 References.** Prompt enhancement preserves dialogue, character and voice
+  bindings, and audio choices.
+- **Gated model setup.** Pinokio's saved Hugging Face login supports first-use
+  downloads after the publisher grants access.
+- **GGUF CUDA kernels.** Install the optional 1.0.34 wheels with verified
+  SHA-256 hashes. Windows GPU checks cover CUDA 12.8 and 13.0.
+
+[Full v4.5.1 release notes](docs/RELEASE_NOTES_V4.5.1.md) · [Detailed changes](CHANGELOG.md#451--2026-12-09)
+
+### v4.4.0
+
+[Original release notes](docs/RELEASE_NOTES_V4.4.0.md) · [Detailed changes](CHANGELOG.md#440)
+
+### v4.3.1 (2026-12-02)
+
+- **Ming Image 0.2 canvas sizes.** Choose higher resolutions, including the largest
+  supported canvas for each aspect ratio under **2K**.
+- **Expanded Civitai Model Browser.** Browse image, video, and audio bases.
+  Filter to compatible models when you want to, and import supported models
+  and adapters for more Maestro workflows.
+- **Ideogram enhancement and Windows startup fixes.** Long Ideogram captions
+  get more room to finish and retry if cut off. Agent Access can recover a
+  stale backend registration when Windows reuses a process ID.
+
+[Release notes](docs/RELEASE_NOTES_V4.3.1.md) · [Detailed changes](CHANGELOG.md#431--2026-12-02)
+
+### v4.3.0 (2026-12-01)
+
+- **New image models.** Ideogram 4.0 FP8 generates posters and typography with
+  automatic structured prompts. Ming Image 0.2 Design supports detailed layouts
+  and reference editing. SenseNova U1.6 adds image generation and editing with
+  optional text review.
+- **Kandinsky SR 2.0.** Upscale images and video in Studio and Media Flow. Video
+  upscaling carries the source soundtrack into the finished clip.
+- **New Worlds and video tools.** Explore an image-driven world with ABot-World
+  Iris, reconstruct scenes from photos or video with LingBot-Map 2, or try
+  10-second audio-video generation with MAGI-2 Preview.
+- **More ways to finish a video.** NVIDIA H.264 and H.265 encoding, ProRes 422
+  MOV export, and optional background saving for eligible H3 Frames clips.
+- **Better H3 and Director workflows.** Optional H3 Fused Self Refiner, Sol3
+  attention, per-clip retakes for supported seamless Director projects, and
+  broader model-specific prompting guides.
+
+Maestro v4.3.0 is available on **Main and Dev**.
+[Release notes](docs/RELEASE_NOTES_V4.3.0.md) · [Detailed changes](CHANGELOG.md#430--2026-12-01)
 
 ### v4.2.0 (2026-11-23)
 
@@ -244,55 +308,6 @@ See the [complete changes](docs/RELEASE_NOTES_V3.0.0.md),
 the workload and hardware. The 8-GB laptop results cover selected workflows with
 32 GB RAM; 6/10-GB GPUs, 16 GB RAM and Linux CUDA generation remain unverified.
 
-### v2.6.0 (2026-10-04)
-
-- **Live generation previews:** looping Tiny VAE video is enabled by default in Studio, with Fast Frames, Clearer Frames and Off also available. Includes pause/resume, phone playback, selected-model support labels and still previews for supported image models. Saved preview choices are preserved. H3 previews use the predicted clean result during denoising. [Preview guide](docs/Generation-preview.md).
-- **Community H3 checkpoint imports:** compatible BF16/FP16, scaled FP8, INT8 ConvRot, W4A8 INT4 and GGUF checkpoints register native Frames and, when supported, References entries. Includes standard/Turbo/fused recipes, tensor-layout and SHA-256 verification, installed-weight reuse and Eros Max header-INT8 compatibility. [Import guide](docs/H3-checkpoint-import.md).
-- **DaSiWa checkpoint support (#167):** download compatible checkpoints through the Model Browser instead of built-in DaSiWa selections. Verified H3 Hybrid v3 imports retain standard/baked-Turbo recipes and paired Frames/References workflows. [Model guide and family limits](docs/DaSiWa-models.md).
-- **Singularity across video workflows:** experimental Frames and References entries support text, start/end/timed images, Control Video editing and ordered references, sharing the existing v1.3 checkpoint and recommended adapter. [Usage guide](docs/H3-Singularity.md).
-- **LongCat Avatar:** a dedicated Avatar workflow below References, anchor/voice and two-speaker controls, corrected multi-speaker/audio-window routing, native window defaults and lower peak activation memory use.
-- **Long source timelines:** Frames control videos/masks and H3 reference videos/soundtracks advance with each window. Auto duration follows timeline reference videos; character and voice samples remain reusable. [Studio controls](docs/Studio-controls.md#long-source-media-across-windows).
-- **Object and sound-effect references:** preserve a prop's design without treating it as a character, or reuse a short effect sample in each window to guide matching generated sound.
-- **Clearer duration planning:** Window keeps the selected count and updates total duration as Window Length changes, including experimental 30s H3 windows. Time keeps the total runtime; Auto follows the prompt or source. H3 guidance separates normalization speed estimates from GPU memory recommendations and marks the 14.4s recommended boundary.
-- **H3 performance (#152):** native RMSNorm through 75,000 ordinary packed rows, bounded normalization for larger workloads, and explicit overrides. DaSiWa and compatible imported Turbo checkpoints support the configured dense backend and optional Sol Engine without adding another accelerator.
-- **H3 prompt fidelity:** preserve eligible long locked action passages, repair failed camera cards with more precise feedback, bound semantic reviews, reduce camera-language/identity false positives, reject unclosed spoken quotes and preserve entrances in reference fallbacks.
-- **Download cancellation and quieter status (#156):** separate enable/download actions, Cancel and Retry controls, safe cleanup, change-waiting status and hidden-tab suspension with compatibility fallback.
-- **Gallery reliability:** thumbnail clicks stay with the intended asset while metadata loads, the thumbnail strip follows selection, action menus fit the viewport and video inputs display posters.
-- **Runtime fixes:** explicit LM Studio model-memory controls, NVIDIA compute utilization, clearer Windows startup failures, correct failure status for skipped generation tasks and guarded INT8 kernel retries. MMGP is pinned to 3.8.2.
-
-Use **Update** in Pinokio, restart Maestro and refresh the browser. See the
-[complete release notes](docs/RELEASE_NOTES_V2.6.0.md) and
-[validation scope](docs/VALIDATION_V2.6.0.md).
-
-### v2.5.0 (2026-09-28)
-
-**LoRA improvements, Qwen Image 2.1 tools, gallery playback and editing, and Windows 10 DLSS**
-
-Includes the v2.4.1 and v2.4.2 updates below.
-
-- **Readable LoRA names:** creator titles and editable display names across Studio, Director and My LoRAs, with version/variant labels and stable release/download dates. Original files and update tracking stay intact.
-- **LoRA-aware enhancement:** active adapters' guides and trigger words reach the prompt writer, including H3 Frames and References. Downloads save available creator guidance automatically without loading an LLM.
-- **Broader H3 LoRA support:** load compatible CivitAI adapters that use flattened module names, while retaining checks for incompatible or ambiguous weights.
-- **Gallery slideshow:** automatically advance after each video, choose 1–10 seconds per image, and transition with the same upward swipe. Viewer controls fade during playback and return when tapped.
-- **Sharper previews and easier uploads:** responsive video posters up to 1920 pixels, plus a fix for Frames image selections disappearing after the mobile photo picker closes.
-- **H3 window timing:** preserve multi-window timing from Enhance through Generate (#160).
-- **Use gallery audio:** send songs, soundtracks and voice samples directly to compatible inputs in the active sidebar, including Director, Studio references, Speech, Revoice and YuE2.
-- **Trim before using:** choose an audio or video excerpt with a waveform or filmstrip, draggable handles, exact times and quick 3/5/10-second selections. Preview or zoom into the range, or use the full clip. Originals stay unchanged.
-- **Krea Identity Edit:** Subject likeness, separate Scene likeness for two references, and Grounding resolution for RAW and Turbo. Settings persist per model and travel with queued jobs, presets and output settings.
-- **Krea reference fixes:** preserve native reference proportions before grounding, fit reference latents without stretching, and hide Turbo's ineffective guidance control while keeping RAW guidance adjustable.
-- **Qwen Image 2.1:** pose/depth/edge transfer, inpainting, LanPaint, outpainting, native **2K** presets, optional reference KV caching, and managed **Viggle Turbo** 4/5/6-step profiles. Updated prompt guidance, base settings and VAE tiling; fixed the inpainting-mode error on ordinary image generation.
-- **H3 and LTX performance:** automatic H3 INT8 ConvRot video VAE selection with INT8 transformers, plus optional Comfy Kitchen kernels on supported RTX 50 hardware with compatibility fallbacks.
-- **Windows 10 DLSS — Experimental:** optional 1x neural enhancement and 1.5x/1.724x/2x/3x upscaling for images and videos. Improved frame processing, audio preservation and worker cleanup. Requires a separate opt-in installation. DLSS Frame Generation is also available on supported Windows 10 systems after its separate installation and hardware/worker capability checks. [Setup guide](docs/DLSS5.md).
-- **Gallery ordering:** keep results in chronological order during generation, refresh and pagination, while retaining the selected item (#155).
-- **Media Info:** timestamps, measured resolution and file details, plus finishing method, scale, before/after resolution and frame rate, source and processing time when available.
-- **Upload cleanup:** delete uploaded media from the gallery with confirmation and protection for inputs used by active jobs.
-
-Use **Update** in Pinokio, restart Maestro and refresh the browser. Your existing projects, settings and media stay in place. Optional model assets download when first used; the Windows 10 DLSS backend requires explicit installation.
-
-[Full v2.5.0 release notes](docs/RELEASE_NOTES_V2.5.0.md) · [Validation and remaining limits](docs/VALIDATION_V2.5.0.md) · [Changelog](CHANGELOG.md)
-
-Included update details: [v2.4.2 release notes](docs/RELEASE_NOTES_V2.4.2.md) and [validation](docs/VALIDATION_V2.4.2.md); [v2.4.1 release notes](docs/RELEASE_NOTES_V2.4.1.md) and [validation](docs/VALIDATION_V2.4.1.md).
-
 ## Requirements
 
 | | Minimum | Recommended |
@@ -329,7 +344,7 @@ The first video is always the slow one: install is ~10–20 min, then the first 
 
 The install (without model downloads) typically takes **10–20 minutes** depending on internet speed. SAM 3.1 (used only for the experimental Inpaint feature) is **not installed by default** — install it on demand via Pinokio menu → "Install Inpaint Support (SAM 3.1)" if you want to use Inpaint.
 
-Maestro does **not** require a Maestro account or a Hugging Face account. Its default managed models download anonymously from public sources. If you intentionally use custom gated assets or want higher Hugging Face download limits, choose **Connect Hugging Face (Optional)** in the Pinokio launcher menu.
+Maestro's default managed models download anonymously from public sources. For gated models such as Ideogram 4.6 Dev FP8, grant access through Hugging Face and connect the same account in **Pinokio Settings → Logins → Hugging Face**. Maestro uses that sign-in when it downloads the model.
 
 Supported RTX 40- and 50-series cards use Maestro's standard Python 3.11, PyTorch 2.10, CUDA 13 H3 performance runtime. NVIDIA driver 580 or newer is required for that runtime. Existing installations migrate automatically through the normal **Update** action; RTX 40 migrations are created alongside the prior `app/env/` environment so a failed or interrupted upgrade can still launch the compatibility runtime. On Linux, Maestro installs tested prebuilt SageAttention and FlashAttention wheels rather than compiling them against the host CUDA toolkit; if either optional wheel is temporarily unavailable, the required Sol runtime still completes and uses Sol/SDPA fallback. Maestro prints a short runtime audit at startup. If it reports a missing H3 kernel after Update completes, use **Advanced → Repair H3 Performance Runtime** in the Pinokio menu.
 
@@ -473,6 +488,21 @@ present in your bug report.
 Include the last roughly 50 lines around the failure, plus your GPU, VRAM,
 operating system, mode, and model. Review the excerpt and redact personal
 information before sharing it.
+
+### Windows blocks Pinokio's shared Conda setup
+
+If Pinokio reports a failed `gdk-pixbuf` post-install step and Windows reports
+`gdk-pixbuf-query-loaders.exe` trying to load `gio-2.0-0.dll`, check Event
+Viewer under **Applications and Services Logs → Microsoft → Windows →
+CodeIntegrity → Operational**. Event 3077 with policy
+`VerifiedAndReputableDesktop` identifies a Smart App Control block in Pinokio's
+shared Miniforge runtime. Maestro's **Update** and **Reset** operate on its app
+environment, so this dependency needs a Pinokio or conda-forge fix.
+
+Keep Smart App Control enabled and include the Pinokio version, Conda package
+build and redacted CodeIntegrity event in your report.
+[Pinokio support](https://github.com/pinokiocomputer/pinokio/issues) ·
+[Maestro issue #264](https://github.com/Blizaine/Maestro/issues/264)
 
 ### Windows blocks Python before startup
 

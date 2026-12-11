@@ -1,4 +1,4 @@
-// Studio source-aspect regression for video models that support Auto ratio.
+// Studio source-aspect and model-specific image canvas regressions.
 // The generation API request is intercepted locally; no model/GPU job starts.
 // Run: node tests/ui/studio_explicit_aspect.cjs
 const assert = require('node:assert/strict');
@@ -62,9 +62,11 @@ const {chromium} = require(playwrightPath);
         import {useStore} from './src/stores/useStore';
         import {submitGeneration} from './src/api/client';
         import {AspectRatioGrid} from './src/components/Sidebar/AspectRatioGrid';
+        import {OutputFormatControls} from './src/components/Sidebar/OutputFormatControls';
+        const root = createRoot(document.getElementById('root'));
         window.store = useStore;
         window.sendGeneration = submitGeneration;
-        window.mount = () => createRoot(document.getElementById('root')).render(<AspectRatioGrid />);
+        window.mount = (formatControls = false) => root.render(formatControls ? <OutputFormatControls /> : <AspectRatioGrid />);
       `,
       resolveDir: ui,
       loader: 'tsx',
@@ -148,8 +150,46 @@ const {chromium} = require(playwrightPath);
     await page.waitForFunction(() => window.store.getState().params.resolution === '720x1280');
     assert.equal(submissions.length, 2);
     assert.equal(submissions[1].resolution, '720x1280', 'The intercepted Studio request sends fixed portrait dimensions.');
+
+    const ming = JSON.parse(fs.readFileSync(path.join(root, 'app/defaults/ming_image_0_2_design.json'), 'utf8')).model;
+    await page.evaluate(options => {
+      window.store.setState(state => ({
+        generationMode: 'image',
+        studioImageWorkflow: 'generate',
+        modelOptions: {...options, model_type: 'ming_image_0_2_design'},
+        resolutionPreset: '720p',
+        aspectRatio: '16:9',
+        params: {...state.params, model_type: 'ming_image_0_2_design', resolution: '1280x720'},
+      }));
+      window.mount(true);
+    }, ming);
+    await page.getByRole('button', {name: 'Resolution: 720p', exact: true}).click();
+    await page.getByRole('menuitemradio', {name: '720p', exact: true}).waitFor();
+    assert.equal(await page.getByRole('menuitemradio', {name: '1K', exact: true}).count(), 0);
+    const twoKPreset = page.getByRole('menuitemradio', {name: '2K', exact: true});
+    await twoKPreset.getByText('2560 × 1440', {exact: true}).waitFor();
+    await twoKPreset.click();
+    await page.getByRole('button', {name: 'Resolution: 2K', exact: true}).waitFor();
+    assert.equal(await page.evaluate(() => window.store.getState().params.resolution), '2560x1440');
+
+    const twoKCanvases = {
+      '1:1': '2048x2048', '9:16': '1440x2560', '4:3': '2432x1824',
+      '3:4': '1824x2432', '21:9': '3104x1344',
+    };
+    const aspectButton = page.getByRole('button', {name: /^Aspect ratio: /});
+    for (const [ratio, size] of Object.entries(twoKCanvases)) {
+      await aspectButton.click();
+      await page.getByRole('menuitemradio', {name: ratio, exact: true}).click();
+      assert.equal(await page.evaluate(() => window.store.getState().params.resolution), size);
+    }
+    await page.evaluate(() => window.sendGeneration(window.store.getState().params));
+    assert.equal(submissions.at(-1).resolution, '3104x1344');
+
+    await aspectButton.click();
+    await page.getByRole('menuitemradio', {name: 'Auto', exact: true}).click();
+    assert.equal(await page.evaluate(() => window.store.getState().params.resolution), 'auto_2k');
     assert.deepEqual(pageErrors, []);
-    console.log('Studio explicit aspect regression passed: source-aware Auto remains selected until a fixed 9:16 request is chosen and sent.');
+    console.log('Studio aspect regressions passed: source-aware video and Ming 2K canvases.');
   } finally {
     await browser.close();
   }

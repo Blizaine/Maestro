@@ -23,7 +23,7 @@ from .catalog import required_scope
 from .context import credential_context, principal_context
 from .http import scope_required
 from .jobs import SubmissionJournal
-from .state import process_alive
+from .state import backend_process_alive
 from .transfers import TransferStore
 
 
@@ -54,11 +54,11 @@ class BackendClient:
 
     def online(self) -> bool:
         backend = self.runtime.backend()
-        return bool(backend.get("ready") and process_alive(backend.get("pid")))
+        return bool(backend.get("ready") and backend_process_alive(backend))
 
     def target(self) -> str:
         record = self.runtime.backend()
-        if not record.get("ready") or not process_alive(record.get("pid")):
+        if not record.get("ready") or not backend_process_alive(record):
             raise BridgeError(503, "Maestro is stopped or not ready. Inspect workstation status before starting it.")
         return record["url"]
 
@@ -592,7 +592,8 @@ class BackendClient:
     async def idle_probe(self):
         """Conservative: missing or failed evidence never authorizes stopping."""
         if not self.online():
-            return {"idle": not process_alive(self.runtime.backend().get("pid")), "certain": not process_alive(self.runtime.backend().get("pid")), "reason": "Backend is stopped"}
+            stopped = not backend_process_alive(self.runtime.backend())
+            return {"idle": stopped, "certain": stopped, "reason": "Backend is stopped"}
         try:
             evidence = await self.request("GET", "/api/v1/agent-access/idle")
         except Exception:
