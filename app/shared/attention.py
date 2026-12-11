@@ -1,4 +1,5 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+from functools import lru_cache
 import torch
 from importlib.metadata import version
 from mmgp import offload
@@ -430,6 +431,10 @@ def get_override_attention_modes():
     modes = get_attention_modes()
     if get_sol_attention_status()["installed"]:
         modes.append("sol")
+    from importlib.util import find_spec
+
+    if find_spec("sparsegp") is not None:
+        modes.append("sol3")
     if get_sla_attention_status()["installed"]:
         modes.append("sla")
     if get_veda_attention_status()["installed"]:
@@ -441,6 +446,10 @@ def get_supported_override_attention_modes():
     modes = get_supported_attention_modes()
     if get_sol_attention_status()["supported"]:
         modes.append("sol")
+    from importlib.util import find_spec
+
+    if torch.cuda.is_available() and find_spec("sparsegp") is not None:
+        modes.append("sol3")
     if get_sla_attention_status()["supported"]:
         modes.append("sla")
     if get_veda_attention_status()["supported"]:
@@ -455,6 +464,24 @@ def get_default_attention_mode():
     return "sdpa"
 
 
+@lru_cache(maxsize=8)
+def _sage2_runtime_ready(device):
+    # Dense Sage2 uses a Triton kernel on SM86 and CUDA kernels on SM89/SM120.
+    # An import alone cannot tell us whether a legacy Triton can build its driver.
+    if device.type != "cuda" or _cuda_capability(device) != (8, 6):
+        return True
+    from triton.runtime import driver
+
+    try:
+        driver.active.get_current_device()
+    except RuntimeError as error:
+        if "failed to find c compiler" not in str(error).casefold():
+            raise
+        print("[Runtime] SageAttention 2 on SM86 needs a C compiler; using SDPA for dense attention.")
+        return False
+    return True
+
+
 def sage2_staged_settings(device, force_attention=None):
     """Return staged SageAttention settings when this call would use unmasked Sage2."""
 
@@ -465,9 +492,9 @@ def sage2_staged_settings(device, force_attention=None):
         if force_attention is not None
         else offload.shared_state.get("_attention")
     )
-    if attention_mode in {"sol", "sla", "veda", "auto"}:
+    if attention_mode in {"sol", "sol3", "sla", "veda", "auto"}:
         attention_mode = get_default_attention_mode()
-    if attention_mode not in {"sage2", "radial"}:
+    if attention_mode not in {"sage2", "radial"} or not _sage2_runtime_ready(device):
         return None
     return _sage2_staged_settings(device)
 
@@ -526,7 +553,7 @@ def pay_attention(
     # Sol is a MiniMax-H3 main-DiT override, not a general attention mode.
     # H3's short token-refiner calls and any fail-safe recovery come through
     # this shared function and should use the fastest supported dense backend.
-    if attn in {"sol", "sla", "veda", "auto"}:
+    if attn in {"sol", "sol3", "sla", "veda", "auto"}:
         attn = get_default_attention_mode()
 
     q,k,v = qkv_list
@@ -562,6 +589,8 @@ def pay_attention(
         from src.chipmunk.modules import SparseDiffMlp, SparseDiffAttn
         from src.chipmunk.util import LayerCounter, GLOBAL_CONFIG
     if attn == "radial": attn ="sage2"
+    if attn == "sage2" and not _sage2_runtime_ready(q.device):
+        attn = "sdpa"
 
     if b > 1 and k_lens != None and attn in ("sage2", "sage3", "sdpa"):
         assert attention_mask == None

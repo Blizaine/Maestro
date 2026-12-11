@@ -71,6 +71,85 @@ class MusicNarrativeTests(unittest.TestCase):
         )
         self.assertEqual(contract_for(source)["events"], [])
 
+    def test_hand_held_camera_description_does_not_create_a_handoff(self):
+        for camera_style in ("hand held", "hand-held", "handheld"):
+            with self.subTest(camera_style=camera_style):
+                source = (
+                    f"Real {camera_style} shaky camera footage of Alex and Riley singing karaoke. "
+                    "Alex hands the microphone to Riley."
+                )
+                events = contract_for(source)["events"]
+                self.assertEqual([event["text"] for event in events], ["hands the microphone to Riley"])
+
+    def test_art_style_section_stays_in_context_without_source_events(self):
+        source = (
+            "Art style:\n"
+            "Hand-drawn 2D seinen anime, realistic adult anatomy, detailed ink "
+            "linework, textured cel shading."
+        )
+        contract = contract_for(source)
+
+        self.assertEqual(contract["source"], source)
+        self.assertEqual(contract["events"], [])
+
+    def test_unlabeled_ascii_hyphenated_hand_drawn_style_is_not_an_event(self):
+        source = "Hand-drawn 2D anime, detailed ink linework."
+
+        contract = contract_for(source)
+
+        self.assertEqual(contract["source"], source)
+        self.assertEqual(contract["events"], [])
+
+    def test_walking_cane_descriptions_are_static_but_walking_is_an_action(self):
+        static_descriptions = (
+            "Drake: brown hair, wooden walking cane and DRAKE patch.",
+            "Drake holds his wooden walking cane naturally.",
+        )
+        for source in static_descriptions:
+            with self.subTest(source=source):
+                self.assertEqual(contract_for(source)["events"], [])
+
+        walking = contract_for("Drake is walking across the room.")["events"]
+        self.assertEqual([event["text"] for event in walking], ["walking across the room"])
+        self.assertIn("drake", walking[0]["actor_aliases"])
+
+    def test_style_and_character_context_do_not_hide_story_events(self):
+        source = (
+            "Art style:\n"
+            "Hand-drawn 2D seinen anime, realistic adult anatomy, detailed ink linework.\n"
+            "Story:\n"
+            "Drake: brown hair, wooden walking cane and DRAKE patch.\n"
+            "Drake holds his wooden walking cane naturally.\n"
+            "Drake opens a notebook.\n"
+            "Ari walks along the shoreline.\n"
+            "Mira hands Drake a map, then draws a portrait."
+        )
+        contract = contract_for(source)
+
+        self.assertEqual(contract["source"], source)
+        self.assertEqual([event["text"] for event in contract["events"]], [
+            "opens a notebook",
+            "walks along the shoreline",
+            "hands Drake a map",
+            "draws a portrait",
+        ])
+        self.assertIn("drake", contract["events"][0]["actor_aliases"])
+
+    def test_hand_drawn_style_does_not_hide_general_prose_actions(self):
+        source = (
+            "Ari walks along the shoreline.\n"
+            "Art style:\n"
+            "Hand-drawn 2D anime, detailed ink linework.\n\n"
+            "Drake opens a notebook."
+        )
+        contract = contract_for(source)
+
+        self.assertEqual(contract["source"], source)
+        self.assertEqual([event["text"] for event in contract["events"]], [
+            "walks along the shoreline",
+            "opens a notebook",
+        ])
+
     def test_sailor_description_extracts_only_climb_and_sailing_actions(self):
         source = (
             "A cinematic coastal folk music video. Ari, an adult sailor in a navy "
@@ -152,7 +231,7 @@ class MusicNarrativeTests(unittest.TestCase):
             "moves, then finishes in the same pose so the clip loops smoothly."
         )
         contract = contract_for(source)
-        self.assertEqual(contract["revision"], 5)
+        self.assertEqual(contract["revision"], 7)
         self.assertEqual(contract["source"], source)
         self.assertIn("spins, footwork and floor moves", contract["source"])
         self.assertEqual(contract["events"], [])
@@ -174,7 +253,7 @@ class MusicNarrativeTests(unittest.TestCase):
         contract = contract_for(source)
         events = contract["events"]
 
-        self.assertEqual(contract["revision"], 5)
+        self.assertEqual(contract["revision"], 7)
         self.assertEqual([event["text"] for event in events], [
             "boards a small boat", "sails across the bay",
         ])

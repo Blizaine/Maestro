@@ -14,6 +14,7 @@ export const MODEL_VISIBILITY_GROUPS = [
   { scope: 'video:recast', label: 'Video · Recast' },
   { scope: 'video:inpaint', label: 'Video · Inpaint' },
   { scope: 'image:generate', label: 'Image · Generate' },
+  { scope: 'image:image_edit', label: 'Image · Edit' },
   { scope: 'image:inpaint', label: 'Image · Inpaint' },
   { scope: 'image:outpaint', label: 'Image · Outpaint' },
   { scope: 'audio:speech', label: 'Audio · Speech' },
@@ -64,7 +65,8 @@ export function getModelVisibilityScope(state: {
   editSubMode?: EditSubMode
 }): ModelVisibilityScope {
   if (state.generationMode === 'image') {
-    return state.studioImageWorkflow === 'inpaint' ? 'image:inpaint'
+    return state.studioImageWorkflow === 'image_edit' ? 'image:image_edit'
+      : state.studioImageWorkflow === 'inpaint' ? 'image:inpaint'
       : state.studioImageWorkflow === 'outpaint' ? 'image:outpaint' : 'image:generate'
   }
   if (state.generationMode === 'audio') {

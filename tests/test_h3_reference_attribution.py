@@ -234,6 +234,44 @@ class H3ReferenceAttributionTests(unittest.TestCase):
         with self.assertRaisesRegex(H3SpeakerBindingError, "ambiguous"):
             align_ref2va_voice_reference_order(ambiguous, ambiguous_refs)
 
+    def test_explicit_subject_identity_ignores_other_names_in_its_description(self):
+        references = [
+            character_image("Alice", "alice"),
+            character_image("Bob", "bob"),
+        ]
+        prompt = (
+            "subject_definitions: <Subject 1> is Bob: Alice's friend from the harbor.\n"
+            "detailed_description: <Subject 1> Bob says <d>Hello.</d>"
+        )
+
+        aligned, _items, maps = align_ref2va_voice_reference_order(prompt, references)
+
+        self.assertEqual(maps["Subject"], {1: 2})
+        self.assertIn("<Subject 2> is Bob:", aligned)
+        self.assertIn("<Subject 2> Bob says", aligned)
+        self.assertNotIn("<Subject 1>", aligned)
+
+    def test_explicit_subject_identity_keeps_alias_collisions_ambiguous(self):
+        ambiguous_refs = [
+            character_image("Bob", "bob-one"),
+            character_image("Bob", "bob-two"),
+            character_image("Alice", "alice"),
+        ]
+        ambiguous = (
+            "subject_definitions: <Subject 1> is Bob: Alice's friend.\n"
+            "detailed_description: Bob arrives."
+        )
+        with self.assertRaisesRegex(H3SpeakerBindingError, "ambiguous"):
+            align_ref2va_voice_reference_order(ambiguous, ambiguous_refs)
+
+        # Explicit media evidence may still disambiguate the colliding name.
+        disambiguated = ambiguous.replace(": Alice", " from <Picture 2>: Alice")
+        aligned, _items, maps = align_ref2va_voice_reference_order(
+            disambiguated, ambiguous_refs,
+        )
+        self.assertEqual(maps["Subject"], {1: 2})
+        self.assertIn("<Subject 2> is Bob from <Picture 2>", aligned)
+
     def test_wrong_name_same_number_is_rejected_without_explicit_definitions(self):
         references = [
             character_image("Rhea", "rhea"),

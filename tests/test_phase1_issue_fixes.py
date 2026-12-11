@@ -2262,12 +2262,11 @@ class TestOutpaintShotAwarePlanning(unittest.TestCase):
                     return 15
                 return 25
 
+            from services.video_encoding import get_video_encoding
+
             fake_wgp = types.SimpleNamespace(
                 server_config={"video_output_codec": "libx265_8", "video_container": "mp4"},
-                get_video_encoding=_load_functions(
-                    os.path.join(_ROOT, "app", "services", "video_encoding.py"),
-                    ("get_imageio_codec_params", "get_video_encoding"),
-                )["get_video_encoding"],
+                get_video_encoding=get_video_encoding,
                 get_available_filename=lambda directory, name: os.path.join(
                     directory,
                     name,

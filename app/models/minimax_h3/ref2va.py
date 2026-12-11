@@ -20,6 +20,8 @@ import torch
 from PIL import Image, ImageOps
 from .speakers import (
     H3SpeakerBindingError,
+    Ref2VASpeakerAliases,
+    build_ref2va_speaker_aliases,
     is_h3_spoken_quote,
     is_h3_production_label,
     _REF2VA_CLIP_HEADING_RE,
@@ -286,13 +288,15 @@ def _build_ref2va_character_bindings(items: list[dict]):
 
     Saved-character media may be interleaved (or contain both an image and a
     video), but one library character must always remain one Subject.  The
-    returned alias table contains only unambiguous names.
+    role table pairs media by exact labels. The speech table additionally
+    recognizes first names and tracks ambiguous cues.
     """
 
     key_subjects: dict[str, int] = {}
     reference_subjects: dict[int, int] = {}
     character_subjects: dict[str, int] = {}
     alias_candidates: dict[str, set[int]] = {}
+    visual_names: list[tuple[int, str]] = []
     group_owners = {
         item["_h3_visual_group"]: str(item["library_character_id"]).strip()
         for item in items
@@ -325,6 +329,7 @@ def _build_ref2va_character_bindings(items: list[dict]):
             character_subjects[library_id] = subject
         for alias in aliases:
             alias_candidates.setdefault(alias, set()).add(subject)
+        visual_names.append((subject, str(item.get("character_name") or item.get("role") or "")))
 
     # Audio references often appear before their paired visual reference.
     # Register their names after all visual subjects have been allocated.
@@ -343,12 +348,12 @@ def _build_ref2va_character_bindings(items: list[dict]):
             for alias in _ref2va_alias_values(item):
                 alias_candidates.setdefault(alias, set()).add(mapped_subject)
 
-    speaker_aliases = {
+    role_subjects = {
         alias: next(iter(subjects))
         for alias, subjects in alias_candidates.items()
         if len(subjects) == 1
     }
-    role_subjects = dict(speaker_aliases)
+    speaker_aliases = build_ref2va_speaker_aliases(visual_names, alias_candidates)
     return (
         reference_subjects,
         character_subjects,
@@ -480,7 +485,7 @@ def canonicalize_ref2va_reference_order(
 
 def _ref2va_dialogue_subject_order(
     text: str,
-    speaker_aliases: dict[str, int],
+    speaker_aliases: Ref2VASpeakerAliases,
     character_subject_count: int,
 ) -> list[int]:
     """Resolve target speakers in first-vocal-event order.
@@ -791,6 +796,49 @@ def _ref2va_identity_alias_targets(source: str, aliases: dict[str, set[int | Non
     return targets
 
 
+def _ref2va_subject_identity_alias_targets(
+    clause: str,
+    aliases: dict[str, set[int | None]],
+) -> tuple[bool, set[int | None]]:
+    """Resolve the name immediately following an explicit ``Subject is`` cue.
+
+    Descriptive prose after the declared name may mention other saved
+    characters. Those incidental names must not compete with the identity the
+    definition assigns to the subject. When aliases share the same explicit
+    name, retain all candidates so the normal ambiguity checks still apply.
+    """
+
+    declaration = re.match(
+        r"^\s*<Subject\s+\d+>\s+is\s+",
+        str(clause or ""),
+        re.IGNORECASE,
+    )
+    if declaration is None:
+        return False, set()
+
+    identity = str(clause or "")[declaration.end():]
+    matches: list[tuple[int, set[int | None]]] = []
+    for alias, candidates in aliases.items():
+        if not alias or is_h3_production_label(alias):
+            continue
+        alias_pattern = r"[\s_-]*".join(re.escape(char) for char in alias)
+        match = re.match(rf"{alias_pattern}(?!\w)", identity, re.IGNORECASE)
+        if match:
+            matches.append((match.end(), candidates))
+
+    if not matches:
+        return True, set()
+    # Prefer the longest name at the declared identity position (e.g. "Bob
+    # Smith" over the alias "Bob"), while retaining every target for an
+    # exact alias collision.
+    longest = max(end for end, _targets in matches)
+    targets: set[int | None] = set()
+    for end, candidates in matches:
+        if end == longest:
+            targets.update(candidates)
+    return True, targets
+
+
 def _ref2va_subject_definition_end(source: str, start: int, limit: int) -> int:
     """Find a declaration boundary without splitting common name titles."""
 
@@ -906,7 +954,11 @@ def _ref2va_subject_definition_bindings(
                 )
             media_targets.add(targets[ordinal])
 
-        name_targets = _ref2va_identity_alias_targets(clause, aliases)
+        explicit_identity, name_targets = _ref2va_subject_identity_alias_targets(
+            clause, aliases,
+        )
+        if not explicit_identity:
+            name_targets = _ref2va_identity_alias_targets(clause, aliases)
         if len(media_targets) > 1:
             raise H3SpeakerBindingError(
                 "MiniMax H3 reference binding conflict: "
@@ -1021,7 +1073,7 @@ def _ref2va_reconcile_voice_audio_labels(
 
 def _validate_ref2va_named_subject_cues(
     prompt: str,
-    speaker_aliases: dict[str, int],
+    speaker_aliases: Ref2VASpeakerAliases,
     character_subject_count: int,
 ) -> None:
     """Reject a dialogue name that conflicts with its explicit Subject cue."""
@@ -1058,7 +1110,7 @@ def _validate_ref2va_named_subject_cues(
                 owner_subjects = {
                     speaker_aliases[alias]
                     for alias in _ref2va_alias_values({"character_name": owner})
-                    if alias in speaker_aliases
+                    if speaker_aliases.get(alias) is not None
                 }
                 if len(owner_subjects) == 1:
                     owner_subject = next(iter(owner_subjects))
@@ -1154,7 +1206,7 @@ def _ref2va_event_speaker_marker(
 
 def _canonicalize_ref2va_tagged_dialogue(
     text: str,
-    speaker_aliases: dict[str, int],
+    speaker_aliases: Ref2VASpeakerAliases,
     character_subject_count: int,
     audio_by_subject: dict[int, int] | None = None,
 ) -> str:

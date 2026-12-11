@@ -243,7 +243,7 @@ class TestDownloadState(unittest.TestCase):
             self.tree, self.source, "_run_civitai_download",
         )
         self.assertIn("os.path.basename", civitai_worker)
-        self.assertIn("_is_safe_path_component(remote_filename)", civitai_worker)
+        self.assertIn("_is_safe_path_component(candidate)", civitai_worker)
 
     def test_checkpoint_import_is_fail_closed_before_atomic_publish(self):
         endpoint = _source_segment(
@@ -581,21 +581,32 @@ class TestDownloadState(unittest.TestCase):
         hf_source = ast.get_source_segment(self.source, hf_worker)
         self.assertIsNotNone(hf_source)
 
-        for provider_source in (civitai, hf_source):
-            self.assertIn("uuid.uuid4().hex", provider_source)
-            self.assertIn(".part", provider_source)
-            self.assertIn("_response_content_length", provider_source)
-            self.assertIn("os.replace(partial_path, save_path)", provider_source)
-            reserve_at = provider_source.index("_reserve_download_target")
-            open_at = provider_source.index('open(partial_path, "wb")')
-            size_check_at = provider_source.index("_require_complete_download")
-            replace_at = provider_source.index(
-                "os.replace(partial_path, save_path)",
-            )
-            release_at = provider_source.index("_release_download_target")
-            self.assertLess(reserve_at, open_at)
-            self.assertLess(size_check_at, replace_at)
-            self.assertGreater(release_at, replace_at)
+        self.assertIn("uuid.uuid4().hex", hf_source)
+        self.assertIn(".part", hf_source)
+        self.assertIn("_response_content_length", hf_source)
+        self.assertIn("os.replace(partial_path, save_path)", hf_source)
+        hf_reserve_at = hf_source.index("_reserve_download_target")
+        hf_open_at = hf_source.index('open(partial_path, "wb")')
+        hf_size_check_at = hf_source.index("_require_complete_download")
+        hf_replace_at = hf_source.index("os.replace(partial_path, save_path)")
+        hf_release_at = hf_source.index("_release_download_target")
+        self.assertLess(hf_reserve_at, hf_open_at)
+        self.assertLess(hf_size_check_at, hf_replace_at)
+        self.assertGreater(hf_release_at, hf_replace_at)
+
+        self.assertIn("civitai_resume_paths", civitai)
+        self.assertIn("download_resumable_civitai", civitai)
+        self.assertIn("_reserve_download_target", civitai)
+        self.assertIn("_require_complete_download", civitai)
+        self.assertIn("os.replace(partial_path, save_path)", civitai)
+        self.assertLess(
+            civitai.index("reserved_target = _reserve_download_target"),
+            civitai.index("partial_path = download_resumable_civitai("),
+        )
+        self.assertLess(
+            civitai.index("_require_complete_download"),
+            civitai.index("os.replace(partial_path, save_path)"),
+        )
 
         self.assertIn("os.remove(cleanup_path)", civitai)
         self.assertNotIn("ZIP extraction failed", civitai)

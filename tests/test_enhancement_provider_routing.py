@@ -1,6 +1,7 @@
 """Enhancement overrides keep the queued/configured provider and credentials."""
 import ast
 import asyncio
+import os
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -23,7 +24,7 @@ class TestEnhancementProviderRouting(unittest.TestCase):
         path = Path(__file__).resolve().parents[1] / "app/launch.py"
         nodes = [n for n in ast.parse(path.read_text(encoding="utf-8")).body
                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-                 and n.name in {"_ensure_llm_loaded", "_llm_enhance_prompt_payload", "_active_lora_hint"}]
+                 and n.name in {"_ensure_llm_loaded", "_llm_enhance_prompt_payload", "_active_lora_hint", "_enhance_with_wangp"}]
         for node in nodes:
             node.decorator_list = []
         cls.code = compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec")
@@ -108,15 +109,55 @@ class TestEnhancementProviderRouting(unittest.TestCase):
         }))
         self.assertEqual(result['enhanced'], 'Legacy draft')
         legacy.assert_awaited_once()
+        self.assertEqual(legacy.call_args.kwargs["model_type"], "flux2_klein_9b")
         loader.assert_not_called()
 
+    def test_wangp_writer_gets_the_same_native_reference_guide(self):
+        from services.enhance_guides import get_enhance_guide
+
+        runtime = SimpleNamespace(
+            enhancer_offloadobj=Mock(),
+            prompt_enhancer_image_caption_model=None,
+            prompt_enhancer_image_caption_processor=None,
+            prompt_enhancer_llm_model=object(),
+            prompt_enhancer_llm_tokenizer=None,
+            server_config={},
+        )
+        namespace = {"wgp": runtime, "asyncio": asyncio, "os": os}
+        exec(self.code, namespace)
+        writer = Mock(return_value=["Preserve the woodcut and make the sky deeper blue."])
+        prompt_utils = SimpleNamespace(
+            generate_cinematic_prompt=writer,
+            T2V_CINEMATIC_PROMPT="", T2I_VISUAL_PROMPT="", IT2V_CINEMATIC_PROMPT="", IT2I_VISUAL_PROMPT="",
+        )
+        reference_image = object()
+        with patch.dict(sys.modules, {
+            "PIL": SimpleNamespace(Image=SimpleNamespace(open=Mock(return_value=reference_image))),
+            "mmgp": SimpleNamespace(offload=None),
+            "shared.prompt_enhancer.prompt_enhance_utils": prompt_utils,
+        }):
+            result = asyncio.run(namespace["_enhance_with_wangp"](
+                "Make the sky deeper blue.", "image", 1, model_type="flux2_klein_9b",
+                image_paths=[__file__], reference_context="The reference supplies the composition.",
+            ))
+        assert "FLUX.2 KLEIN 9B IMAGE-EDIT PROMPT GUIDE" in writer.call_args.kwargs["prompt_enhancer_instructions"]
+        assert get_enhance_guide("flux2_klein_9b", "image", has_images=True) in writer.call_args.kwargs["prompt_enhancer_instructions"]
+        assert "The reference supplies the composition." in writer.call_args.args[4][0]
+        assert writer.call_args.args[5] == [reference_image]
+        assert result["enhanced"] == "Preserve the woodcut and make the sky deeper blue."
+
     def test_override_keeps_each_remote_provider_and_its_key(self):
+        from services import llm_service
+
         for provider in ("remote", "openai", "anthropic"):
             with self.subTest(provider=provider):
                 config = {"llm_provider": provider, "llm_model_id": "director-model",
                           "llm_remote_url": "http://localhost:1234/v1", "llm_device": "cpu"}
                 loader = Mock()
-                service = SimpleNamespace(load_model=loader, provider_api_key=lambda p, s: f"key-for-{p}")
+                service = SimpleNamespace(
+                    load_model=loader, provider_api_key=lambda p, s: f"key-for-{p}",
+                    provider_base_url=llm_service.provider_base_url,
+                )
                 package = ModuleType("services")
                 package.llm_service = service
                 namespace = {"wgp": SimpleNamespace(server_config={"services": config}),
@@ -125,13 +166,20 @@ class TestEnhancementProviderRouting(unittest.TestCase):
                 exec(self.code, namespace)
                 with patch.dict(sys.modules, {"services": package}):
                     namespace["_ensure_llm_loaded"](model_id="writer:27b", device="cuda")
+                url = "" if provider == "anthropic" else config["llm_remote_url"]
                 loader.assert_called_once_with(model_id="writer:27b", device="cuda", provider=provider,
-                                               remote_url=config["llm_remote_url"], api_key=f"key-for-{provider}",
+                                               remote_url=url, api_key=f"key-for-{provider}",
                                                mtp_acceleration=False)
 
     def test_queue_snapshot_and_local_defaults_are_respected(self):
+        from services import llm_service
+
         loader = Mock()
-        service = SimpleNamespace(load_model=loader, provider_api_key=lambda p, s: "")
+        service = SimpleNamespace(
+            load_model=loader, provider_api_key=lambda p, s: "",
+            provider_model_id=llm_service.provider_model_id,
+            provider_base_url=llm_service.provider_base_url,
+        )
         package = ModuleType("services")
         package.llm_service = service
         snapshot = {"llm_model_id": "queued-local-model", "llm_device": "cpu", "llm_provider": "local"}
@@ -169,8 +217,9 @@ class TestEnhancementProviderRouting(unittest.TestCase):
                             "prompt": "Describe a rainy street", "mode": "image", "model_type": "image-model",
                         }))
                 lookup.assert_not_called()
+                url = "" if provider == "anthropic" else config["llm_remote_url"]
                 loader.assert_called_once_with(model_id="remote-writer", device="cpu", provider=provider,
-                                               remote_url=config["llm_remote_url"], api_key=f"{provider}-key",
+                                               remote_url=url, api_key=f"{provider}-key",
                                                mtp_acceleration=False)
 
 

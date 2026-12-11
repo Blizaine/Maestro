@@ -73,10 +73,14 @@ class DownloadCancellationTests(unittest.TestCase):
             target = Path(directory) / "checkpoint.safetensors"
             target.write_bytes(b"existing completed checkpoint")
             response = FakeResponse(content)
+            def cancel_after_bytes(_block_num, downloaded, _total):
+                if downloaded > 0:
+                    control.request_cancel()
+
             with patch("requests.get", return_value=response), dc.download_scope(control):
                 with self.assertRaises(dc.DownloadCancelled):
                     download_named_checkpoint(source_for(content), target,
-                        progress_hook=lambda *_: control.request_cancel())
+                        progress_hook=cancel_after_bytes)
             control.finish("failed")
             self.assertEqual(target.read_bytes(), b"existing completed checkpoint")
             self.assertEqual(list(Path(directory).iterdir()), [target])

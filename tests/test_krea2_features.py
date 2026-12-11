@@ -307,20 +307,22 @@ class TestKrea2LoraCompatibility(unittest.TestCase):
 
 class TestKrea2LoraBrowser(unittest.TestCase):
     def test_civitai_and_huggingface_routes_target_krea_directory(self):
-        civit_map = _literal_assignment(_LAUNCH_PATH, "CIVIT_TO_LOCAL_ARCH")
+        from app.services.civitai_catalog import adapter_architectures, model_filters
+        from app.services.checkpoint_compatibility import checkpoint_targets_for_base
+
         hf_map = _literal_assignment(_LAUNCH_PATH, "HF_BASE_TO_LOCAL_DIR")
-        filters = _literal_assignment(_LAUNCH_PATH, "CIVITAI_MODEL_FILTERS")
-        self.assertEqual(civit_map["Krea 2"], "krea2")
-        self.assertEqual(civit_map["Krea 2 Turbo"], "krea2")
+        filters = model_filters(checkpoint_targets_for_base)
+        self.assertEqual(adapter_architectures("Krea 2"), ("krea2_raw",))
+        self.assertEqual(adapter_architectures("Krea 2 Turbo"), ("krea2_turbo",))
         self.assertEqual(hf_map["krea/Krea-2-Raw"], "krea2")
         self.assertEqual(hf_map["krea/Krea-2-Turbo"], "krea2")
         self.assertIn(
             {"label": "Krea 2", "civitai_base": "Krea 2,Krea 2 Turbo", "default_dir": "krea2"},
-            filters,
+            [{key: item[key] for key in ("label", "civitai_base", "default_dir")} for item in filters],
         )
         self.assertIn(
             {"label": "Krea 2 Turbo", "civitai_base": "Krea 2 Turbo", "default_dir": "krea2"},
-            filters,
+            [{key: item[key] for key in ("label", "civitai_base", "default_dir")} for item in filters],
         )
 
     def test_owned_lora_filter_and_reference_limit_are_wired_to_ui(self):

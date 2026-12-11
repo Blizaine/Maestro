@@ -323,13 +323,13 @@ class TestMiniMaxH3AssetSharing(unittest.TestCase):
             "text_encoder_filename = get_compatible_local_model_filename(",
             source,
         )
-        self.assertIn(
-            "_local = get_compatible_local_model_filename(\n"
-            "                    _primary_filename,\n"
-            "                    model_type,\n"
-            "                    file_type=0,\n"
-            "                )",
+        self.assertRegex(
             source,
+            r"_local = get_compatible_local_model_filename\(\n"
+            r"[ \t]+_primary_filename,\n"
+            r"[ \t]+model_type,\n"
+            r"[ \t]+file_type=0,\n"
+            r"[ \t]+\)",
         )
 
         launch_source = _LAUNCH_PATH.read_text(encoding="utf-8")

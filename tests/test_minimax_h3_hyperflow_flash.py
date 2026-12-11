@@ -379,6 +379,24 @@ class TestHyperFlowFlashCatalog(unittest.TestCase):
         cls.phase2_lora_schedule = staticmethod(phase2_lora_schedule)
         cls.normalize_turbo = staticmethod(normalize_minimax_h3_turbo_request)
 
+    def test_studio_and_restored_settings_use_the_checkpoint_schedule(self):
+        for workflow in ("minimax_h3", "minimax_h3_ref2va"):
+            definition = self.handler.query_model_def(workflow, {"minimax_h3_hyperflow_flash": True})
+            for requested, expected in ((None, 6), (4, 4), ("8", 8), (50, 6)):
+                with self.subTest(workflow=workflow, requested=requested):
+                    settings = {
+                        "num_inference_steps": requested, "sample_solver": "res",
+                        "guidance_scale": 5, "flow_shift": 7, "audio_flow_shift": 5,
+                        "video_length": 124, "sliding_window_size": 124,
+                    }
+                    self.handler.fix_settings(workflow, 3.0, definition, settings)
+                    self.assertEqual(settings["num_inference_steps"], expected)
+                    self.assertEqual(settings["sample_solver"], "euler")
+                    self.assertEqual(
+                        (settings["guidance_scale"], settings["flow_shift"], settings["audio_flow_shift"]),
+                        (1.0, 12.0, 3.0),
+                    )
+
     def test_frames_and_references_publish_distinct_experimental_catalog_entries(self):
         expected = {
             "minimax_h3": "minimax_h3_hyperflow_fl2va.json",

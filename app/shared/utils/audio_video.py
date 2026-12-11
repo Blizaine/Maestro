@@ -15,7 +15,7 @@ import os.path as osp
 import json
 import numpy as np
 import soundfile as sf
-from services.video_encoding import get_imageio_codec_params
+from services.video_encoding import NVIDIA_VIDEO_ENCODERS, get_imageio_codec_params
 
 def rand_name(length=8, suffix=''):
     name = binascii.b2a_hex(os.urandom(length)).decode('utf-8')
@@ -569,9 +569,15 @@ def save_video(tensor,
     # Process and save
     error = None
     for _ in range(retry):
+        using_nvenc = codec_params.get("codec") in NVIDIA_VIDEO_ENCODERS
+        staging = tempfile.TemporaryDirectory(
+            prefix=".maestro-encoding-", dir=osp.dirname(cache_file) or ".",
+            ignore_cleanup_errors=True,
+        )
+        staged_file = osp.join(staging.name, "video" + suffix)
         try:
             # Write video (silence ffmpeg logs)
-            writer = imageio.get_writer(cache_file, fps=fps, ffmpeg_log_level='error', **codec_params)
+            writer = imageio.get_writer(staged_file, fps=fps, ffmpeg_log_level='error', **codec_params)
             try:
                 if torch.is_tensor(tensor):
                     # Stream frames to avoid materializing the full video on CPU.
@@ -629,11 +635,20 @@ def save_video(tensor,
             finally:
                 writer.close()
 
+            if not osp.isfile(staged_file) or osp.getsize(staged_file) == 0:
+                raise OSError("FFmpeg did not write a video.")
+            _atomic_rename_with_retry(staged_file, cache_file)
             return cache_file
 
         except Exception as e:
             error = e
             print(f"error saving {save_file}: {e}")
+            if using_nvenc:
+                fallback_codec, _ = NVIDIA_VIDEO_ENCODERS[codec_type]
+                codec_params = _get_codec_params(fallback_codec, container)
+        finally:
+            staging.cleanup()
+    raise RuntimeError(f"Could not save video: {error or 'no encoding attempts configured'}") from error
 
 
 def _get_codec_params(codec_type, container):

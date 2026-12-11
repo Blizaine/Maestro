@@ -11,6 +11,7 @@ from .sparse_backend_config import (
     SPARSE_BACKEND_AUTO as _AUTO_BACKEND,
     SPARSE_BACKEND_LABELS as _BACKEND_LABELS,
     SPARSE_BACKEND_SPARGE as _SPARGE_BACKEND,
+    SPARSE_BACKEND_SPARSEGP as _SPARSEGP_BACKEND,
     SPARSE_BACKEND_TRITON_SPARSE as _TRITON_SPARSE_BACKEND,
     normalize_sparse_backend,
 )
@@ -29,6 +30,7 @@ _BACKEND_DEPENDENCIES = {
     _TRITON_SPARSE_BACKEND: (("triton", "Triton"),),
 }
 _BUNDLED_SPARSE_BACKEND_NAME = "bundled Triton Sparse Attention"
+_SPARSEGP_NAME = "SparseGP Sparge attention"
 _ARCH_KERNELS = {
     "sm80": ("SM80_ENABLED", "spas_sage_attn.sm80_compile", "spas_sage_attn._qattn_sm80"),
     "sm86": ("SM80_ENABLED", "spas_sage_attn.sm80_compile", "spas_sage_attn._qattn_sm80"),
@@ -149,12 +151,23 @@ def _arch_kernel_error(module, arch: str | None) -> str | None:
     return _arch_kernel_load_message(arch, compile_module_name, None)
 
 
+def _initialize_triton_driver() -> None:
+    from triton.runtime import driver
+
+    driver.active.get_current_device()
+
+
 def _load_triton_sparse_backend() -> tuple[Callable | None, str | None, str | None]:
     try:
         from .sparse_sage.core import sparse_sageattn
     except Exception as exc:
         _print_import_error("postprocessing.flashvsr.sparse_sage.core", exc)
         return None, None, _dependency_import_message(_BUNDLED_SPARSE_BACKEND_NAME, "postprocessing.flashvsr.sparse_sage.core", exc)
+    try:
+        _initialize_triton_driver()
+    except Exception as error:
+        _print_import_error("triton.runtime.driver", error)
+        return None, None, f"{_REQUIREMENTS_MESSAGE} Triton could not initialize its GPU driver: {error}"
 
     def bundled_sparse_sage(qkv_list: list[torch.Tensor], mask_id: torch.Tensor | list[torch.Tensor], recycle_q: bool = False) -> torch.Tensor:
         mask_id = _int8_mask(mask_id)
@@ -186,6 +199,23 @@ def _backend_requirement_status(backend: str) -> tuple[Callable | None, str | No
 
 def _sparse_attention_requirement_status(backend: object | None = None) -> tuple[Callable | None, str | None, str | None]:
     backend = _selected_sparse_backend(backend)
+    if backend == _SPARSEGP_BACKEND:
+        try:
+            from sparsegp import backend_for, block_sparse_sage2_attn_cuda
+
+            device = torch.device("cuda", torch.cuda.current_device())
+            implementation = backend_for(device)
+            if implementation is None:
+                raise RuntimeError("No compatible SparseGP kernel for this device")
+            if implementation == "triton":
+                _initialize_triton_driver()
+        except (ImportError, OSError, RuntimeError, AssertionError, ValueError) as error:
+            key = f"sparsegp:{type(error).__name__}:{error}"
+            if key not in _PRINTED_AUTO_FALLBACKS:
+                _PRINTED_AUTO_FALLBACKS.add(key)
+                print(f"[FlashVSR] SparseGP unavailable ({error}); using Auto.")
+            return _sparse_attention_requirement_status(_AUTO_BACKEND)
+        return block_sparse_sage2_attn_cuda, _SPARSEGP_NAME, None
     if backend != _AUTO_BACKEND:
         return _backend_requirement_status(backend)
 

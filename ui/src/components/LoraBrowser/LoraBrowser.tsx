@@ -6,7 +6,7 @@ import { formatBytes } from '../../lib/format'
 import { formatResolvedLoraDate, parseLoraDate, resolveLoraDate } from '../../lib/loraDates'
 import { resolveLoraImportDirectory, suggestLoraImportDirectory } from '../../lib/loraImport'
 import { defaultLoraDisplayName, getLoraSecondaryLabel, LORA_DISPLAY_NAME_CHANGED_EVENT, type LoraDisplayNameMap } from '../../lib/loraDisplayNames'
-import type { CivitAIModelFilter, InstalledLora } from '../../api/client'
+import type { CivitAIModelContext, CivitAIModelFilter, InstalledLora } from '../../api/client'
 import { LoraDisplayNameEditor } from '../SettingsDrawer/LoraDisplayNameEditor'
 import { ModelCard } from './ModelCard'
 import { ModelDetail } from './ModelDetail'
@@ -22,6 +22,8 @@ const SORT_OPTIONS = [
   { value: 'Newest', label: 'Newest' },
   { value: 'Most Liked', label: 'Most Liked' },
 ]
+
+const COMPATIBLE_BASE_FILTER = '__compatible__'
 
 const PERIOD_OPTIONS = [
   { value: 'AllTime', label: 'All Time' },
@@ -42,6 +44,7 @@ function installedLoraKey(lora: Pick<InstalledLora, 'directory' | 'filename'>): 
 export function LoraBrowser() {
   const open = useStore(s => s.loraBrowserOpen)
   const setOpen = useStore(s => s.setLoraBrowserOpen)
+  const browserModel = useStore(s => s.loraBrowserArch ?? s.params.model_type)
   const results = useStore(s => s.civitSearchResults)
   const cursor = useStore(s => s.civitSearchCursor)
   const loading = useStore(s => s.civitSearchLoading)
@@ -70,6 +73,7 @@ export function LoraBrowser() {
   const [sort, setSort] = useState('Highest Rated')
   const [period, setPeriod] = useState('AllTime')
   const [selectedFilter, setSelectedFilter] = useState('')
+  const [modelContext, setModelContext] = useState<CivitAIModelContext>()
   // LoRA (adapter) vs Checkpoint (full model) browse mode. Checkpoint mode
   // searches CivitAI Checkpoints and imports them as finetune model variants.
   const [browseKind, setBrowseKind] = useState<'lora' | 'checkpoint' | 'character'>('lora')
@@ -205,8 +209,16 @@ export function LoraBrowser() {
   const sentinelRef = useRef<HTMLDivElement>(null)
   const searchTimeoutRef = useRef<ReturnType<typeof setTimeout>>(undefined)
 
-  // Get the active filter object
-  const activeFilter = modelFilters.find(f => f.label === selectedFilter)
+  const context = modelContext?.model_type === browserModel ? modelContext : undefined
+  const contextBases = browseKind === 'checkpoint' ? context?.checkpoint_bases : context?.lora_bases
+  const showCompatibleFilter = !!contextBases?.length && !showInstalled && !showCkptInstalled
+  const filterByCompatibility = showCompatibleFilter && selectedFilter === COMPATIBLE_BASE_FILTER
+  const compatibleModel = filterByCompatibility ? context?.model_type : undefined
+  const activeFilter = modelFilters.find(filter => filter.label === selectedFilter)
+  const selectBaseFilter = (value: string) => {
+    setSelectedFilter(value)
+    setDefaultDir(modelFilters.find(filter => filter.label === value)?.default_dir || null)
+  }
 
   const suggestedImportDir = suggestLoraImportDirectory(importUrl)
   const destinationDirectories = [...new Set([
@@ -235,25 +247,26 @@ export function LoraBrowser() {
     if (open && showUrlImport) void loadImportDirectories()
   }, [open, showUrlImport, loadImportDirectories])
 
-  // Load model filters from backend
   useEffect(() => {
-    if (open && modelFilters.length === 0) {
-      fetchCivitAIModelFilters().then(r => setModelFilters(r.filters)).catch(() => {})
-    }
-  }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+    if (!open) return
+    let cancelled = false
+    setSelectedFilter('')
+    setDefaultDir(null)
+    fetchCivitAIModelFilters(browserModel).then(result => {
+      if (cancelled) return
+      setModelFilters(result.filters)
+      setModelContext(result.context)
+    }).catch(() => {
+      if (!cancelled) setModelContext(undefined)
+    })
+    return () => { cancelled = true }
+  }, [open, browserModel, setDefaultDir])
 
   // Adopt any server-side download, including imports started before this
   // browser session. The store action is singleton-safe across all callers.
   useEffect(() => {
     if (open) pollDownloads()
   }, [open, pollDownloads])
-
-  // Run initial search when opened
-  useEffect(() => {
-    if (open && results.length === 0) {
-      doSearch()
-    }
-  }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const doSearch = useCallback((append = false) => {
     if (browseKind === 'character') return
@@ -265,6 +278,7 @@ export function LoraBrowser() {
       types: browseKind === 'checkpoint' ? 'Checkpoint' : 'LORA',
       limit: 20,
     }
+    if (compatibleModel) params.compatible_model = compatibleModel
     // Build query: user search + filter's search_query combined
     const parts: string[] = []
     if (query.trim()) parts.push(query.trim())
@@ -274,7 +288,7 @@ export function LoraBrowser() {
     if (activeFilter?.civitai_base && !activeFilter?.search_query) params.baseModels = activeFilter.civitai_base
     if (append && cursor) params.cursor = cursor
     search(params, append)
-  }, [query, sort, period, activeFilter, effectiveNsfw, cursor, search, browseKind])
+  }, [query, sort, period, activeFilter, effectiveNsfw, cursor, search, browseKind, compatibleModel])
 
   // Debounced search on filter changes — also re-runs when the master
   // NSFW gate toggles (nsfwEnabled), so disabling NSFW in services
@@ -285,7 +299,7 @@ export function LoraBrowser() {
     clearTimeout(searchTimeoutRef.current)
     searchTimeoutRef.current = setTimeout(() => doSearch(), 300)
     return () => clearTimeout(searchTimeoutRef.current)
-  }, [query, sort, period, selectedFilter, effectiveNsfw, nsfwEnabled, browseKind]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, query, sort, period, activeFilter, effectiveNsfw, nsfwEnabled, browseKind, compatibleModel]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Infinite scroll sentinel
   useEffect(() => {
@@ -349,6 +363,7 @@ export function LoraBrowser() {
               onClick={() => {
                 if (k === browseKind) return
                 setBrowseKind(k)
+                selectBaseFilter('')
                 clearSelection()
                 setShowInstalled(false)
                 setShowCkptInstalled(false)
@@ -604,16 +619,26 @@ export function LoraBrowser() {
           </select>
 
           <select
-            value={selectedFilter}
-            onChange={e => {
-              setSelectedFilter(e.target.value)
-              const f = modelFilters.find(mf => mf.label === e.target.value)
-              setDefaultDir(f?.default_dir || null)
-            }}
-            className="bg-bg-tertiary border border-border rounded-lg px-2 py-1 text-xs text-text-primary focus:outline-none focus:border-accent-blue"
+            aria-label="Base model"
+            value={filterByCompatibility ? COMPATIBLE_BASE_FILTER : activeFilter?.label || ''}
+            onChange={event => selectBaseFilter(event.target.value)}
+            className="max-w-64 bg-bg-tertiary border border-border rounded-lg px-2 py-1 text-xs text-text-primary focus:outline-none focus:border-accent-blue"
           >
-            <option value="">All Models</option>
-            {modelFilters.map(f => <option key={f.label} value={f.label}>{f.label}</option>)}
+            <option value="">All base models</option>
+            {showCompatibleFilter && (
+              <option value={COMPATIBLE_BASE_FILTER}>Compatible with {context?.name}</option>
+            )}
+            {(['video', 'image', 'audio'] as const).map(media => {
+              const choices = modelFilters.filter(filter => filter.media === media)
+              return choices.length > 0 && (
+                <optgroup key={media} label={media[0].toUpperCase() + media.slice(1)}>
+                  {choices.map(filter => <option key={filter.label} value={filter.label}>{filter.label}</option>)}
+                </optgroup>
+              )
+            })}
+            {modelFilters.filter(filter => !filter.media).map(filter => (
+              <option key={filter.label} value={filter.label}>{filter.label}</option>
+            ))}
           </select>
 
           {/* NSFW filter checkbox is only rendered when the user has
@@ -754,7 +779,10 @@ export function LoraBrowser() {
       {/* Main content */}
       <div className="min-h-0 flex-1 overflow-hidden">
         {browseKind === 'character' ? <CharacterBrowser /> : selectedModel ? (
-          <ModelDetail model={selectedModel} onBack={clearSelection} kind={browseKind} />
+          <ModelDetail key={selectedModel.id} model={selectedModel} onBack={clearSelection} kind={browseKind}
+            compatibleBases={filterByCompatibility ? contextBases : undefined} contextModel={context?.model_type}
+            contextArchitecture={context?.architecture} contextLoraBases={context?.lora_bases}
+            filterBases={activeFilter?.civitai_base} />
         ) : (browseKind === 'checkpoint' && showCkptInstalled) ? (
           <InstalledCheckpoints onSelectModel={selectModel} />
         ) : showInstalled ? (
@@ -997,8 +1025,15 @@ export function LoraBrowser() {
             {!loading && results.length === 0 && !searchError && (
               <div className="flex flex-col items-center justify-center py-20 text-text-muted">
                 <Search size={32} className="mb-3 opacity-50" />
-                <p className="text-sm">No results found</p>
-                <p className="text-xs mt-1">Try different search terms or filters</p>
+                <p className="text-sm">
+                  {filterByCompatibility || activeFilter
+                    ? 'No Civitai results for ' + (activeFilter?.label || context?.name)
+                    : 'No results found'}
+                </p>
+                {filterByCompatibility || activeFilter ? (
+                  <button type="button" onClick={() => selectBaseFilter('')}
+                    className="mt-2 text-xs text-accent-blue hover:underline">Show all base models</button>
+                ) : <p className="text-xs mt-1">Try different search terms or filters</p>}
               </div>
             )}
 

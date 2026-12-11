@@ -57,13 +57,17 @@ def _save_index(data: dict) -> None:
     os.replace(temporary, path)
 
 
-def _source_path(raw_path: str, extensions: set[str]) -> Path:
+def _source_path(raw_path: str, extensions: set[str], *, allowed_root: Path | None = None) -> Path:
     source = Path(str(raw_path or "")).expanduser().resolve()
-    uploads = (Path.cwd() / "uploads").resolve()
+    root = (allowed_root if allowed_root is not None else Path.cwd() / "uploads").resolve()
     try:
-        source.relative_to(uploads)
+        source.relative_to(root)
     except ValueError as error:
-        raise ValueError("Character media must be uploaded to Maestro first.") from error
+        message = (
+            "The character clip is outside the import workspace." if allowed_root is not None
+            else "Character media must be uploaded to Maestro first."
+        )
+        raise ValueError(message) from error
     if not source.is_file():
         raise ValueError(f"Character media was not found: {source}")
     if source.suffix.lower() not in extensions:
@@ -462,7 +466,9 @@ def create_character(
     visual_type: str,
     voice_path: str | None = None,
     use_video_voice: bool = False,
+    visual_root: Path | None = None,
 ) -> dict:
+    """Save a character from an upload or an internally validated workspace clip."""
     clean_name = " ".join(str(name or "").strip().split())[:120]
     if not clean_name:
         raise ValueError("Give this character a name.")
@@ -472,6 +478,7 @@ def create_character(
     visual_source = _source_path(
         visual_path,
         _IMAGE_EXTENSIONS if kind == "image" else _VIDEO_EXTENSIONS,
+        allowed_root=visual_root,
     )
     voice_source = _source_path(voice_path, _AUDIO_EXTENSIONS) if voice_path else None
     if use_video_voice and kind != "video":

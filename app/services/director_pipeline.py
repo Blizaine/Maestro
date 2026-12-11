@@ -21,9 +21,11 @@ import math
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import traceback
 from functools import wraps
+from fractions import Fraction
 from typing import Optional
 
 from services.job_lifecycle import (
@@ -1286,7 +1288,7 @@ def _apply_director_h3_optimizations(
     requested_attention = str(
         video_params.get("override_attention") or ""
     ).strip().lower()
-    if requested_attention in {"sol", "sla", "veda", "sdpa"}:
+    if requested_attention in {"sol", "sol3", "sla", "veda", "sdpa"}:
         supported_modes = getattr(
             _wgp, "override_attention_modes_supported", None
         )
@@ -1337,19 +1339,24 @@ def _director_effective_max_frames(
     return int(value)
 
 
-def prepare_director_timeline(params: dict, clip_plans: list, planned_clips: list):
+def prepare_director_timeline(
+    params: dict, clip_plans: list, planned_clips: list, *, repair_review_only: bool = False,
+):
     """Share native shot boundaries between analysis, review, and rendering.
 
     Seconds remain authoritative when the source analysis used another FPS.
     Reviewed native shots are returned unchanged; overlong sections are split,
     never clamped to one window (which used to shorten the entire song).
     """
+    from services.director_music_timing import music_cut_frame_bounds, restore_legacy_music_cuts
+
     video_model = str(params.get("video_model") or "")
     getter = getattr(_wgp, "get_model_def", None)
     model_def = (getter(video_model) if video_model and callable(getter) else {}) or {}
     strategy = video_strategy(model_def)
+    pipeline_type = params.get("pipeline_type") or params.get("skill_type") or "music_video"
     ltx_max = _music_video_max_shot_frames(
-        params, model_def, pipeline_type=params.get("pipeline_type", "music_video"),
+        params, model_def, pipeline_type=pipeline_type,
     )
     if not planned_clips or (strategy not in {BOUNDED_START_END, OMNI_REFERENCE} and ltx_max is None):
         return clip_plans, planned_clips
@@ -1358,21 +1365,46 @@ def prepare_director_timeline(params: dict, clip_plans: list, planned_clips: lis
     step = int(model_def.get("frames_steps") or 1)
     maximum = ltx_max if ltx_max is not None else _director_effective_max_frames(params, model_def)
     maximum = minimum + max(0, (maximum - minimum) // step) * step
-    already_native = len(clip_plans) == len(planned_clips)
-    for clip in planned_clips:
+    exact_music = pipeline_type == "music_video" and all(
+        isinstance(clip, dict) and clip.get("music_timing_version") == 1
+        for clip in planned_clips
+    )
+    restored = restore_legacy_music_cuts(planned_clips, fps=fps) if exact_music else planned_clips
+    repaired_review = restored is not planned_clips
+    if repair_review_only and not repaired_review:
+        return clip_plans, planned_clips
+    planned_clips = restored
+
+    already_native = len(clip_plans) == len(planned_clips) and not repaired_review
+    for index, clip in enumerate(planned_clips):
         duration = float(clip.get("duration_sec") or (clip.get("end", 0) - clip.get("start", 0)))
         frames = round(duration * fps)
+        native = clip.get("duration_frames")
+        if exact_music:
+            start, end = music_cut_frame_bounds(
+                clip, fps=fps, last_clip=index == len(planned_clips) - 1,
+            )
+            timing_matches = (
+                0 < end - start == frames == clip.get("output_frames")
+                and type(native) is int
+                and frames <= native
+                and math.isclose(float(clip["start"]) * fps, start, abs_tol=1e-4)
+                and math.isclose(float(clip["end"]) * fps, end, abs_tol=1e-4)
+            )
+        else:
+            timing_matches = native == frames
+            native = frames
         already_native = already_native and (
-            minimum <= frames <= maximum and (frames - minimum) % step == 0
+            timing_matches
+            and minimum <= native <= maximum and (native - minimum) % step == 0
             and abs(duration * fps - frames) < 0.01
-            and clip.get("duration_frames") == frames
         )
     if already_native:
         return clip_plans, planned_clips
     return adapt_bounded_timeline(
         clip_plans, planned_clips, fps=fps, minimum_frames=minimum,
         maximum_frames=maximum, frame_step=step,
-        cover_source_duration=params.get("pipeline_type") == "music_video",
+        cover_source_duration=pipeline_type == "music_video",
     )
 
 
@@ -1526,14 +1558,23 @@ def _prepare_director_generation_params(params: dict) -> None:
         # runtime policy cannot silently change the planned prompt boundaries.
         params["sliding_window_memory_override"] = True
 
-    if params.get("minimax_h3_turbo_mode") is True:
+    getter = getattr(_wgp, "get_model_def", None)
+    model_def = (getter(model_type) or {}) if callable(getter) else {}
+    if model_def.get("minimax_h3_fused_turbo") and params.get("self_refiner_setting"):
+        params["sample_solver"] = "euler"
+    if model_def.get("minimax_h3_hyperflow_flash"):
+        from models.minimax_h3.hyperflow_flash import apply_flash_sampling_defaults
+
+        # Director projects may retain Studio-independent or previous-model
+        # defaults. Rebuild checkpoint-owned settings for every child job,
+        # including a retry after restoring the project from disk.
+        apply_flash_sampling_defaults(params)
+    elif params.get("minimax_h3_turbo_mode") is True:
         from models.minimax_h3.turbo import (
             minimax_h3_adapter_workflow,
             normalize_minimax_h3_turbo_request,
         )
 
-        getter = getattr(_wgp, "get_model_def", None)
-        model_def = getter(model_type) if callable(getter) else {}
         normalize_minimax_h3_turbo_request(
             params,
             model_def=model_def,
@@ -2107,6 +2148,334 @@ def _map_completed_clip_videos(
     return clips + [None] * (clip_count - len(clips))
 
 
+def _director_h3_frames_seamless_config(params: dict) -> Optional[dict]:
+    """Return the model timing contract for a seamless H3 Frames render."""
+    if not isinstance(params, dict) or not params.get("seamless", True):
+        return None
+    video_model = str(params.get("video_model") or "").strip()
+    getter = getattr(_wgp, "get_model_def", None)
+    if not video_model or not callable(getter):
+        return None
+    try:
+        model_def = getter(video_model) or {}
+    except Exception:
+        return None
+    if not isinstance(model_def, dict):
+        return None
+    architecture = str(model_def.get("architecture") or video_model).lower()
+    if (
+        not architecture.startswith("minimax_h3")
+        or video_strategy(model_def) != BOUNDED_START_END
+        or not supports_director_seamless(model_def)
+    ):
+        return None
+    try:
+        fps = float(model_def.get("fps") or params.get("fps") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fps) or fps <= 0:
+        return None
+    return {"video_model": video_model, "fps": fps}
+
+
+def _director_h3_seamless_clip_spans(
+    planned_clips: list[dict], fps: float,
+) -> list[dict]:
+    """Mirror the seamless render's exact per-shot frame accumulation."""
+    if not isinstance(planned_clips, list) or not planned_clips:
+        return []
+    try:
+        fps_value = float(fps)
+    except (TypeError, ValueError):
+        return []
+    if not math.isfinite(fps_value) or fps_value <= 0:
+        return []
+
+    spans = []
+    cumulative_frames = 0
+    for index, planned in enumerate(planned_clips):
+        if not isinstance(planned, dict):
+            return []
+        try:
+            duration = planned.get("duration_sec")
+            if duration is None:
+                duration = float(planned.get("end") or 0) - float(planned.get("start") or 0)
+            duration = float(duration)
+        except (TypeError, ValueError):
+            duration = 0.0
+        if not math.isfinite(duration) or duration <= 0:
+            duration = 20.0
+        frame_count = round(duration * fps_value)
+        if planned.get("music_timing_version") == 1:
+            output_frames = planned.get("output_frames")
+            if (
+                isinstance(output_frames, bool)
+                or not isinstance(output_frames, int)
+                or output_frames <= 0
+                or frame_count != output_frames
+            ):
+                return []
+            frame_count = output_frames
+        if frame_count <= 0:
+            return []
+        start_frame = cumulative_frames
+        cumulative_frames += frame_count
+        spans.append({
+            "clip_index": index,
+            "start_frame": start_frame,
+            "end_frame": cumulative_frames,
+            "frame_count": frame_count,
+            "fps": fps_value,
+        })
+    return spans
+
+
+def _director_probe_video_timeline(path: str, ffprobe: str) -> Optional[dict]:
+    """Count decoded video frames and read the exact stream frame rate."""
+    try:
+        result = subprocess.run(
+            [
+                ffprobe, "-v", "error", "-count_frames",
+                "-show_entries",
+                "stream=codec_type,nb_read_frames,avg_frame_rate,r_frame_rate",
+                "-of", "json", path,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0:
+            return None
+        streams = json.loads(result.stdout).get("streams") or []
+        video = next(
+            (item for item in streams if item.get("codec_type") == "video"),
+            None,
+        )
+        if not isinstance(video, dict):
+            return None
+        frame_count = int(video.get("nb_read_frames"))
+        rate = None
+        for rate_text in (video.get("avg_frame_rate"), video.get("r_frame_rate")):
+            try:
+                candidate = Fraction(str(rate_text or "").strip())
+            except (ValueError, ZeroDivisionError):
+                continue
+            if candidate > 0:
+                rate = candidate
+                break
+        if frame_count <= 0 or rate is None:
+            return None
+        return {
+            "frame_count": frame_count,
+            "frame_rate": rate,
+            "fps": float(rate),
+            "has_audio": any(
+                isinstance(item, dict) and item.get("codec_type") == "audio"
+                for item in streams
+            ),
+        }
+    except (
+        OSError, subprocess.SubprocessError, ValueError, TypeError,
+        ZeroDivisionError, json.JSONDecodeError,
+    ):
+        return None
+
+
+def _retain_h3_seamless_clip_assets(
+    *,
+    pid: str,
+    source_filename: str,
+    planned_clips: list[dict],
+    fps: float,
+    out_dir: str,
+) -> tuple[list[str], list[dict]]:
+    """Extract verified frame-exact clip assets from a seamless H3 master."""
+    spans = _director_h3_seamless_clip_spans(planned_clips, fps)
+    if len(spans) < 2:
+        raise ValueError("The saved Director plan has no multi-shot frame timeline.")
+    if not isinstance(source_filename, str) or not source_filename:
+        raise ValueError("The seamless H3 render did not return a master filename.")
+    output_root = os.path.realpath(os.path.abspath(out_dir))
+    source_path = os.path.realpath(
+        source_filename if os.path.isabs(source_filename)
+        else os.path.join(output_root, source_filename)
+    )
+    if (
+        os.path.normcase(os.path.dirname(source_path))
+        != os.path.normcase(output_root)
+        or not os.path.isfile(source_path)
+        or os.path.getsize(source_path) <= 0
+    ):
+        raise ValueError("The seamless H3 master is not a valid output-folder video.")
+
+    ffmpeg, ffprobe = _director_media_tools()
+    expected_fps = float(fps)
+    total_frames = spans[-1]["end_frame"]
+    source_timeline = _director_probe_video_timeline(source_path, ffprobe)
+    if (
+        not source_timeline
+        or source_timeline["frame_count"] != total_frames
+        or not math.isclose(
+            source_timeline["fps"], expected_fps,
+            rel_tol=1e-6, abs_tol=1e-3,
+        )
+    ):
+        actual = (
+            f"{source_timeline['frame_count']} frames at "
+            f"{source_timeline['fps']:.6g} fps"
+            if source_timeline else "an unreadable frame timeline"
+        )
+        raise ValueError(
+            f"The seamless H3 master timeline does not match the saved plan "
+            f"({total_frames} frames at {expected_fps:.6g} fps; found {actual})."
+        )
+
+    frame_rate = source_timeline["frame_rate"]
+    rate_text = f"{frame_rate.numerator}/{frame_rate.denominator}"
+    rate_expression = (
+        f"N*{frame_rate.denominator}/({frame_rate.numerator}*TB)"
+    )
+    source_basename = os.path.basename(source_path)
+    pid_token = re.sub(r"[^A-Za-z0-9_-]", "_", str(pid))[:32] or "director"
+    asset_token = uuid.uuid4().hex[:10]
+    pending = []
+    installed = []
+    staging = tempfile.TemporaryDirectory(
+        prefix=".maestro-seamless-", dir=output_root, ignore_cleanup_errors=True,
+    )
+    try:
+        for span in spans:
+            index = span["clip_index"]
+            filename = (
+                f"_director_h3_{pid_token}_clip_{index + 1:02d}_"
+                f"{asset_token}.mp4"
+            )
+            output_path = os.path.join(output_root, filename)
+            temporary_path = os.path.join(
+                staging.name,
+                f"._director_h3_{pid_token}_clip_{index + 1:02d}_"
+                f"{asset_token}.part.mp4",
+            )
+            pending.append((temporary_path, output_path, filename, span))
+
+        # Bound the number of simultaneous encoders for long music videos.
+        # The retained previews use H.264/AAC so they also play in Safari.
+        batch_size = 4
+        for offset in range(0, len(pending), batch_size):
+            batch = pending[offset:offset + batch_size]
+            indices = [span["clip_index"] for _, _, _, span in batch]
+            filters = [
+                f"[0:v:0]split={len(batch)}"
+                + "".join(f"[vsrc{index}]" for index in indices)
+            ]
+            if source_timeline["has_audio"]:
+                filters.append(
+                    f"[0:a:0]asplit={len(batch)}"
+                    + "".join(f"[asrc{index}]" for index in indices)
+                )
+            command = [
+                ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                "-filter_complex_threads", "2", "-i", source_path,
+            ]
+            output_options = []
+            for temporary_path, _output_path, _filename, span in batch:
+                index = span["clip_index"]
+                filters.append(
+                    f"[vsrc{index}]trim=start_frame={span['start_frame']}:"
+                    f"end_frame={span['end_frame']},setpts={rate_expression}[v{index}]"
+                )
+                output_options.extend(["-map", f"[v{index}]"])
+                if source_timeline["has_audio"]:
+                    duration = span["frame_count"] / expected_fps
+                    start = span["start_frame"] / expected_fps
+                    filters.append(
+                        f"[asrc{index}]atrim=start={start:.12f}:"
+                        f"duration={duration:.12f},asetpts=PTS-STARTPTS[a{index}]"
+                    )
+                    output_options.extend(["-map", f"[a{index}]", "-c:a", "aac", "-b:a", "320k"])
+                output_options.extend([
+                    "-r", rate_text, "-fps_mode", "cfr", "-c:v", "libx264",
+                    "-crf", "17", "-preset", "fast", "-pix_fmt", "yuv420p",
+                    "-threads:v", "2", "-movflags", "+faststart", temporary_path,
+                ])
+            completed = subprocess.run(
+                [*command, "-filter_complex", ";".join(filters), *output_options],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1200,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if completed.returncode != 0:
+                detail = (completed.stderr or "").strip()[-600:]
+                raise RuntimeError(
+                    "FFmpeg could not extract the seamless H3 shot assets"
+                    + (f": {detail}" if detail else ".")
+                )
+        for temporary_path, _output_path, _filename, span in pending:
+            if not os.path.isfile(temporary_path) or os.path.getsize(temporary_path) <= 0:
+                raise RuntimeError(
+                    f"FFmpeg did not write H3 shot {span['clip_index'] + 1}."
+                )
+            extracted_timeline = _director_probe_video_timeline(
+                temporary_path, ffprobe,
+            )
+            if (
+                not extracted_timeline
+                or extracted_timeline["frame_count"] != span["frame_count"]
+                or not math.isclose(
+                    extracted_timeline["fps"], expected_fps,
+                    rel_tol=1e-6, abs_tol=1e-3,
+                )
+                or (source_timeline["has_audio"] and not extracted_timeline["has_audio"])
+            ):
+                raise RuntimeError(
+                    f"FFprobe could not verify the media for H3 shot {span['clip_index'] + 1}."
+                )
+
+        for temporary_path, output_path, filename, span in pending:
+            os.replace(temporary_path, output_path)
+            installed.append(output_path)
+            sidecar = os.path.splitext(output_path)[0] + ".meta.json"
+            installed.append(sidecar)
+            with _pipeline_file_lock:
+                _write_pipeline_json_unlocked(
+                    sidecar,
+                    {
+                        "params": {"_director_pipeline_id": pid},
+                        "director_pipeline_id": pid,
+                        "director_artifact_kind": "clip",
+                        "director_clip_index": span["clip_index"],
+                        "director_source_filename": source_basename,
+                        "director_source_start_frame": span["start_frame"],
+                        "director_source_end_frame": span["end_frame"],
+                        "director_source_fps": expected_fps,
+                        "director_clip_frame_count": span["frame_count"],
+                        "generation_mode": "video",
+                        "created_at": time.time(),
+                        "output_filename": filename,
+                    },
+                )
+            span["source_filename"] = source_basename
+            span["frame_rate"] = rate_text
+
+        return [item[2] for item in pending], spans
+    except Exception:
+        for path in installed:
+            if os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        raise
+    finally:
+        staging.cleanup()
+
+
 def _clip_video_slots(
     output_files: list[str], clip_count: int,
 ) -> list[Optional[str]]:
@@ -2155,6 +2524,7 @@ def _save_pipeline_state_locked(pid: str) -> bool:
     # order, followed by the optional *_multiclip join. Preserve a completed
     # prefix after cancellation so the Dashboard can rerun/rejoin those clips.
     clip_videos = p.get("_clip_video_files") or []
+    clip_video_source_spans = p.get("_clip_video_source_spans") or []
     clip_takes = p.get("_clip_takes") or []
     selected_take_ids = p.get("_clip_selected_take_ids") or {}
     approved_take_filenames = p.get("_clip_approved_take_filenames") or []
@@ -2228,6 +2598,12 @@ def _save_pipeline_state_locked(pid: str) -> bool:
             ),
             "keyframe_filenames": (p.get("_clip_keyframes", []) or [])[i] if i < len(p.get("_clip_keyframes", [])) else [],
             "video_filename": clip_videos[i] if i < len(clip_videos) else None,
+            "video_source_span": (
+                copy.deepcopy(clip_video_source_spans[i])
+                if i < len(clip_video_source_spans)
+                and isinstance(clip_video_source_spans[i], dict)
+                else None
+            ),
             "takes": copy.deepcopy(
                 clip_takes[i] if i < len(clip_takes) and isinstance(clip_takes[i], list) else []
             ),
@@ -2510,6 +2886,44 @@ def build_pipeline_first_frame_thumbnail(
     return thumbnail_path if os.path.isfile(thumbnail_path) else None
 
 
+def _director_valid_saved_video_source_span(value) -> bool:
+    if not isinstance(value, dict):
+        return False
+    source = value.get("source_filename")
+    start = value.get("start_frame")
+    end = value.get("end_frame")
+    count = value.get("frame_count")
+    fps = value.get("fps")
+    if (
+        not isinstance(source, str) or not source
+        or os.path.basename(source) != source
+        or isinstance(start, bool) or not isinstance(start, int) or start < 0
+        or isinstance(end, bool) or not isinstance(end, int) or end <= start
+        or isinstance(count, bool) or not isinstance(count, int)
+        or count != end - start
+        or isinstance(fps, bool) or not isinstance(fps, (int, float))
+        or not math.isfinite(float(fps)) or float(fps) <= 0
+    ):
+        return False
+    return True
+
+
+def _director_sidecar_matches_video_source_span(meta: dict, span: dict) -> bool:
+    if not _director_valid_saved_video_source_span(span):
+        return False
+    try:
+        sidecar_fps = float(meta.get("director_source_fps"))
+    except (TypeError, ValueError):
+        return False
+    return (
+        meta.get("director_source_filename") == span["source_filename"]
+        and meta.get("director_source_start_frame") == span["start_frame"]
+        and meta.get("director_source_end_frame") == span["end_frame"]
+        and meta.get("director_clip_frame_count") == span["frame_count"]
+        and math.isclose(sidecar_fps, float(span["fps"]), rel_tol=1e-9, abs_tol=1e-9)
+    )
+
+
 def _backfill_clip_video_filenames(state: dict, state_dir: str) -> dict:
     """Recover missing clip links from the saved output list or owned sidecars."""
     clips = state.get("clips") or []
@@ -2522,7 +2936,12 @@ def _backfill_clip_video_filenames(state: dict, state_dir: str) -> dict:
     # Use that ordering only when every slot is accounted for and the existing
     # links agree. A partial list cannot safely identify sparse clip indices.
     ordered = _map_completed_clip_videos(outputs, len(clips))
-    if all(ordered) and len(ordered) == len(clips) and len(set(ordered)) == len(clips):
+    if (
+        state.get("seamless") is not True
+        and all(ordered)
+        and len(ordered) == len(clips)
+        and len(set(ordered)) == len(clips)
+    ):
         if all(not clip.get("video_filename") or clip["video_filename"] == ordered[i]
                for i, clip in enumerate(clips)):
             invalid = _invalid_saved_media_numbers(ordered, len(clips), state_dir, "video")
@@ -2532,7 +2951,7 @@ def _backfill_clip_video_filenames(state: dict, state_dir: str) -> dict:
 
     pid = state.get("pipeline_id")
     if (
-        not missing or not pid or state.get("seamless") is True
+        not missing or not pid
         or state.get("status") in _ACTIVE_PIPELINE_STATUSES
     ):
         return state
@@ -2559,6 +2978,19 @@ def _backfill_clip_video_filenames(state: dict, state_dir: str) -> dict:
             continue
         index = meta.get("director_clip_index")
         filename = meta.get("output_filename")
+        if state.get("seamless") is True:
+            source_span = clips[index].get("video_source_span") if (
+                type(index) is int and 0 <= index < len(clips)
+            ) else None
+            # Seamless states pre-dating retained H3 clip assets must not map
+            # arbitrary indexed sidecars. A saved exact span identifies the
+            # extracted source; a filename already in output_files identifies
+            # an explicit later per-shot retake.
+            if _director_valid_saved_video_source_span(source_span):
+                if not _director_sidecar_matches_video_source_span(meta, source_span):
+                    continue
+            elif filename not in outputs:
+                continue
         if (
             type(index) is not int or index not in missing or not isinstance(filename, str)
             or filename in linked or os.path.splitext(filename)[0] + ".meta.json" != entry
@@ -3158,6 +3590,9 @@ def _sync_live_pipeline_clip_state(pid: str, state: dict) -> None:
         if live is None:
             return
         live["_clip_video_files"] = [clip.get("video_filename") for clip in clips]
+        live["_clip_video_source_spans"] = [
+            copy.deepcopy(clip.get("video_source_span")) for clip in clips
+        ]
         live["_clip_tags"] = [clip.get("tag") for clip in clips]
         live["_clip_approved_take_filenames"] = [
             clip.get("approved_take_filename") for clip in clips
@@ -4640,6 +5075,7 @@ def _rerun_clip_video_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
 
     def _update(s):
         s["clips"][clip_index]["video_filename"] = new_filename
+        s["clips"][clip_index].pop("video_source_span", None)
         s["clips"][clip_index]["video_stale"] = False
         s["clips"][clip_index]["start_anchor_filename"] = (
             os.path.basename(start_path) if start_from_previous else None
@@ -7060,6 +7496,9 @@ def _resume_pipeline_reserved(pid: str, out_dir: str) -> tuple[bool, str]:
         "_clip_video_files": [
             c.get("video_filename") for c in saved_clips
         ],
+        "_clip_video_source_spans": [
+            copy.deepcopy(c.get("video_source_span")) for c in saved_clips
+        ],
         "output_files": data.get("output_files", []) or [],
         "_llm_log": data.get("llm_log"),
         "_llm_drafts": copy.deepcopy(data.get("llm_drafts") or []),
@@ -7270,7 +7709,7 @@ def _run_pipeline(pid: str, resume: bool = False):
         # independent shots. Convert the plan before prompt polish and image
         # generation so every downstream artifact (start images, exact audio
         # slices, repair metadata, and generated clips) shares one timeline.
-        if not resume_plans:
+        if not resume_plans or pipeline_type == "music_video":
             video_model = params.get("video_model") or "ltx2_22B_distilled_1_1"
             try:
                 selected_video_def = _wgp.get_model_def(video_model) or {}
@@ -7297,7 +7736,14 @@ def _run_pipeline(pid: str, resume: bool = False):
                 frame_step = int(selected_video_def.get("frames_steps") or 17)
                 original_count = len(clip_plans)
                 original_plans = clip_plans
-                clip_plans, planned_clips = prepare_director_timeline(params, clip_plans, planned_clips)
+                clip_plans, planned_clips = prepare_director_timeline(
+                    params, clip_plans, planned_clips, repair_review_only=bool(resume_plans),
+                )
+                if resume_plans and len(clip_plans) != original_count:
+                    raise ValueError(
+                        "The recovered music cuts need additional shots at this model's clip limit. "
+                        "Re-plan the project in Director before rendering."
+                    )
                 if clip_plans is not original_plans and prepared_plans:
                     # Keep reviewed source images attached when a model/cap
                     # change divides their original scenes into native shots.
@@ -7309,11 +7755,12 @@ def _run_pipeline(pid: str, resume: bool = False):
                         ]
                 params["_director_video_strategy"] = selected_strategy
                 params["planned_clips"] = planned_clips
-                print(
-                    f"[Pipeline {pid}] Adapted {original_count} planned scene(s) "
-                    f"to {len(clip_plans)} native {video_model} shot(s) "
-                    f"({minimum_frames}-{maximum_frames} frames, step {frame_step})."
-                )
+                if not resume_plans or clip_plans is not original_plans:
+                    print(
+                        f"[Pipeline {pid}] Adapted {original_count} planned scene(s) "
+                        f"to {len(clip_plans)} native {video_model} shot(s) "
+                        f"({minimum_frames}-{maximum_frames} frames, step {frame_step})."
+                    )
 
         # Store planned clips for persistence
         title_card_specs = _director_title_cards_for_pipeline(
@@ -7654,6 +8101,15 @@ def _run_pipeline(pid: str, resume: bool = False):
                          progress={"current": 0, "total": 1, "message": "Generating video...", "step": 0, "total_steps": 0})
 
         output_files = _run_video_generation(pid, params, clip_plans, planned_clips, clip_images, clip_keyframes, out_dir=pipeline_out_dir, workspace=pipeline_workspace)
+        h3_seamless_config = _director_h3_frames_seamless_config(params)
+        h3_seamless_source = (
+            _director_find_master_output(
+                output_files or [],
+                clip_count=len(clip_plans),
+                seamless=True,
+            )
+            if h3_seamless_config else None
+        )
 
         # A Stop during the video phase lands here after the abort. Record
         # whatever clips finished (the Dashboard can rerun/rejoin them),
@@ -7683,16 +8139,42 @@ def _run_pipeline(pid: str, resume: bool = False):
         )
 
         completed_clip_videos = []
+        completed_clip_video_source_spans = []
         if not params.get("seamless", True):
             completed_clip_videos = _clip_video_slots(
                 output_files or [], len(clip_plans),
             )
+        elif h3_seamless_config and h3_seamless_source:
+            try:
+                if len(planned_clips) != len(clip_plans):
+                    raise ValueError(
+                        "The saved Director clip plans do not match the shot count."
+                    )
+                (
+                    completed_clip_videos,
+                    completed_clip_video_source_spans,
+                ) = _retain_h3_seamless_clip_assets(
+                    pid=pid,
+                    source_filename=h3_seamless_source,
+                    planned_clips=planned_clips,
+                    fps=h3_seamless_config["fps"],
+                    out_dir=pipeline_out_dir,
+                )
+            except Exception as error:
+                # Retention is a convenience for Dashboard retakes. Keep a
+                # valid seamless master successful if its frame timeline or
+                # media tools cannot establish exact clip boundaries.
+                print(
+                    f"[Pipeline {pid}] H3 seamless clip assets were not "
+                    f"retained: {error}"
+                )
         completed = _update_pipeline(
             pid,
             status="completed",
             phase="completed",
             output_files=output_files,
             _clip_video_files=completed_clip_videos,
+            _clip_video_source_spans=completed_clip_video_source_spans,
             _completed_at=time.time(),
             progress={
                 "current": 3, "total": 3, "message": "Done!",
@@ -7704,6 +8186,7 @@ def _run_pipeline(pid: str, resume: bool = False):
                 pid,
                 output_files=output_files or [],
                 _clip_video_files=completed_clip_videos,
+                _clip_video_source_spans=completed_clip_video_source_spans,
             )
         _save_pipeline_state(pid)  # Save on completion
 
@@ -7878,10 +8361,12 @@ def _ensure_llm_loaded(params: dict):
 
     from services.studio_enhancement import current_settings
     services_cfg = current_settings(_wgp.server_config.get("services", {}) if _wgp else {})
-    desired_model = params.get("llm_model_id") or services_cfg.get("llm_model_id", "Abhiray/gemma-4-E4B-it-heretic-GGUF")
     desired_device = params.get("llm_device") or services_cfg.get("llm_device", "cpu")
     desired_provider = params.get("llm_provider") or services_cfg.get("llm_provider", "local")
-    desired_remote_url = services_cfg.get("llm_remote_url", "")
+    desired_model = params.get("llm_model_id") or llm_service.provider_model_id(desired_provider, services_cfg)
+    if desired_provider == "local":
+        desired_device = llm_service.local_model_device(desired_model, desired_device)
+    desired_remote_url = llm_service.provider_base_url(desired_provider, services_cfg)
     desired_api_key = llm_service.provider_api_key(
         desired_provider,
         services_cfg,
@@ -8251,6 +8736,9 @@ def _run_planning_v2(pid: str, params: dict, pipeline_type: str):
             "bpm": params.get("bpm", 120),
             "audio_vocals_path": params.get("audio_vocals_path"),
             "use_lyrics_context": params.get("use_lyrics_context") is True,
+            "minimax_h3_references": (
+                params.get("minimax_h3_references") if selected_video_strategy == OMNI_REFERENCE else None
+            ),
         })
 
     # Inject LoRA guides + model dialect guides into the planner only for
@@ -8266,8 +8754,12 @@ def _run_planning_v2(pid: str, params: dict, pipeline_type: str):
         image_model = params.get("image_model", "")
         video_loras = (params.get("video_loras") or {}).get("activated_loras", [])
         image_loras = (params.get("image_loras") or {}).get("activated_loras", [])
-        polish_block = build_polish_block(video_model, image_model, guide_mode,
-                                          video_loras=video_loras, image_loras=image_loras)
+        polish_block = build_polish_block(
+            video_model, image_model, guide_mode, video_loras=video_loras, image_loras=image_loras,
+            has_image_references=bool(
+                reference_image_path or params.get("character_ref_paths") or params.get("location_ref_paths")
+            ),
+        )
         if polish_block:
             planner_kwargs["polish_block"] = polish_block
             print(f"[Pipeline {pid}] Injected {guide_mode} polish block ({len(polish_block)} chars)")

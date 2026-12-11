@@ -17,7 +17,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 
-from postprocessing.flashvsr import runtime
+from postprocessing.flashvsr import runtime, wan_video_dit, wgp_bridge
 from postprocessing.flashvsr.wan_video_dit import (
     generate_draft_block_mask,
     generate_draft_block_mask_sage,
@@ -158,6 +158,44 @@ class _FilesLocator:
 
 
 class FlashVSRModelSelectionTests(unittest.TestCase):
+    def test_missing_sage_compiler_falls_back_for_dense_flashvsr_attention(self):
+        input_tensor = torch.zeros(1, 4, 8)
+        calls = []
+
+        def pay(qkv, *, force_attention, recycle_q):
+            calls.append(force_attention)
+            query = qkv.pop(0)
+            qkv.clear()
+            if force_attention == "sage2":
+                raise RuntimeError("Failed to find C compiler. Please specify via CC environment variable.")
+            return query
+
+        with (
+            patch.object(wan_video_dit, "get_flashvsr_attention_mode", return_value="sage2"),
+            patch.object(wan_video_dit, "_FLASHVSR_UNAVAILABLE_DENSE_MODES", set()),
+            patch.object(wan_video_dit, "pay_attention", side_effect=pay),
+        ):
+            for _ in range(2):
+                result = wan_video_dit.flash_attention([input_tensor, input_tensor, input_tensor], 2)
+                self.assertEqual(result.shape, input_tensor.shape)
+        self.assertEqual(calls, ["sage2", "sdpa", "sdpa"])
+
+    def test_resident_upscale_does_not_promote_low_ram_profile_to_pinned_ram(self):
+        bridge = FlashVSRBridge({"flashvsr_mode": FlashVSRBridge.MODE_TINY}, _FilesLocator())
+        with (
+            patch.object(bridge, "download"),
+            patch.object(bridge, "paths"),
+            patch.object(bridge, "vae_tile_size", return_value=None),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "mem_get_info", return_value=(10 << 30, 12 << 30)),
+            patch.object(runtime, "upscale_video") as upscale,
+        ):
+            bridge.upscale(
+                torch.zeros((3, 1, 32, 32)), "flashvsrplus2", process_files=lambda **_: None,
+                vae_config=0, init_pipe=lambda *_: None, profile=5,
+            )
+        self.assertEqual(upscale.call_args.kwargs["profile"], 3.5)
+
     def test_v11_remains_default_and_settings_tuple_is_unchanged(self):
         bridge = FlashVSRBridge({"flashvsr_mode": FlashVSRBridge.MODE_TINY}, _FilesLocator())
         self.assertEqual(bridge.settings(), (True, "tiny", FlashVSRBridge.PERSIST_UNLOAD))
@@ -250,23 +288,22 @@ class FlashVSRModelSelectionTests(unittest.TestCase):
         self.assertTrue(paths.posi_prompt.endswith(expected[2]))
         self.assertTrue(paths.tcdecoder.endswith(expected[3]))
 
-    def test_cached_plus_files_are_checked_against_sha256(self):
+    def test_recent_plus_files_are_rehashed_when_a_rewrite_preserves_timestamps(self):
         bridge = FlashVSRBridge({"flashvsr_mode": FlashVSRBridge.MODE_TINY}, _FilesLocator())
-        original_metadata = FlashVSRBridge.PLUS_ASSET_METADATA
+        last_write = 10_000_000_000
+        metadata = {"test.ckpt": {"size": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}}
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "asset.ckpt"
             path.write_bytes(b"abc")
-            FlashVSRBridge.PLUS_ASSET_METADATA = {
-                **original_metadata,
-                "test.ckpt": {"size": 3, "sha256": hashlib.sha256(b"abc").hexdigest()},
-            }
-            try:
+            with (
+                patch.object(FlashVSRBridge, "PLUS_ASSET_METADATA", metadata),
+                patch.object(wgp_bridge, "_file_fingerprint", return_value=(3, last_write, last_write, 1)),
+                patch.object(wgp_bridge, "time_ns", side_effect=(last_write + 1, last_write + 3_000_000_000)),
+            ):
                 bridge._verify_plus_hf_asset(str(path), "test.ckpt")
                 path.write_bytes(b"abd")
                 with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
                     bridge._verify_plus_hf_asset(str(path), "test.ckpt")
-            finally:
-                FlashVSRBridge.PLUS_ASSET_METADATA = original_metadata
 
 
 class FlashVSRRuntimeContractTests(unittest.TestCase):

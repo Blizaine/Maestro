@@ -1,3 +1,5 @@
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import { useState, useMemo, useEffect, useRef } from 'react'
 import { X, Upload, Plus, Music, Film, Mic } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
@@ -515,16 +517,17 @@ export function InputsPanel() {
   }
 
   // ── Audio / control-video handlers ─────────────────────────────────
-  const handleAddSoundtrack = async (file: File) => {
+  const handleAddSoundtrack = async (file: File | WebMediaAsset) => {
     try {
-      const result = await api.uploadAudio(file)
+      const result = file instanceof File ? await api.uploadAudio(file) : webMediaSource(file)
       setParam('audio_guide', result.path)
       setAudioGuideFilename(file.name)
       setParam('audio_prompt_type', (soundtrackVal || 'A') + (h3MediaSources ? '' : audioFlags))
-      const dur = await getMediaDuration(file)
+      const dur = file instanceof File ? await getMediaDuration(file) : file.duration
       if (dur && dur > 0) setDurationSeconds(Math.round(dur * 10) / 10)
     } catch (e) {
       console.error('Soundtrack upload failed:', e)
+      return false
     }
   }
   const removeSoundtrack = () => {
@@ -535,9 +538,9 @@ export function InputsPanel() {
     }
     if (selected === 'audio') setSelected(null)
   }
-  const handleAddControlVid = async (file: File) => {
+  const handleAddControlVid = async (file: File | WebMediaAsset) => {
     try {
-      const result = await api.uploadImage(file)  // full video kept (generic upload)
+      const result = file instanceof File ? await api.uploadImage(file) : webMediaSource(file)
       setParam('video_guide', result.path)
       setVideoGuideFilename(file.name)
       // Preserve an explicit Pose/Depth/etc. process; otherwise make a
@@ -556,7 +559,7 @@ export function InputsPanel() {
       // Source audio remains the default, with alternatives exposed in the
       // selected control tile instead of replacing the motion input.
       setParam('audio_prompt_type', `K${h3MediaSources ? '' : audioFlags}`)
-      const dur = await getMediaDuration(file)
+      const dur = file instanceof File ? await getMediaDuration(file) : file.duration
       if (dur && dur > 0) setDurationSeconds(Math.round(dur * 10) / 10)
     } catch (e) {
       console.error('Control video upload failed:', e)
@@ -581,13 +584,14 @@ export function InputsPanel() {
     }
     if (selected === 'ctrlvid') setSelected(null)
   }
-  const handleAddControlMask = async (file: File) => {
+  const handleAddControlMask = async (file: File | WebMediaAsset) => {
     try {
-      const result = await api.uploadImage(file)
+      const result = file instanceof File ? await api.uploadImage(file) : webMediaSource(file)
       setParam('video_mask', result.path)
       setVideoMaskFilename(file.name)
     } catch (e) {
       console.error('Control mask upload failed:', e)
+      return false
     }
   }
   const setH3ControlVisualMode = (mode: 'prompt' | 'whole' | 'inside' | 'outside') => {
@@ -608,9 +612,9 @@ export function InputsPanel() {
       setParam('masking_strength', Number(params.masking_strength ?? 1.0))
     }
   }
-  const handleAddGuideVid = async (file: File) => {
+  const handleAddGuideVid = async (file: File | WebMediaAsset) => {
     try {
-      const result = await api.uploadImage(file)
+      const result = file instanceof File ? await api.uploadImage(file) : webMediaSource(file)
       setParam('video_guide', result.path)
       setVideoGuideFilename(file.name)
       // Lock in the guide process letters: defaults are not hydrated into
@@ -621,7 +625,7 @@ export function InputsPanel() {
       // Real fps of the guide, probed server-side — startGeneration uses
       // it for the seconds→frames conversion on force_fps="control" models.
       setGuideVideoFps(result.fps && result.fps > 0 ? result.fps : null)
-      const dur = await getMediaDuration(file)
+      const dur = file instanceof File ? await getMediaDuration(file) : file.duration
       if (dur && dur > 0) setDurationSeconds(Math.round(dur * 10) / 10)
     } catch (e) {
       console.error('Guide video upload failed:', e)
@@ -677,7 +681,8 @@ export function InputsPanel() {
             </div>
           </div>
         ) : (
-          <AddTile label="Video to extend" icon={<Film size={18} />} onClick={() => pickFile('video/*', handleAddExtendSource)} onDropFile={handleAddExtendSource} dropAccept="video" />
+          <AddTile label="Video to extend" icon={<Film size={18} />} onClick={() => pickFile('video/*', handleAddExtendSource)} onDropFile={handleAddExtendSource} dropAccept="video"
+            urlImport={<MediaUrlImportButton kind="video" label="extension source" onFile={handleAddExtendSource} />} />
         ))}
 
         {/* Unified "Frame" tiles — start / end / injected keyframes, one concept,
@@ -719,7 +724,8 @@ export function InputsPanel() {
             imgSrc={null} selected={selected === 'audio'} onClear={removeSoundtrack}
             onSelect={() => setSelected(selected === 'audio' ? null : 'audio')} />
         ) : supportsSoundtrack && (
-          <AddTile label="Soundtrack" icon={<Music size={18} />} onClick={() => pickFile('.wav,.mp3,.flac,.ogg,.m4a,.mp4,.mov,.mkv,.webm', handleAddSoundtrack)} onDropFile={handleAddSoundtrack} />
+          <AddTile label="Soundtrack" icon={<Music size={18} />} onClick={() => pickFile('.wav,.mp3,.flac,.ogg,.m4a,.mp4,.mov,.mkv,.webm', handleAddSoundtrack)} onDropFile={handleAddSoundtrack}
+            urlImport={<MediaUrlImportButton kind="audio" label="soundtrack" onAsset={handleAddSoundtrack} />} />
         )}
 
         {/* Control video */}
@@ -728,7 +734,8 @@ export function InputsPanel() {
             imgSrc={null} videoSrc={videoGuidePreviewUrl} selected={selected === 'ctrlvid'} onClear={removeControlVid}
             onSelect={() => setSelected(selected === 'ctrlvid' ? null : 'ctrlvid')} />
         ) : supportsControlVid && (
-          <AddTile label="Control video" icon={<Film size={18} />} onClick={() => pickFile('.mp4,.webm,.mkv,.mov', handleAddControlVid)} onDropFile={handleAddControlVid} dropAccept="video" />
+          <AddTile label="Control video" icon={<Film size={18} />} onClick={() => pickFile('.mp4,.webm,.mkv,.mov', handleAddControlVid)} onDropFile={handleAddControlVid} dropAccept="video"
+            urlImport={<MediaUrlImportButton kind="video" label="control video" onAsset={handleAddControlVid} />} />
         )}
 
         {/* Guide video (motion source) — guide_custom_choices models (SCAIL-2 etc.) */}
@@ -737,7 +744,8 @@ export function InputsPanel() {
             imgSrc={null} videoSrc={videoGuidePreviewUrl} selected={selected === 'guidevid'} onClear={removeGuideVid}
             onSelect={() => setSelected(selected === 'guidevid' ? null : 'guidevid')} />
         ) : supportsGuideVid && (
-          <AddTile label="Control video" icon={<Film size={18} />} onClick={() => pickFile('.mp4,.webm,.mkv,.mov', handleAddGuideVid)} onDropFile={handleAddGuideVid} dropAccept="video" />
+          <AddTile label="Control video" icon={<Film size={18} />} onClick={() => pickFile('.mp4,.webm,.mkv,.mov', handleAddGuideVid)} onDropFile={handleAddGuideVid} dropAccept="video"
+            urlImport={<MediaUrlImportButton kind="video" label="control video" onAsset={handleAddGuideVid} />} />
         )}
 
         {/* Voice reference (ID-LoRA) — keeps the speaker's voice consistent. */}
@@ -747,7 +755,8 @@ export function InputsPanel() {
             onClear={() => { setDirectorVoiceRef(null); if (selected === 'voiceref') setSelected(null) }}
             onSelect={() => setSelected(selected === 'voiceref' ? null : 'voiceref')} />
         ) : (
-          <AddTile label="Voice ref" icon={<Mic size={18} />} onClick={() => pickFile('.wav,.mp3,.flac,.ogg,.m4a', setDirectorVoiceRef)} onDropFile={setDirectorVoiceRef} dropAccept="audio" />
+          <AddTile label="Voice ref" icon={<Mic size={18} />} onClick={() => pickFile('.wav,.mp3,.flac,.ogg,.m4a', setDirectorVoiceRef)} onDropFile={setDirectorVoiceRef} dropAccept="audio"
+            urlImport={<MediaUrlImportButton kind="audio" label="voice reference" onFile={setDirectorVoiceRef} />} />
         ))}
 
         {/* Reference images (ordered; first = main subject/landscape). Drag to reorder. */}
@@ -917,6 +926,7 @@ export function InputsPanel() {
                       >
                         <Upload size={11} /> {controlMaskName ? 'Replace' : 'Add mask'}
                       </button>
+                      <MediaUrlImportButton kind="video" label="mask video" onAsset={handleAddControlMask} />
                       {params.video_mask && (
                         <button
                           type="button"
@@ -1048,9 +1058,10 @@ function Row({ label, value }: { label: string; value: string }) {
   )
 }
 
-function AddTile({ label, icon, onClick, onDropFile, dropAccept }: {
+function AddTile({ label, icon, onClick, onDropFile, dropAccept, urlImport }: {
   label: string; icon?: React.ReactNode; onClick: () => void
   onDropFile?: (f: File) => void; dropAccept?: 'image' | 'audio' | 'video'
+  urlImport?: React.ReactNode
 }) {
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault()
@@ -1059,7 +1070,7 @@ function AddTile({ label, icon, onClick, onDropFile, dropAccept }: {
     if (dropAccept && !f.type.startsWith(`${dropAccept}/`)) return
     onDropFile(f)
   }
-  return (
+  const chooseFile = (
     <button type="button" onClick={onClick}
       onDrop={onDropFile ? handleDrop : undefined}
       onDragOver={onDropFile ? (e => e.preventDefault()) : undefined}
@@ -1068,6 +1079,10 @@ function AddTile({ label, icon, onClick, onDropFile, dropAccept }: {
       <span className="text-[11px] text-center px-2">{label}</span>
     </button>
   )
+  return urlImport ? <div className="relative w-[90px] h-[90px] shrink-0">
+    {chooseFile}
+    <div className="absolute right-0.5 top-0.5">{urlImport}</div>
+  </div> : chooseFile
 }
 
 function Tile({ role, imgSrc, videoSrc, icon, badge, selected, filledIcon, filledLabel, onPick, onClear, onSelect, onDropFile }: {

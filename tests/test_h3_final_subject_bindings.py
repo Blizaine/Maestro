@@ -57,6 +57,53 @@ def _subject_definition_lines(prompt):
 
 
 class H3FinalSubjectBindingTests(unittest.TestCase):
+    def test_shared_scene_uses_actual_shot_ordinals_after_cast_filtering(self):
+        cast = [
+            {"character_id": name.lower(), "speaker_name": name, "visual_description": name}
+            for name in ("Alex", "Riley")
+        ]
+        identities = [
+            {"type": "image", "image_intent": "identity", "role": name}
+            for name in ("Alex", "Riley")
+        ]
+        scene = {
+            "type": "image", "image_intent": "scene",
+            "role": "Alex and Riley singing on the club stage in front of a crowd",
+        }
+
+        for count in (2, 1):
+            with self.subTest(performer_count=count):
+                plan = _plan(
+                    cast[:count], [*identities[:count], scene],
+                    "Alex performs on the club stage. The camera moves closer as the light softens.",
+                )
+                compile_h3_clip_plans([plan])
+                prompt = plan["video_prompt"]
+                ordinal = count + 1
+                setting = _subject_definition_lines(prompt)[ordinal]
+                self.assertIn("the referenced physical setting", setting)
+                self.assertNotIn("Alex and Riley", setting)
+                visual = prompt.split("detailed_description:", 1)[1].split("overall_soundscape:", 1)[0]
+                self.assertIn(f"Use <Subject {ordinal}>, the same physical location shown in <Picture {ordinal}>", visual)
+                self.assertIn("fixed layout, architecture, materials, and fixtures", visual)
+                self.assertIn(f"<Picture {ordinal}> supplies only the physical venue", visual)
+                self.assertIn("identifying features follow <Picture 1>", prompt)
+                self.assertIn("the light softens", visual)
+                self.assertFalse(validate_final_h3_subject_bindings(prompt))
+
+    def test_unresolved_multiple_scene_cards_do_not_force_a_single_location(self):
+        stage, roof = (
+            {"type": "image", "image_intent": "scene", "role": name}
+            for name in ("club stage", "rooftop terrace")
+        )
+        plan = _plan([], [stage, roof], "Begin on the club stage and cut to the rooftop terrace.")
+
+        compile_h3_clip_plans([plan])
+        visual = plan["video_prompt"].split("detailed_description:", 1)[1].split("overall_soundscape:", 1)[0]
+        self.assertNotIn("the same physical location shown in", visual)
+        self.assertIn("<Subject 1> is the environment established by <Picture 1>", visual)
+        self.assertIn("<Subject 2> is the environment established by <Picture 2>", visual)
+
     def test_generic_image_roles_use_canonical_labels_for_authored_picture_bindings(self):
         subjects = [
             {

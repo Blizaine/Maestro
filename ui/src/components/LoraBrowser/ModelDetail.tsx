@@ -13,9 +13,14 @@ interface Props {
   // 'checkpoint' imports a full model (registers a finetune variant); 'lora'
   // (default) is the original adapter-download flow.
   kind?: 'lora' | 'checkpoint'
+  compatibleBases?: string[]
+  contextModel?: string
+  contextArchitecture?: string
+  contextLoraBases?: string[]
+  filterBases?: string
 }
 
-export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
+export function ModelDetail({ model, onBack, kind = 'lora', compatibleBases, contextModel, contextArchitecture, contextLoraBases, filterBases }: Props) {
   const isCheckpoint = kind === 'checkpoint'
   const startDownload = useStore(s => s.startCivitAIDownload)
   const downloads = useStore(s => s.civitDownloads)
@@ -32,12 +37,26 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
     setSettingsOpen(true)
   }, [setLoraBrowserOpen, setSettingsTab, setSettingsOpen])
 
-  const versions = model.modelVersions || []
-  const [selectedVersionIdx, setSelectedVersionIdx] = useState(0)
+  const allVersions = model.modelVersions || []
+  const versions = compatibleBases
+    ? allVersions.filter(version => compatibleBases.some(base => base.toLowerCase() === version.baseModel?.toLowerCase()))
+    : allVersions
+  const [selectedVersionIdx, setSelectedVersionIdx] = useState(() => {
+    const selectedBases = (filterBases || '').split(',')
+    return Math.max(0, versions.findIndex(version => selectedBases.includes(version.baseModel)))
+  })
   const version: CivitAIModelVersion | undefined = versions[selectedVersionIdx]
   const files = version?.files || []
-  const [selectedFileIdx, setSelectedFileIdx] = useState(0)
-  const file: CivitAIFile | undefined = files[selectedFileIdx]
+  const fileIsInstallable = (candidate: CivitAIFile) => {
+    if (candidate.type && candidate.type !== 'Model') return false
+    if (version?.baseModel === 'YuE2' && !isCheckpoint) return /\.zip$/i.test(candidate.name)
+    if (/\.(safetensors|sft)$/i.test(candidate.name)) return true
+    if (!isCheckpoint && version?.baseModel !== 'ACE Audio' && /\.zip$/i.test(candidate.name)) return true
+    return isCheckpoint && /^minimax h3$/i.test(version?.baseModel?.trim() || '') && /\.gguf$/i.test(candidate.name)
+  }
+  const [selectedFileIdx, setSelectedFileIdx] = useState<number | null>(null)
+  const file: CivitAIFile | undefined = files[selectedFileIdx ?? Math.max(0, files.findIndex(fileIsInstallable))]
+  const fileSupported = !!file && fileIsInstallable(file)
 
   const images = version?.images || []
   // CivitAI descriptions are user-supplied HTML — sanitize before rendering.
@@ -55,7 +74,19 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
   const [targetDirOverride, setTargetDirOverride] = useState('')
   // The selected version's architecture takes priority over the search filter.
   // Only an explicit folder selection should override known model metadata.
-  const autoTargetDir = localArch ? '' : browserDefaultDir || ''
+  const adapterTargets = version?.adapterTargets
+  const [adapterChoice, setAdapterChoice] = useState('')
+  const adapterArchitecture = adapterChoice || (
+    adapterTargets?.length === 1 ? adapterTargets[0].architecture :
+      adapterTargets?.find(target => target.architecture === contextArchitecture)?.architecture || localArch || ''
+  )
+  const adapterTarget = adapterTargets?.find(target => target.architecture === adapterArchitecture)
+  const [usingAsset, setUsingAsset] = useState(false)
+  const openAssetInStudio = useStore(state => state.useCivitAIAssetInStudio)
+  const autoTargetDir = adapterArchitecture || adapterTargets ? '' : browserDefaultDir || ''
+  const manualAllowed = adapterTargets == null || (adapterTargets.length === 0 && !compatibleBases)
+  const requiresAdapterChoice = !!adapterTargets?.length && !adapterArchitecture
+  const adapterReady = !requiresAdapterChoice && (adapterTargets?.length !== 0 || !!targetDirOverride)
   useEffect(() => {
     fetchLoraDirectories().then(r => setLoraDirs(r.directories)).catch(() => {})
   }, [])
@@ -65,13 +96,15 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
   const activeDownload = useMemo(() => {
     if (!file) return undefined
     return downloads.reduce<CivitAIDownload | undefined>((newest, candidate) => {
+      if (candidate.source_model_id != null && candidate.source_model_id !== model.id) return newest
+      if (candidate.source_version_id != null && candidate.source_version_id !== version?.id) return newest
       if (candidate.filename !== file.name && candidate.source_filename !== file.name) return newest
       if (!newest) return candidate
       const newestStarted = Number(newest.started_at) || 0
       const candidateStarted = Number(candidate.started_at) || 0
       return candidateStarted >= newestStarted ? candidate : newest
     }, undefined)
-  }, [downloads, file])
+  }, [downloads, file, model.id, version?.id])
 
   // ── Checkpoint import: target-architecture picker ──────────────────
   // For checkpoints we don't pick a loras directory — we pick which supported
@@ -95,7 +128,7 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
     const supportedFile = choices.findIndex(candidate =>
       /\.gguf$/i.test(candidate.name) || (/\.(safetensors|sft)$/i.test(candidate.name) && ['int4', 'w4a8', 'int8', 'bf16', 'fp16', 'fp8'].includes(candidate.metadata?.fp?.toLowerCase() || ''))
     )
-    setSelectedFileIdx(supportedFile >= 0 ? supportedFile : 0)
+    setSelectedFileIdx(supportedFile >= 0 ? supportedFile : null)
   }, [isH3Checkpoint, version])
   useEffect(() => { setH3QkvLayout('auto') }, [model.id, version?.id, file?.id])
   const [architectures, setArchitectures] = useState<CheckpointArchitecture[]>([])
@@ -131,7 +164,10 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
       .then(r => {
         if (cancelled) return
         setArchitectures(r.architectures)
-        setTargetArchitecture(r.suggested_architecture || '')
+        const suggested = r.architectures.find(target => target.architecture === r.suggested_architecture)
+        setTargetArchitecture(r.architectures.length === 1
+          ? r.architectures[0].target_id || r.architectures[0].architecture
+          : suggested?.target_id || suggested?.architecture || '')
         setCheckpointSupportReason(r.supported ? null : r.unsupported_reason)
       })
       .catch((error: unknown) => {
@@ -157,13 +193,17 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
   const fileBytes = (file?.sizeKB || 0) * 1024
   const LARGE_CKPT_BYTES = 12 * 1024 * 1024 * 1024 // 12 GB
   const [autoQuantize, setAutoQuantize] = useState(false)
+  const selectedTarget = architectures.find(target => (target.target_id || target.architecture) === targetArchitecture)
+  const canAutoQuantize = selectedTarget?.allow_auto_quantize !== false && (
+    !isH3Checkpoint || ['bf16', 'fp16'].includes(file?.metadata?.fp?.toLowerCase() || '')
+  )
   useEffect(() => {
-    if (isCheckpoint) setAutoQuantize(fileBytes > LARGE_CKPT_BYTES && (!isH3Checkpoint || ['bf16', 'fp16'].includes(file?.metadata?.fp?.toLowerCase() || '')))
-  }, [isCheckpoint, isH3Checkpoint, file, fileBytes, LARGE_CKPT_BYTES])
+    setAutoQuantize(isCheckpoint && canAutoQuantize && fileBytes > LARGE_CKPT_BYTES)
+  }, [isCheckpoint, canAutoQuantize, file, fileBytes, LARGE_CKPT_BYTES])
 
   const handleDownload = async () => {
-    if (!file || !version) return
-    if (isCheckpoint && (checkpointArchitectureLoading || checkpointSupportReason || !targetArchitecture)) return
+    if (!file || !version || !fileSupported) return
+    if (isCheckpoint ? (checkpointArchitectureLoading || checkpointSupportReason || !selectedTarget) : !adapterReady) return
 
     // Extract example prompts from image metadata
     const examplePrompts: string[] = []
@@ -200,11 +240,12 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
     setDownloadStarting(true)
     setDownloadError(null)
     try {
-      if (isCheckpoint) {
-        await startDownload({ ...common, target_arch: '', kind: 'checkpoint', target_architecture: targetArchitecture,
-          auto_quantize: autoQuantize, ...(isH3Checkpoint ? { h3_sampling_profile: h3SamplingProfile, h3_native_workflow: h3NativeWorkflow, h3_qkv_layout: h3QkvLayout } : {}) })
+      if (isCheckpoint && selectedTarget) {
+        await startDownload({ ...common, target_arch: '', kind: 'checkpoint',
+          target_architecture: selectedTarget.architecture, target_id: selectedTarget.target_id,
+          auto_quantize: canAutoQuantize && autoQuantize, ...(isH3Checkpoint ? { h3_sampling_profile: h3SamplingProfile, h3_native_workflow: h3NativeWorkflow, h3_qkv_layout: h3QkvLayout } : {}) })
       } else {
-        await startDownload({ ...common, target_arch: localArch || '', target_dir_name: targetDirOverride || autoTargetDir || undefined })
+        await startDownload({ ...common, target_arch: adapterArchitecture, target_dir_name: targetDirOverride || autoTargetDir || undefined })
       }
     } catch (error) {
       setDownloadError(error instanceof Error ? error.message : 'Could not start the download.')
@@ -264,7 +305,13 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
               <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1 block">Version</label>
               <select
                 value={selectedVersionIdx}
-                onChange={e => { setSelectedVersionIdx(Number(e.target.value)); setSelectedFileIdx(0) }}
+                onChange={event => {
+                  setSelectedVersionIdx(Number(event.target.value))
+                  setSelectedFileIdx(null)
+                  setTargetDirOverride('')
+                  setAdapterChoice('')
+                  setDownloadError(null)
+                }}
                 className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
               >
                 {versions.map((v, i) => (
@@ -281,7 +328,7 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
             <div>
               <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1 block">File</label>
               <select
-                value={selectedFileIdx}
+                value={file ? files.indexOf(file) : 0}
                 onChange={e => setSelectedFileIdx(Number(e.target.value))}
                 className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary focus:outline-none focus:border-accent-blue"
               >
@@ -302,14 +349,19 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
                 {version.baseModel}
               </span>
             )}
-            {!isCheckpoint && localArch && (
+            {!isCheckpoint && adapterArchitecture && (
               <span className="text-[10px] px-2 py-1 rounded bg-accent-blue/10 text-accent-blue">
-                Target: {localArch}
+                {adapterTarget?.name || adapterArchitecture}
               </span>
             )}
-            {!isCheckpoint && !localArch && version && (
+            {!isCheckpoint && adapterTargets?.length === 0 && version && (
               <span className="text-[10px] px-2 py-1 rounded bg-amber-500/10 text-indicator-warning">
-                Unknown architecture
+                No verified Studio model
+              </span>
+            )}
+            {fileSupported && file && (
+              <span className="text-[10px] px-2 py-1 rounded bg-bg-active text-text-secondary">
+                {/\.gguf$/i.test(file.name) ? 'GGUF' : /\.zip$/i.test(file.name) ? baseModel === 'YuE2' ? 'Artist bundle' : 'ZIP' : 'SafeTensor'}
               </span>
             )}
             {file && (
@@ -368,7 +420,7 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
                 {Object.entries(groupedArchs).map(([family, list]) => (
                   <optgroup key={family} label={family}>
                     {list.map(a => (
-                      <option key={a.architecture} value={a.architecture}>{a.name}</option>
+                      <option key={a.target_id || a.architecture} value={a.target_id || a.architecture}>{a.name}</option>
                     ))}
                   </optgroup>
                 ))}
@@ -443,7 +495,19 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
               )}
             </div>
           ) : (
-            loraDirs.length > 0 && (
+            adapterTargets && adapterTargets.length > 1 ? (
+              <label className="block text-xs text-text-secondary">
+                ACE-Step version
+                <select aria-label="ACE-Step version" value={adapterArchitecture}
+                  onChange={event => setAdapterChoice(event.target.value)}
+                  className="mt-1 w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-sm text-text-primary">
+                  <option value="">Choose the training base</option>
+                  {adapterTargets.map(target => (
+                    <option key={target.architecture} value={target.architecture}>{target.name}</option>
+                  ))}
+                </select>
+              </label>
+            ) : manualAllowed && loraDirs.length > 0 && (
               <div>
                 <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1 block">Save to Directory</label>
                 <select
@@ -461,7 +525,7 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
           )}
 
           {/* Ask-per-download int8 (checkpoint only) */}
-          {isCheckpoint && architectures.length > 0 && (!isH3Checkpoint || ['bf16', 'fp16'].includes(file?.metadata?.fp?.toLowerCase() || '')) && (
+          {isCheckpoint && selectedTarget && canAutoQuantize && (
             <label className="flex items-start gap-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -481,6 +545,34 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
 
           {/* Download button (with optional API-key advisory above) */}
           <div className="pt-2 space-y-2">
+            {file && !fileSupported && (
+              <p className="text-xs text-indicator-warning">Choose a supported model weight file from this version.</p>
+            )}
+            {activeDownload?.status === 'completed' && (activeDownload.model_type || activeDownload.adapter_architecture) && (
+              <button type="button" disabled={usingAsset}
+                onClick={async () => {
+                  setUsingAsset(true)
+                  setDownloadError(null)
+                  try {
+                    const installed = adapterTargets?.find(target => target.architecture === activeDownload.adapter_architecture)
+                    const canUseCurrent = contextLoraBases?.some(base => base.toLowerCase() === baseModel.toLowerCase())
+                      && (adapterTargets?.length === 1 || contextArchitecture === activeDownload.adapter_architecture)
+                    const modelType = activeDownload.model_type || (canUseCurrent && contextModel)
+                      || installed?.model_type || activeDownload.adapter_architecture || ''
+                    await openAssetInStudio(modelType, {
+                      adapter: activeDownload.model_type || activeDownload.music_style_id ? undefined : activeDownload.filename,
+                      artistId: activeDownload.music_style_id || undefined,
+                    })
+                  } catch (error) {
+                    setDownloadError(error instanceof Error ? error.message : 'Could not open this asset in Studio.')
+                  } finally {
+                    setUsingAsset(false)
+                  }
+                }}
+                className="w-full rounded-lg bg-accent-blue px-4 py-2 text-sm text-white disabled:opacity-50">
+                {usingAsset ? 'Opening Studio…' : 'Use in Studio'}
+              </button>
+            )}
             {downloadError && (
               <div role="alert" className="text-[11px] text-red-400 bg-red-500/10 border border-red-500/30 rounded px-2 py-1.5">{downloadError}</div>
             )}
@@ -561,7 +653,9 @@ export function ModelDetail({ model, onBack, kind = 'lora' }: Props) {
                 )}
                 <button
                   onClick={handleDownload}
-                  disabled={downloadStarting || !file || (isCheckpoint && (checkpointArchitectureLoading || !!checkpointSupportReason || !targetArchitecture))}
+                  disabled={downloadStarting || !fileSupported || (isCheckpoint
+                    ? checkpointArchitectureLoading || !!checkpointSupportReason || !selectedTarget
+                    : !adapterReady)}
                   className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-accent-blue text-white text-sm rounded-lg hover:bg-accent-blue-hover transition-colors disabled:opacity-50"
                 >
                   <Download size={14} />

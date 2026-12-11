@@ -370,6 +370,29 @@ class CreativeDialogueCompilationTests(unittest.TestCase):
         self.assertLess(compiled.index("looks from Jerry"), compiled.index(LINES[1]["text"]))
         self.assertLess(compiled.index(LINES[1]["text"]), compiled.index("folds his napkin"))
 
+    def test_compiler_prefers_tag_adjacent_speaker_id_over_cast_list(self):
+        source = structured_script()
+        output = frame(
+            "[Shot 1] Jerry Seinfeld (S1), wearing a dark blue sport coat, stands left. "
+            "Michael Scott (S2), in a bright shirt, stands center. "
+            "Ron Swanson (S3), in a brown jacket, stands right. "
+            "Jerry leans toward Michael, his skeptical expression fixed as he speaks: "
+            f"<d>[English] {LINES[0]['text']}</d> "
+            "Michael mirrors Jerry's lean with an energetic gesture as he speaks: "
+            f"<d>[English] {LINES[1]['text']}</d> "
+            "Ron shifts his weight, delivering his line with minimal movement: "
+            f"<d>[English] {LINES[2]['text']}</d>"
+        )
+
+        compiled = llm_service._compile_adaptive_h3_dialogue(source, output)
+        entries = llm_service._extract_h3_source_dialogue_entries(compiled)
+
+        self.assertEqual([entry["words"] for entry in entries], [turn["text"] for turn in LINES])
+        self.assertEqual([entry["speaker_id"] for entry in entries], [1, 2, 3])
+        self.assertIn("Jerry leans toward Michael", compiled)
+        self.assertIn("Michael mirrors Jerry's lean", compiled)
+        self.assertIn("Ron shifts his weight", compiled)
+
     def test_compiler_binds_exact_tags_and_refuses_owner_or_word_conflicts(self):
         source = structured_script()
         tagged = frame(

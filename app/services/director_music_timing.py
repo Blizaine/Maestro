@@ -169,6 +169,46 @@ def music_context(analysis, start, end):
     return {'music_cues': cues, 'percussion_activity': activity}
 
 
+def music_cut_frame_bounds(clip, *, fps, last_clip):
+    first = round(float(clip.get('start', 0)) * fps)
+    end = float(clip.get('end', 0)) * fps
+    last = math.ceil(end - 1e-7) if last_clip else round(end)
+    return first, last
+
+
+def restore_legacy_music_cuts(clips, *, fps):
+    """Recover one-to-one reviews that replaced the cuts with render times."""
+    if not clips:
+        return clips
+    render_cursor = round(float(clips[0].get('start') or 0) * fps)
+    output_cursor = render_cursor
+    restored = []
+    retimed = False
+    for index, clip in enumerate(clips):
+        native = clip.get('duration_frames')
+        output = clip.get('output_frames')
+        if (
+            type(native) is not int or native < 1
+            or type(output) is not int or output < 1
+            or clip.get('_director_source_clip_indices') != [index]
+            or clip.get('_director_segment_count') != 1
+            or not math.isclose(float(clip.get('start') or 0) * fps, render_cursor, abs_tol=1e-4)
+            or not math.isclose(float(clip.get('end') or 0) * fps, render_cursor + native, abs_tol=1e-4)
+        ):
+            # Split or merged reviews do not retain one output count per cut.
+            return clips
+        restored.append({
+            **clip,
+            'start': output_cursor / fps,
+            'end': (output_cursor + output) / fps,
+            'duration_sec': output / fps,
+        })
+        retimed = retimed or native != output
+        render_cursor += native
+        output_cursor += output
+    return restored if retimed else clips
+
+
 def prepare_music_timeline(plans, clips, *, fps, minimum_frames, maximum_frames, frame_step):
     """Keep editorial times on the output frame grid, pad only generation.
 
@@ -178,9 +218,7 @@ def prepare_music_timeline(plans, clips, *, fps, minimum_frames, maximum_frames,
     """
     result_plans, result_clips = [], []
     for index, clip in enumerate(clips):
-        first = round(float(clip.get('start', 0)) * fps)
-        end = float(clip.get('end', 0))
-        last = math.ceil(end * fps - 1e-7) if index == len(clips)-1 else round(end * fps)
+        first, last = music_cut_frame_bounds(clip, fps=fps, last_clip=index == len(clips) - 1)
         if last <= first:
             continue
         count = max(1, math.ceil((last-first) / maximum_frames))

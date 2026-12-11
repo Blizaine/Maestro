@@ -1,8 +1,49 @@
 # Maestro update history
 
-Every dated update announcement from Maestro's first public release onward, newest first. The README shows the ten most recent entries; this page keeps the complete history. Older entries describe behavior at the time of release.
+Every public release announcement from Maestro's first public release onward, newest first. The README shows recent entries; this page keeps the complete history. Older entries describe behavior at the time of release.
 
 [Back to the README](../README.md#updates) · [Detailed changelog](../CHANGELOG.md)
+
+### v4.5.1 (2026-12-09)
+
+Available on **Main and Dev**. Import and trim video or audio from supported
+links, save character references, and use experimental Qwen4 35B A3B in
+Director and Studio. Music Video can use a specified singer count, separate
+character and scene references, and preserve LTX-2.5 soundtrack cuts. The
+Gallery shows a live audio spectrum.
+
+Generate and edit locally with Ideogram 4.6 Dev FP8. Studio Image Edit offers
+SAM 3.1 selection and before/after comparison. H3 References enhancement
+preserves dialogue and speaker assignments. Use Pinokio's saved Hugging Face
+login to download the gated model on first use. Apply material changes to
+broad selections and use **Remove** to target multiple objects in one render.
+The optional GGUF CUDA kernels are now 1.0.34.
+
+[Full v4.5.1 release notes](RELEASE_NOTES_V4.5.1.md) · [Detailed changes](../CHANGELOG.md#451--2026-12-09)
+
+### v4.4.0
+
+Available on **Main and Dev**. Import and trim media from public links, save
+video clips as character references, and see a live spectrum during Gallery
+audio playback. Try experimental Qwen4 35B A3B local writers, choose a singer
+count for music-video analysis and keep soundtrack cuts aligned in LTX-2.5.
+[Release notes](RELEASE_NOTES_V4.4.0.md) · [Detailed changes](../CHANGELOG.md#440)
+
+### v4.3.1 (2026-12-02)
+
+Available on **Main and Dev**. This update expands Ming Image resolutions,
+adds Civitai filters and imports for more image, video, and audio models,
+fixes truncated Ideogram captions, and improves Windows startup recovery.
+[Release notes](RELEASE_NOTES_V4.3.1.md) · [Detailed changes](../CHANGELOG.md#431--2026-12-02)
+
+### v4.3.0 (2026-12-01)
+
+Available on **Main and Dev**. This release adds Ideogram 4.0 FP8, Ming Image
+0.2 Design, SenseNova U1.6, Kandinsky image and video upscaling, ABot-World Iris,
+LingBot-Map 2 reconstruction, and MAGI-2 Preview. It also adds NVIDIA video
+encoding, ProRes 422 export, H3 Fused Self Refiner, Sol3 attention and new
+Director retake and prompt guidance improvements.
+[Release notes](RELEASE_NOTES_V4.3.0.md) · [Detailed changes](../CHANGELOG.md#430--2026-12-01)
 
 ### v4.2.0 (2026-11-23)
 

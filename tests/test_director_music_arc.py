@@ -336,11 +336,15 @@ class MusicArcTests(unittest.TestCase):
                 planner._use_lyrics_context = False
                 clips = [{"start": index, "end": index + 1, "label": "verse"} for index in range(count)]
 
-                result = planner._plan_music_arc(clips, "A traveler crosses the country.")
+                result = planner._plan_music_arc(
+                    clips, "A traveler crosses the country.",
+                    reference_rules="SCENE PHOTO: Use the reference venue within each shot.",
+                )
 
                 self.assertEqual(len(calls), 2)
                 self.assertEqual([row["clip_index"] for row in result], list(range(count)))
                 self.assertTrue(all("fixed and exhaustive" in call["prompt"] for call in calls))
+                self.assertTrue(all("SCENE PHOTO: Use the reference venue" in call["system_prompt"] for call in calls))
                 self.assertIn("previous outline could not be normalized", calls[1]["prompt"])
                 self.assertEqual(calls[0]["json_schema"]["type"], "object")
 

@@ -307,7 +307,8 @@ function WorkflowModelSelector({ placement = 'above', selection }: ModelSelector
                 {/* Models in family */}
                 {famModels.map(model => {
                   const isSelected = model.model_type === currentModelType
-                  const help = model.selector_help
+                  const warnings = model.hardware_requirements_unmet ?? []
+                  const help = [...warnings, model.selector_help].filter(Boolean).join('\n\n')
                   return (
                     <div
                       key={model.model_type}

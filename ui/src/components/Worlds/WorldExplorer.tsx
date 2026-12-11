@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Camera, Download, Film, Loader2, RefreshCw, X } from 'lucide-react'
 import * as api from '../../api/worlds'
 import type { WorldRecord, WorldRequest, WorldRequestFields, WorldRequestReceipt } from '../../api/worlds'
+import { LingBotReconstruction } from './LingBotReconstruction'
 
 const PENDING_KEY = 'maestro.worlds.pending-request.v1'
 const MOVE_ACTIONS = [
@@ -14,7 +15,15 @@ const MOVE_ACTIONS = [
   { action: 'Look_Up', label: 'Look up' },
   { action: 'Look_Down', label: 'Look down' },
   { action: 'Wait', label: 'Wait' },
+  { action: 'Jump', label: 'Jump', irisOnly: true },
+  { action: 'Sprint', label: 'Sprint', irisOnly: true },
+  { action: 'Crouch', label: 'Crouch', irisOnly: true },
+  { action: 'Attack', label: 'Attack', irisOnly: true },
+  { action: 'Aim', label: 'Aim', irisOnly: true },
+  { action: 'Roll', label: 'Roll', irisOnly: true },
 ] as const
+
+const MAX_WORLD_INPUT_BYTES = 32 * 1024 * 1024
 
 type StoredPending = { request: WorldRequest; cancelAttempted?: boolean }
 type OwnedRequest = {
@@ -55,6 +64,10 @@ export function WorldExplorer({ open = true, onClose }: WorldExplorerProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [owned, setOwned] = useState<OwnedRequest | null>(null)
   const [description, setDescription] = useState('')
+  const [createModelType, setCreateModelType] = useState<'hy_nomas' | typeof api.IRIS_MODEL_TYPE>('hy_nomas')
+  const [startImage, setStartImage] = useState<{ id: string; name: string } | null>(null)
+  const [referenceImages, setReferenceImages] = useState<Array<{ id: string; name: string }>>([])
+  const [uploadingImages, setUploadingImages] = useState(false)
   const [eventText, setEventText] = useState('')
   const [durationMs, setDurationMs] = useState(800)
   const [acknowledged, setAcknowledged] = useState(false)
@@ -76,7 +89,13 @@ export function WorldExplorer({ open = true, onClose }: WorldExplorerProps) {
   const inFlight = Boolean(owned && !receiptIsFinal(owned.receipt))
   const activeRequestId = owned?.request.client_request_id
   const shouldPollReceipt = Boolean(owned && !receiptIsFinal(owned.receipt))
-  const generationDisabled = inFlight || !acknowledged
+  const createNeedsPixelummAck = createModelType !== api.IRIS_MODEL_TYPE
+  const selectedNeedsPixelummAck = Boolean(selected && selected.model_type !== api.IRIS_MODEL_TYPE)
+  const generationDisabled = inFlight || (selectedNeedsPixelummAck && !acknowledged)
+  const createDisabled = inFlight || (createNeedsPixelummAck && !acknowledged)
+    || (createModelType === api.IRIS_MODEL_TYPE && (!startImage || uploadingImages))
+    || !description.trim()
+  const showPixelummTerms = createNeedsPixelummAck || selectedNeedsPixelummAck
 
   const refreshWorlds = useCallback(async () => {
     setLoadingWorlds(true)
@@ -241,16 +260,84 @@ export function WorldExplorer({ open = true, onClose }: WorldExplorerProps) {
 
   const startMove = (action: typeof MOVE_ACTIONS[number]['action']) => {
     if (!selected) return
-    void startRequest({
-      operation: 'move', world_id: selected.world_id, action,
-      duration_ms: durationMs, acknowledge_pixelumm_noncommercial: true,
-    })
+    if (selected.model_type === api.IRIS_MODEL_TYPE) {
+      void startRequest({
+        operation: 'move', model_type: api.IRIS_MODEL_TYPE, world_id: selected.world_id,
+        action, duration_ms: durationMs,
+      })
+    } else {
+      void startRequest({
+        operation: 'move', world_id: selected.world_id, action,
+        duration_ms: durationMs, acknowledge_pixelumm_noncommercial: true,
+      })
+    }
   }
 
   const startEvent = () => {
     if (!selected || !eventText.trim()) return
+    if (selected.model_type === api.IRIS_MODEL_TYPE) {
+      void startRequest({
+        operation: 'continue', model_type: api.IRIS_MODEL_TYPE, world_id: selected.world_id,
+        text: eventText.trim(),
+      })
+    } else {
+      void startRequest({
+        operation: 'continue', world_id: selected.world_id, text: eventText.trim(),
+        acknowledge_pixelumm_noncommercial: true,
+      })
+    }
+  }
+
+  const uploadImage = async (file: File): Promise<{ id: string; name: string }> => {
+    if (file.size <= 0 || file.size > MAX_WORLD_INPUT_BYTES) {
+      throw new Error('World images must be smaller than 32 MiB.')
+    }
+    const uploaded = await api.uploadWorldInput(file)
+    return { id: uploaded.upload_id, name: file.name }
+  }
+
+  const chooseStartImage = async (file: File | undefined) => {
+    if (!file) return
+    setUploadingImages(true); setError(null)
+    try {
+      setStartImage(await uploadImage(file))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not upload the Iris starting image.')
+    } finally {
+      setUploadingImages(false)
+    }
+  }
+
+  const chooseReferenceImages = async (files: File[]) => {
+    if (!files.length) return
+    if (referenceImages.length + files.length > 5) {
+      setError('Iris accepts up to five optional character views.')
+      return
+    }
+    setUploadingImages(true); setError(null)
+    try {
+      const uploaded: Array<{ id: string; name: string }> = []
+      for (const file of files) uploaded.push(await uploadImage(file))
+      setReferenceImages(current => [...current, ...uploaded])
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not upload the Iris character views.')
+    } finally {
+      setUploadingImages(false)
+    }
+  }
+
+  const createWorld = () => {
+    if (createModelType === api.IRIS_MODEL_TYPE) {
+      if (!startImage) return
+      void startRequest({
+        operation: 'create', model_type: api.IRIS_MODEL_TYPE,
+        description: description.trim(), start_image_id: startImage.id,
+        reference_image_ids: referenceImages.map(image => image.id),
+      })
+      return
+    }
     void startRequest({
-      operation: 'continue', world_id: selected.world_id, text: eventText.trim(),
+      operation: 'create', description: description.trim(),
       acknowledge_pixelumm_noncommercial: true,
     })
   }
@@ -290,10 +377,10 @@ export function WorldExplorer({ open = true, onClose }: WorldExplorerProps) {
   }
 
   const downloadSavedWorld = async () => {
-    if (!selected || fileBusy || !acknowledged) return
+    if (!selected || fileBusy || (selected.model_type !== api.IRIS_MODEL_TYPE && !acknowledged)) return
     setFileBusy(true); setError(null)
     try {
-      const blob = await api.downloadWorld(selected.world_id)
+      const blob = await api.downloadWorld(selected.world_id, selected.model_type !== api.IRIS_MODEL_TYPE)
       api.triggerBrowserDownload(blob, `${selected.world_id}.wgpworld`)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not save the world file.')
@@ -303,10 +390,10 @@ export function WorldExplorer({ open = true, onClose }: WorldExplorerProps) {
   }
 
   const recordWorld = async () => {
-    if (!selected || fileBusy || !selected.recording_available || !acknowledged) return
+    if (!selected || fileBusy || !selected.recording_available || (selected.model_type !== api.IRIS_MODEL_TYPE && !acknowledged)) return
     setFileBusy(true); setError(null)
     try {
-      const blob = await api.recordWorld(selected.world_id)
+      const blob = await api.recordWorld(selected.world_id, selected.model_type !== api.IRIS_MODEL_TYPE)
       api.triggerBrowserDownload(blob, `${selected.world_id}-recording.mp4`)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Recording is unavailable.')
@@ -346,7 +433,7 @@ export function WorldExplorer({ open = true, onClose }: WorldExplorerProps) {
         {onClose && <button ref={closeButtonRef} onClick={onClose} className="rounded-md border border-border p-2 text-text-secondary hover:text-text-primary" title="Close Worlds" aria-label="Close World Explorer"><X size={15} /></button>}
       </header>
 
-      <div className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-[11px] text-text-primary">
+      {showPixelummTerms && <div className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-[11px] text-text-primary">
         <div className="font-medium">PixelUMM decoder terms</div>
         <p className="mt-0.5 text-text-secondary">Hy-Nomas Worlds uses NVIDIA PixelUMM fine-tuned decoder weights restricted to non-commercial research or evaluation.</p>
         <div className="mt-1.5 flex flex-wrap items-center gap-2">
@@ -356,7 +443,7 @@ export function WorldExplorer({ open = true, onClose }: WorldExplorerProps) {
             I will use the decoder only under these terms.
           </label>
         </div>
-      </div>
+      </div>}
 
       {error && <div role="alert" className="shrink-0 border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-[11px] text-chip-red">{error}</div>}
       {notice && <div className="shrink-0 border-b border-border bg-bg-secondary px-4 py-2 text-[11px] text-text-secondary">{notice}</div>}
@@ -386,6 +473,7 @@ export function WorldExplorer({ open = true, onClose }: WorldExplorerProps) {
                 <button key={world.world_id} onClick={() => void selectWorld(world.world_id)} disabled={inFlight} className={`w-full rounded-lg border px-2.5 py-2 text-left transition-colors disabled:opacity-50 ${selectedId === world.world_id ? 'border-accent-blue/70 bg-accent-blue/10' : 'border-border bg-bg-secondary hover:border-border-light'}`}>
                   <span className="block truncate text-xs font-medium text-text-primary">{world.title || world.description || world.world_id}</span>
                   <span className="mt-0.5 block text-[10px] text-text-muted">{world.segment_count ?? 1} saved segment{world.segment_count === 1 ? '' : 's'}</span>
+                  {world.model_type === api.IRIS_MODEL_TYPE && <span className="mt-0.5 block text-[10px] text-accent-blue">ABot-World Iris · {world.fps || 16} fps · silent</span>}
                 </button>
               ))}
             </div>
@@ -393,11 +481,27 @@ export function WorldExplorer({ open = true, onClose }: WorldExplorerProps) {
 
           <div className="mt-5 border-t border-border pt-3">
             <label htmlFor="world-description" className="mb-1.5 block text-xs font-semibold text-text-primary">Create a world</label>
-            <textarea id="world-description" value={description} onChange={event => setDescription(event.target.value)} disabled={generationDisabled} maxLength={5000} rows={4} placeholder="Describe the place and what can be seen…" className="w-full resize-y rounded-lg border border-border bg-bg-secondary px-2.5 py-2 text-xs text-text-primary outline-none placeholder:text-text-muted focus:border-accent-blue disabled:opacity-50" />
-            <button onClick={() => void startRequest({ operation: 'create', description: description.trim(), acknowledge_pixelumm_noncommercial: true })} disabled={generationDisabled || !description.trim()} className="mt-2 w-full rounded-lg bg-accent-blue px-3 py-2 text-xs font-medium text-white hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45">
+            <label htmlFor="world-create-model" className="sr-only">Model for new world</label>
+            <select id="world-create-model" aria-label="Model for new world" value={createModelType} onChange={event => setCreateModelType(event.target.value as 'hy_nomas' | typeof api.IRIS_MODEL_TYPE)} disabled={inFlight} className="mb-2 w-full rounded-lg border border-border bg-bg-secondary px-2.5 py-2 text-xs text-text-primary">
+              <option value="hy_nomas">Hy-Nomas World</option>
+              <option value={api.IRIS_MODEL_TYPE}>ABot-World Iris</option>
+            </select>
+            <textarea id="world-description" value={description} onChange={event => setDescription(event.target.value)} disabled={inFlight} maxLength={5000} rows={4} placeholder="Describe the place and what can be seen…" className="w-full resize-y rounded-lg border border-border bg-bg-secondary px-2.5 py-2 text-xs text-text-primary outline-none placeholder:text-text-muted focus:border-accent-blue disabled:opacity-50" />
+            {createModelType === api.IRIS_MODEL_TYPE && <div className="mt-2 space-y-2 rounded-lg border border-border bg-bg-secondary p-2.5">
+              <label htmlFor="iris-start-image" className="block text-[10px] font-medium text-text-secondary">Required starting image</label>
+              <input id="iris-start-image" aria-label="Iris starting image" type="file" accept="image/jpeg,image/png,image/webp" disabled={uploadingImages || inFlight} onChange={event => { void chooseStartImage(event.currentTarget.files?.[0]); event.currentTarget.value = '' }} className="block w-full text-[10px] text-text-secondary file:mr-2 file:rounded file:border-0 file:bg-bg-primary file:px-2 file:py-1 file:text-text-primary" />
+              {startImage && <div className="truncate text-[10px] text-text-muted">Ready: {startImage.name}</div>}
+              <label htmlFor="iris-reference-images" className="block text-[10px] font-medium text-text-secondary">Optional character views (up to five)</label>
+              <input id="iris-reference-images" aria-label="Iris character reference images" type="file" multiple accept="image/jpeg,image/png,image/webp" disabled={uploadingImages || inFlight || referenceImages.length >= 5} onChange={event => { void chooseReferenceImages(Array.from(event.currentTarget.files || [])); event.currentTarget.value = '' }} className="block w-full text-[10px] text-text-secondary file:mr-2 file:rounded file:border-0 file:bg-bg-primary file:px-2 file:py-1 file:text-text-primary" />
+              {referenceImages.length > 0 && <ul className="space-y-0.5 text-[10px] text-text-muted">{referenceImages.map((image, index) => <li key={image.id}>{index + 1}. {image.name}</li>)}</ul>}
+              {uploadingImages && <p className="text-[10px] text-text-muted">Uploading image…</p>}
+              <p className="text-[10px] leading-relaxed text-text-muted">Each action adds 12 frames per block at 16 fps. Iris video is silent; no audio is generated.</p>
+            </div>}
+            <button onClick={createWorld} disabled={createDisabled} className="mt-2 w-full rounded-lg bg-accent-blue px-3 py-2 text-xs font-medium text-white hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45">
               {owned && inFlight ? <span className="inline-flex items-center gap-1.5"><Loader2 size={13} className="animate-spin" /> {owned.receipt.job_status || owned.receipt.state}</span> : 'Create world'}
             </button>
           </div>
+          <LingBotReconstruction />
         </aside>
 
         <main className="min-h-0 overflow-y-auto p-4">
@@ -434,7 +538,7 @@ export function WorldExplorer({ open = true, onClose }: WorldExplorerProps) {
                     </label>
                   </div>
                   <div className="grid grid-cols-3 gap-1.5">
-                    {MOVE_ACTIONS.map(item => {
+                    {MOVE_ACTIONS.filter(item => selected.model_type === api.IRIS_MODEL_TYPE || !('irisOnly' in item)).map(item => {
                       const Icon = 'icon' in item ? item.icon : undefined
                       return (
                         <button key={item.action} onClick={() => startMove(item.action)} disabled={generationDisabled} className="flex min-h-9 items-center justify-center gap-1.5 rounded-md border border-border bg-bg-primary px-2 py-1.5 text-[10px] text-text-secondary hover:border-accent-blue/60 hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-45">
@@ -453,8 +557,8 @@ export function WorldExplorer({ open = true, onClose }: WorldExplorerProps) {
                 <section className="rounded-xl border border-border bg-bg-secondary p-3">
                   <h4 className="mb-2 text-xs font-semibold text-text-primary">World files</h4>
                   <div className="grid grid-cols-2 gap-1.5">
-                    <button onClick={() => void downloadSavedWorld()} disabled={fileBusy || !acknowledged || inFlight} className="flex items-center justify-center gap-1.5 rounded-md border border-border bg-bg-primary px-2 py-2 text-[10px] text-text-secondary hover:text-text-primary disabled:opacity-45"><Download size={12} /> Save .wgpworld</button>
-                    <button onClick={() => void recordWorld()} disabled={fileBusy || !selected.recording_available || !acknowledged || inFlight} title={selected.recording_available ? 'Concatenate saved clips' : 'No saved clip chain is available'} className="flex items-center justify-center gap-1.5 rounded-md border border-border bg-bg-primary px-2 py-2 text-[10px] text-text-secondary hover:text-text-primary disabled:opacity-45"><Film size={12} /> Record clips</button>
+                    <button onClick={() => void downloadSavedWorld()} disabled={fileBusy || (selected.model_type !== api.IRIS_MODEL_TYPE && !acknowledged) || inFlight} className="flex items-center justify-center gap-1.5 rounded-md border border-border bg-bg-primary px-2 py-2 text-[10px] text-text-secondary hover:text-text-primary disabled:opacity-45"><Download size={12} /> Save .wgpworld</button>
+                    <button onClick={() => void recordWorld()} disabled={fileBusy || !selected.recording_available || (selected.model_type !== api.IRIS_MODEL_TYPE && !acknowledged) || inFlight} title={selected.recording_available ? 'Concatenate saved clips' : 'No saved clip chain is available'} className="flex items-center justify-center gap-1.5 rounded-md border border-border bg-bg-primary px-2 py-2 text-[10px] text-text-secondary hover:text-text-primary disabled:opacity-45"><Film size={12} /> Record clips</button>
                     <button onClick={() => void captureFrame()} disabled={fileBusy || inFlight} className="col-span-2 flex items-center justify-center gap-1.5 rounded-md border border-border bg-bg-primary px-2 py-2 text-[10px] text-text-secondary hover:text-text-primary disabled:opacity-45"><Camera size={12} /> Capture saved frame</button>
                   </div>
                   {!selected.recording_available && <p className="mt-2 text-[10px] leading-relaxed text-text-muted">Recording is unavailable until this world has a saved creation and move clip chain.</p>}

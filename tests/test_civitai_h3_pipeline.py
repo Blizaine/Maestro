@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 from services.civitai_checkpoints import (
     CivitaiCheckpointError, RemoteH3Header, build_h3_definitions,
-    resolve_h3_source, verify_h3_digest,
+    refresh_civitai_download_url, resolve_h3_source, verify_h3_digest,
 )
 from models.minimax_h3.imported import normalize_imported_h3_request, normalize_imported_h3_steps
 from models.minimax_h3.minimax_h3_handler import family_handler
@@ -99,6 +99,25 @@ class TestCivitaiH3Transport(unittest.TestCase):
             resolve_h3_source({"model_id": 12, "version_id": 23, "file_id": 34}, api_key="secret-token", get=lambda *a, **k: response)
         self.assertNotIn("secret-token", str(context.exception))
         self.assertTrue(response.closed)
+
+    def test_expired_download_link_refreshes_only_the_selected_civitai_file(self):
+        fresh_url = "https://civitai.com/api/download/models/23?fileId=34&token=fresh"
+        response = Response(data={"id": 23, "modelId": 12, "files": [
+            {"id": 34, "downloadUrl": fresh_url},
+            {"id": 35, "downloadUrl": "https://civitai.com/api/download/models/23?fileId=35"},
+        ]})
+        get = Mock(return_value=response)
+        result = refresh_civitai_download_url(12, 23, 34, api_key="secret-key", get=get)
+        self.assertEqual(result, fresh_url)
+        self.assertTrue(response.closed)
+        self.assertEqual(get.call_args.args[0], "https://civitai.com/api/v1/model-versions/23")
+        self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Bearer secret-key")
+
+        wrong_version = Response(data={"id": 99, "modelId": 12, "files": [
+            {"id": 34, "downloadUrl": fresh_url},
+        ]})
+        self.assertIsNone(refresh_civitai_download_url(12, 23, 34, get=lambda *a, **k: wrong_version))
+        self.assertTrue(wrong_version.closed)
 
     def test_header_reads_only_declared_bytes_even_when_server_ignores_range(self):
         header = {"weight": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}}
