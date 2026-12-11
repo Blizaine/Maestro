@@ -18,11 +18,13 @@ import {
   resolveH3StoryboardDiscardFrames,
 } from '../../lib/h3WindowTiming'
 import { ComposerContext, ComposerToolbarItem } from './SidebarPanels'
+import { EnhancementBadge } from './EnhancementBadge'
 import { fetchWriterDrafts } from '../../api/client'
 import { LoadWriterDraftHistory } from '../WriterDraftHistory'
 import { SidebarMenu } from './SidebarMenu'
 import { Flux3PromptHelper } from './Flux3PromptHelper'
 import { MossImagePromptHelper } from './MossImagePromptHelper'
+import { Ideogram46Layout } from './Ideogram46Layout'
 
 const placeholders: Record<string, string> = {
   image: 'Describe your image...',
@@ -37,7 +39,7 @@ function estimateH3TextTokens(value: string): number {
   return Math.ceil(lexical * 1.25) + (value.trim() ? 8 : 0)
 }
 
-function useAutoGrowingTextarea(value: string, enabled = true) {
+function useAutoGrowingTextarea(value: string, enabled = true, overlay = false) {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   const fitToContent = useCallback(() => {
@@ -50,7 +52,7 @@ function useAutoGrowingTextarea(value: string, enabled = true) {
     textarea.style.height = `${textarea.scrollHeight + 2}px`
   }, [enabled])
 
-  useLayoutEffect(fitToContent, [value, fitToContent])
+  useLayoutEffect(fitToContent, [value, fitToContent, overlay])
   // The dock's hidden text mirror owns its height. Clear the expanded editor's
   // measurements on return so the ordinary prompt follows that CSS layout.
   useLayoutEffect(() => {
@@ -156,13 +158,19 @@ export function PromptInput() {
   const composer = useContext(ComposerContext)
   const compact = !!composer && !composer.expanded
   const prompt = useStore(s => s.params.prompt)
-  const promptTextareaRef = useAutoGrowingTextarea(prompt, !compact)
   const setParam = useStore(s => s.setParam)
   const generationMode = useStore(s => s.generationMode)
+  const imageWorkflow = useStore(s => s.studioImageWorkflow)
+  const isImageEdit = generationMode === 'image' && imageWorkflow === 'image_edit'
+  const hasImageReferences = useStore(s => s.imageRefs.length > 0)
+  const selectedModel = useStore(s => s.models.find(model => model.model_type === s.params.model_type))
+  const showIdeogramLayout = generationMode === 'image' && imageWorkflow === 'generate'
+    && selectedModel?.supports_image_edit_workspace && !hasImageReferences
   const editSubMode = useStore(s => s.editSubMode)
   const enhancePrompt = useStore(s => s.enhancePrompt)
   const setEnhanceOnGeneration = useStore(s => s.setEnhanceOnGeneration)
   const enhanceOnGeneration = useStore(shouldEnhanceOnGeneration)
+  const promptTextareaRef = useAutoGrowingTextarea(prompt, !compact, enhanceOnGeneration)
   const enhanceOnGenerationDefault = useStore(s => s.enhanceOnGenerationDefault)
   const setEnhanceOnGenerationDefault = useStore(s => s.setEnhanceOnGenerationDefault)
   const canDeferEnhancement = useStore(canEnhanceOnGeneration)
@@ -378,7 +386,8 @@ export function PromptInput() {
   )
   const activeWindowMatch = matchingActiveH3Phase.match(/(?:Sliding Window|Clip)\s+(\d+)\/(\d+)/i)
   const activeH3Window = activeWindowMatch ? Number(activeWindowMatch[1]) : null
-  const modePlaceholder = generationMode === 'avatar' && editSubMode === 'recast'
+  const modePlaceholder = isImageEdit ? 'Describe what to change and what to keep…'
+    : generationMode === 'avatar' && editSubMode === 'recast'
     ? 'Describe the finished video and replacement characters...'
     : generationMode === 'avatar' && editSubMode === 'restyle'
       ? 'Describe the finished video...'
@@ -413,6 +422,15 @@ export function PromptInput() {
   // and editable window plan without mounting a second prompt instance.
   return (
     <div className="relative flex grow shrink-0 basis-auto flex-col">
+      {generationMode === 'image' && selectedModel?.supports_image_edit_workspace && selectedModel.is_downloaded === false && (
+        <div className="flex flex-wrap items-center gap-x-2 border-b border-border px-3 py-2 text-xs text-text-secondary">
+          <span>
+            <a className="text-accent-blue hover:underline" href="https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-fp8"
+              target="_blank" rel="noreferrer">Grant access</a> on Hugging Face, then choose Generate or Apply Edit to download on first use.
+            {' '}Maestro uses your existing Hugging Face sign-in from <strong>Pinokio Settings → Logins</strong>.
+          </span>
+        </div>
+      )}
       {/* Enhance status indicator */}
       {isEnhancing && enhanceStatus.phase !== 'idle' && (
         <div className="flex items-center gap-1.5 px-2 py-1 text-[10px] text-text-muted bg-bg-tertiary/80 rounded-t-lg border border-b-0 border-border">
@@ -569,7 +587,7 @@ export function PromptInput() {
           </span>
         </div>
       )}
-      <div className={compact ? 'studio-prompt-field relative min-h-[120px] grow shrink-0 basis-auto' : 'relative mt-auto'}>
+      <div data-enhancement-enabled={enhanceOnGeneration || undefined} className={compact ? 'studio-prompt-field relative min-h-[120px] grow shrink-0 basis-auto' : 'relative mt-auto'}>
         {compact && (
           <div data-prompt-mirror aria-hidden="true" className="studio-prompt-mirror invisible select-none whitespace-pre-wrap break-words border border-transparent px-3 py-2 text-base md:text-sm">{prompt + ' '}</div>
         )}
@@ -592,10 +610,12 @@ export function PromptInput() {
               : modePlaceholder}
           className={`studio-prompt-textarea block w-full resize-none px-3 py-2 text-base md:text-sm text-text-primary placeholder:text-text-muted focus:outline-none transition-colors ${compact ? 'min-h-[72px] bg-transparent border border-transparent rounded-lg focus:border-border-light' : `${composer?.expanded ? 'min-h-[260px]' : 'min-h-[104px]'} bg-bg-tertiary border border-border rounded-xl focus:border-accent-blue`}`}
         />
+        {enhanceOnGeneration && <EnhancementBadge onRemove={() => setEnhanceOnGeneration(false)} />}
         {/* One portal keeps conditional helpers before the existing enhancer after model switches. */}
         <ComposerToolbarItem><div className={`${composer ? 'relative' : 'absolute right-2 bottom-2'} flex items-center justify-end gap-2`}>
         {generationMode === 'image' && modelType.startsWith('flux3') && <Flux3PromptHelper />}
         {generationMode === 'image' && modelOptions?.moss_image_prompt_helper && <MossImagePromptHelper />}
+        {showIdeogramLayout && <Ideogram46Layout prompt={prompt} resolution={resolution} onApply={caption => setParam('prompt', caption)} />}
         {isAudioOnly ? (
           /* TTS: mode-aware split button. Main button uses default mode based
              on voice-slot count; dropdown exposes both Speech and Dialogue
@@ -682,7 +702,7 @@ export function PromptInput() {
                 className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg px-3 text-left text-xs text-text-secondary hover:bg-bg-hover">
                 Enhance on generation<Check size={14} aria-hidden="true" className={enhanceOnGeneration ? 'text-accent-blue' : 'invisible'}/>
               </button>}
-              {canDeferEnhancement && <button type="button" role="menuitemcheckbox" aria-label="Use by default" aria-checked={enhanceOnGenerationDefault}
+              {canDeferEnhancement && !isImageEdit && <button type="button" role="menuitemcheckbox" aria-label="Use by default" aria-checked={enhanceOnGenerationDefault}
                 onClick={() => setEnhanceOnGenerationDefault(!enhanceOnGenerationDefault)}
                 className="flex min-h-11 w-full items-start gap-2 rounded-lg border-t border-border px-3 py-2.5 text-left text-xs text-text-secondary hover:bg-bg-hover">
                 <span aria-hidden="true" className={`mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${enhanceOnGenerationDefault ? 'border-accent-blue bg-accent-blue text-white' : 'border-text-muted'}`}>

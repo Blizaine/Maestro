@@ -12,6 +12,8 @@ import {
   supportsH3VaeUpsampling,
 } from '../../lib/h3VaeUpsampling'
 import { GalleryInput } from '../shared/GalleryInput'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
+import { flashvsrOptions } from '../../lib/flashvsr'
 
 const baseOptions = [
   { value: '', label: 'None' },
@@ -28,13 +30,7 @@ const vaeOptions = [
 // Wan2GP. These values route to the FlashVSR bridge in wgp.py's
 // perform_spatial_upsampling(); the model auto-downloads (~GB) on first use.
 // "Two Pass" = higher quality, ~2x slower.
-const flashvsrOptions = [
-  { value: 'flashvsr2', label: 'FlashVSR 2x' },
-  { value: 'flashvsr3', label: 'FlashVSR 3x' },
-  { value: 'flashvsr4', label: 'FlashVSR 4x' },
-  { value: 'flashvsr2pass2', label: 'FlashVSR Two Pass 2x' },
-  { value: 'flashvsr2pass4', label: 'FlashVSR Two Pass 4x' },
-]
+// Versioned options are shared with Tools and Editor exports.
 
 export function PostProcessing({ expanded = false }: { expanded?: boolean }) {
   const dlss = useDlssAvailability()
@@ -259,22 +255,26 @@ export function PostProcessing({ expanded = false }: { expanded?: boolean }) {
                           disabledReason={vcUploading === idx ? `Uploading ${label.toLowerCase()}…` : undefined} />}
                         <label className="text-[10px] text-text-muted uppercase tracking-wider mb-1 block">{label}</label>
                         {!ref || !ref.path ? (
-                          <div
-                            onClick={() => vcFileRefs[idx].current?.click()}
-                            className={`border-2 border-dashed border-border rounded-lg p-2 text-center cursor-pointer hover:border-accent-blue transition-colors ${
-                              vcUploading === idx ? 'opacity-50 pointer-events-none' : ''
-                            }`}
-                          >
-                            <p className="text-[11px] text-text-secondary">
-                              {vcUploading === idx ? 'Uploading...' : `Upload ${label.toLowerCase()} sample`}
-                            </p>
-                            <input
-                              ref={vcFileRefs[idx]}
-                              type="file"
-                              accept="audio/*,video/*"
-                              className="hidden"
-                              onChange={e => { const f = e.target.files?.[0]; if (f) handleVcUpload(idx, f) }}
-                            />
+                          <div className="flex min-w-0 items-center gap-2">
+                            <div
+                              onClick={() => vcFileRefs[idx].current?.click()}
+                              className={`min-w-0 flex-1 border-2 border-dashed border-border rounded-lg p-2 text-center cursor-pointer hover:border-accent-blue transition-colors ${
+                                vcUploading === idx ? 'opacity-50 pointer-events-none' : ''
+                              }`}
+                            >
+                              <p className="text-[11px] text-text-secondary">
+                                {vcUploading === idx ? 'Uploading...' : `Upload ${label.toLowerCase()} sample`}
+                              </p>
+                              <input
+                                ref={vcFileRefs[idx]}
+                                type="file"
+                                accept="audio/*,video/*"
+                                className="hidden"
+                                onChange={e => { const f = e.target.files?.[0]; if (f) handleVcUpload(idx, f) }}
+                              />
+                            </div>
+                            <MediaUrlImportButton label={voiceCloneMode === 'two' ? `${label.toLowerCase()} reference` : 'reference voice'} kind="audio"
+                              disabled={vcUploading === idx} onFile={file => handleVcUpload(idx, file)} />
                           </div>
                         ) : (
                           <div className="flex items-center gap-2 bg-bg-tertiary border border-border rounded-lg px-2 py-1.5">

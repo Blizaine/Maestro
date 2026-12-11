@@ -83,7 +83,12 @@ class H3AttentionFallbackTests(unittest.TestCase):
         attention.get_sol_attention_status = lambda: {"reason": "Triton unavailable"}
         attention.get_sla_attention_status = lambda: {"reason": "Triton unavailable"}
         messages = []
-        namespace = {"get_auto_attention": lambda: "sage2", "send_cmd": lambda *args: messages.append(args), "print": lambda *_: None}
+        namespace = {
+            "get_auto_attention": lambda: "sage2",
+            "send_cmd": lambda *args: messages.append(args),
+            "print": lambda *_: None,
+            "sagegp_runtime": SimpleNamespace(MODES=("sagegp_precise", "sagegp_fast", "sagegp_adaptive")),
+        }
         exec(self.code, namespace)
         with patch.dict(sys.modules, {"shared.attention": attention}):
             result = namespace["select"](mode, {"sol_attention": compatible, "sla_attention": compatible}, supported)
@@ -103,6 +108,19 @@ class H3AttentionFallbackTests(unittest.TestCase):
     def test_dense_auto_and_explicit_sdpa_are_retained(self):
         self.assertEqual(self.select("auto", ["sdpa", "sage2"])[0], "sage2")
         self.assertEqual(self.select("sdpa", ["sdpa", "sage2"])[0], "sdpa")
+
+    def test_saved_sagegp_request_uses_dense_attention_on_unsupported_gpu(self):
+        result, messages = self.select("sagegp_adaptive", ["sdpa", "sage2"])
+        self.assertEqual(result, "sage2")
+        self.assertTrue(any("SageGP" in message[1] for message in messages))
+
+    def test_sol3_is_retained_on_supported_h3_and_uses_dense_fallback_elsewhere(self):
+        self.assertEqual(self.select("sol3", ["sdpa", "sol3"])[0], "sol3")
+        for compatible in (False, True):
+            with self.subTest(compatible=compatible):
+                result, messages = self.select("sol3", ["sdpa", "sage2"], compatible=compatible)
+                self.assertEqual(result, "sage2")
+                self.assertTrue(any("Sol3 is unavailable" in message[1] for message in messages))
 
     def test_unrelated_models_do_not_gain_sol_support(self):
         result, messages = self.select("sol", ["sdpa", "sage2", "sol"], compatible=False)

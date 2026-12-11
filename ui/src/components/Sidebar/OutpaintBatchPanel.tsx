@@ -2,18 +2,19 @@ import { useState } from 'react'
 import { useStore } from '../../stores/useStore'
 import * as api from '../../api/client'
 import { trackMediaFlowJobs } from '../../lib/mediaFlow'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 
 export function OutpaintBatchPanel() {
   const [files, setFiles] = useState<Array<{ path: string; name: string }>>([])
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
-  const add = async (list: FileList | null) => {
-    if (!list) return
+  const add = async (selectedFiles: File[]) => {
+    if (!selectedFiles.length) return
     setBusy(true)
     setMessage('')
     try {
-      if (files.length + list.length > 256) throw new Error('A batch supports up to 256 videos.')
-      for (const file of Array.from(list)) {
+      if (files.length + selectedFiles.length > 256) throw new Error('A batch supports up to 256 videos.')
+      for (const file of selectedFiles) {
         const result = await api.uploadImage(file)
         setFiles(previous => [...previous, { path: result.path, name: file.name }])
       }
@@ -49,7 +50,10 @@ export function OutpaintBatchPanel() {
     <summary className="cursor-pointer text-text-primary">Media Flow — batch Outpaint</summary>
     <div className="space-y-2 mt-3">
       <p className="text-text-muted">Uses this canvas's proportional margins, prompt, model and quality for each full video.</p>
-      <input type="file" multiple accept="video/*" disabled={busy} onChange={event => { void add(event.target.files); event.target.value = '' }} className="w-full" />
+      <div className="flex min-w-0 items-center gap-2">
+        <input type="file" multiple accept="video/*" disabled={busy} onChange={event => { void add(Array.from(event.target.files || [])); event.target.value = '' }} className="min-w-0 w-full flex-1" />
+        <MediaUrlImportButton label="Outpaint video" kind="video" disabled={busy} onFile={file => add([file])} />
+      </div>
       <div className="max-h-36 overflow-auto">{files.map((file, index) => <div key={`${file.path}-${index}`} className="flex gap-2">
         <span className="truncate flex-1">{file.name}</span><button disabled={busy} aria-label={`Remove ${file.name}`} onClick={() => setFiles(previous => previous.filter((_, i) => i !== index))}>×</button>
       </div>)}</div>

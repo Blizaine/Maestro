@@ -1,3 +1,4 @@
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import { Mic } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
 import { GalleryInput } from '../shared/GalleryInput'
@@ -46,28 +47,31 @@ export function VoiceRefSection() {
           <Mic size={10} />
           Voice Reference (ID-LoRA)
         </span>
-        {!voiceRef ? (
-          <label className="cursor-pointer text-[10px] text-accent-blue hover:underline">
-            + Add audio
-            <input
-              type="file"
-              accept={AUDIO_ACCEPT}
-              className="hidden"
-              onChange={e => {
-                const f = e.target.files?.[0]
-                if (f) setVoiceRef(f)
-                e.target.value = ''
-              }}
-            />
-          </label>
-        ) : (
-          <button
-            onClick={() => setVoiceRef(null)}
-            className="text-[10px] text-red-400 hover:text-red-300 transition-colors"
-          >
-            Remove
-          </button>
-        )}
+        <div className="flex items-center gap-1.5">
+          {!voiceRef ? (
+            <label className="cursor-pointer text-[10px] text-accent-blue hover:underline">
+              + Add audio
+              <input
+                type="file"
+                accept={AUDIO_ACCEPT}
+                className="hidden"
+                onChange={e => {
+                  const f = e.target.files?.[0]
+                  if (f) setVoiceRef(f)
+                  e.target.value = ''
+                }}
+              />
+            </label>
+          ) : (
+            <button
+              onClick={() => setVoiceRef(null)}
+              className="text-[10px] text-red-400 hover:text-red-300 transition-colors"
+            >
+              Remove
+            </button>
+          )}
+          <MediaUrlImportButton kind="audio" label="LTX voice reference" onFile={setVoiceRef} />
+        </div>
       </div>
       {voiceRef ? (
         <div className="space-y-2">

@@ -1,8 +1,10 @@
 import { useState } from 'react'
 import { useStore } from '../../stores/useStore'
 import { FileUploadZone } from '../shared/FileUploadZone'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import * as api from '../../api/client'
 import { GalleryInput } from '../shared/GalleryInput'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 
 /**
  * SFX mode controls for MMAudio — sound effects generation.
@@ -14,6 +16,7 @@ export function SfxControls() {
   const durationSeconds = useStore(s => s.durationSeconds)
   const setDurationSeconds = useStore(s => s.setDurationSeconds)
   const [videoFilename, setVideoFilename] = useState<string | null>(null)
+  const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
 
   const sfxPrompt = ((params as unknown as Record<string, unknown>).MMAudio_prompt as string) || ''
@@ -25,25 +28,34 @@ export function SfxControls() {
       : null
   )
 
-  const handleVideoUpload = async (file: File) => {
+  const handleVideoUpload = async (media: File | WebMediaAsset) => {
     setUploading(true)
     try {
-      const result = await api.uploadImage(file)
-      setParam('video_guide' as keyof typeof params, result.path)
-      setVideoFilename(file.name)
+      if (media instanceof File) {
+        const result = await api.uploadImage(media)
+        setParam('video_guide' as keyof typeof params, result.path)
+        setVideoFilename(media.name)
+        setVideoUrl(null)
 
-      // Try to get video duration
-      const url = URL.createObjectURL(file)
-      const video = document.createElement('video')
-      video.preload = 'metadata'
-      video.onloadedmetadata = () => {
-        if (Number.isFinite(video.duration) && video.duration > 0) {
-          setDurationSeconds(Math.round(video.duration * 10) / 10)
+        // Try to get video duration
+        const url = URL.createObjectURL(media)
+        const video = document.createElement('video')
+        video.preload = 'metadata'
+        video.onloadedmetadata = () => {
+          if (Number.isFinite(video.duration) && video.duration > 0) {
+            setDurationSeconds(Math.round(video.duration * 10) / 10)
+          }
+          URL.revokeObjectURL(url)
         }
-        URL.revokeObjectURL(url)
+        video.onerror = () => URL.revokeObjectURL(url)
+        video.src = url
+      } else {
+        const source = webMediaSource(media)
+        setParam('video_guide' as keyof typeof params, source.path)
+        setVideoFilename(source.filename)
+        setVideoUrl(source.url)
+        if (source.duration_seconds > 0) setDurationSeconds(Math.round(source.duration_seconds * 10) / 10)
       }
-      video.onerror = () => URL.revokeObjectURL(url)
-      video.src = url
     } catch (e) {
       console.error('Upload failed:', e)
       return false
@@ -65,11 +77,13 @@ export function SfxControls() {
           label={uploading ? 'Uploading...' : 'Drop video to generate matching audio'}
           accept=".mp4,.webm,.avi,.mov,.mkv"
           filename={restoredVideoFilename}
-          videoUrl={restoredVideoFilename ? api.getFileUrl(restoredVideoFilename) : undefined}
+          videoUrl={videoUrl || (restoredVideoFilename ? api.getFileUrl(restoredVideoFilename) : undefined)}
           onFile={handleVideoUpload}
+          urlImport={<MediaUrlImportButton label="sound effects source video" kind="video" disabled={uploading} onAsset={handleVideoUpload} />}
           onClear={() => {
             setParam('video_guide' as keyof typeof params, undefined)
             setVideoFilename(null)
+            setVideoUrl(null)
           }}
         />
         <p className="text-[9px] text-text-muted mt-1">

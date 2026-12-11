@@ -1,3 +1,5 @@
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import { useEffect, useId, useRef, useState } from 'react'
 import { ChevronDown, FileAudio, Info, Loader2, UserPlus, UserRound, X } from 'lucide-react'
 import * as api from '../../api/client'
@@ -22,10 +24,16 @@ const AUDIO_INTENT_HELP: Record<MiniMaxH3AudioIntent, string> = {
   style: 'Follows the source timeline across windows; later windows receive silence once the clip ends. H3 borrows its sound or music style.',
   sound: 'Each window gets the same short sample. Describe the effect and when it happens in your prompt. H3 generates matching sound; it does not play or loop the exact waveform or set total duration.',
 }
+const VIDEO_INTENT_HELP = {
+  character: 'Preserve this character’s identity and appearance while generating your new scene and actions. For new dialogue in their voice, also choose Voice reference below.',
+  motion: 'Guide movement, camera, composition, or timing. This does not assign the people in this video as character identities.',
+  scene: 'Preserve the environment, lighting, and scene continuity without using incidental people as character identities.',
+}
 const VIDEO_AUDIO_ROLE_HELP: Record<MiniMaxH3VideoAudioRole, string> = {
   ignore: 'Use the video for visual guidance and ignore its soundtrack.',
   legacy: 'Generative audio guidance. H3 may change the source sounds or add new audio; the original waveform is not preserved.',
-  drive: 'Preserve this soundtrack exactly as the target timeline. It can set the output duration; later windows are silent after its end.',
+  output_only: 'Copies the source soundtrack onto the finished video after H3 generates the picture.',
+  drive: 'Preserves this soundtrack and uses it to guide the performance, including mouth movement. It can also set the output duration.',
   voice: 'Reuse vocal identity and delivery for new dialogue without copying the source words or timing.',
   style: 'Borrow sound, music, rhythm, or texture across the source timeline; later windows are silent after it ends.',
   sound: 'Reuse this clip as sound-effect timbre guidance in each window; generation places the effect from the prompt.',
@@ -33,6 +41,15 @@ const VIDEO_AUDIO_ROLE_HELP: Record<MiniMaxH3VideoAudioRole, string> = {
 
 function effectiveVideoAudioRole(reference: MiniMaxH3Reference): MiniMaxH3VideoAudioRole {
   return reference.video_audio_role ?? (reference.include_audio === false ? 'ignore' : 'legacy')
+}
+
+function hasOutputOnlySoundtrackConflict(references: MiniMaxH3Reference[]): boolean {
+  const outputOnly = references.filter(reference => reference.type === 'video'
+    && effectiveVideoAudioRole(reference) === 'output_only')
+  return outputOnly.length > 1 || (outputOnly.length === 1 && references.some(reference => (
+    (reference.type === 'audio' && reference.audio_intent === 'drive')
+    || (reference.type === 'video' && effectiveVideoAudioRole(reference) === 'drive')
+  )))
 }
 
 function referenceCounts(references: MiniMaxH3Reference[]) {
@@ -48,7 +65,8 @@ function referenceCounts(references: MiniMaxH3Reference[]) {
   return counts
 }
 
-function mediaType(file: File): MiniMaxH3ReferenceType | null {
+function mediaType(file: File | WebMediaAsset): MiniMaxH3ReferenceType | null {
+  if (!(file instanceof File)) return file.type === 'video' || file.type === 'audio' ? file.type : null
   // Prefer a recognized extension. Some iOS document providers expose M4A
   // files with a generic or video/mp4 MIME type even though they are audio.
   if (IMAGE_RE.test(file.name)) return 'image'
@@ -194,11 +212,32 @@ export function OmniReferenceSection({
   const references = scope === 'director'
     ? directorReferences
     : (params.minimax_h3_references ?? EMPTY_REFERENCES)
+  useEffect(() => {
+    const choices = modelOptions?.omni_reference_detail_choices
+    const defaultDetail = modelOptions?.omni_reference_detail_default
+    if (!choices?.length || !defaultDetail) return
+    const currentDetail = scope === 'director'
+      ? directorDetail
+      : params.minimax_h3_reference_detail
+    const supported = choices.some(([, value]) => value === currentDetail)
+    if (supported || (currentDetail == null && defaultDetail !== 'ptd768')) return
+    if (scope === 'director') setDirectorDetail(defaultDetail)
+    else setParam('minimax_h3_reference_detail', defaultDetail)
+  }, [
+    scope,
+    modelOptions,
+    directorDetail,
+    params.minimax_h3_reference_detail,
+    setDirectorDetail,
+    setParam,
+  ])
   const limits = modelOptions?.omni_reference_limits ?? {
     image: 9, video: 3, audio: 3, total: 12,
   }
   const labels = referenceLabels(references)
   const budget = referenceCounts(references)
+  const canImportVideo = budget.video < limits.video
+  const canImportAudio = budget.audio < limits.audio
 
   useEffect(() => {
     const needsVoiceLock = references.some(reference => (
@@ -227,12 +266,13 @@ export function OmniReferenceSection({
       : (useStore.getState().params.minimax_h3_references ?? [])
   )
 
-  const addFiles = async (files: File[]) => {
+  const addFiles = async (files: Array<File | WebMediaAsset>) => {
     if (disabled || uploading || files.length === 0) return false
     setUploading(true)
     setError('')
     try {
-      const next = [...references]
+      const current = currentReferences()
+      const next = [...current]
       const counts = referenceCounts(next)
       for (const file of files) {
         const type = mediaType(file)
@@ -244,9 +284,9 @@ export function OmniReferenceSection({
           setError(`Reference limit reached (${limits.image} images, ${limits.video} videos, ${limits.audio} audio; ${limits.total} total).`)
           break
         }
-        const uploaded = type === 'audio'
-          ? await api.uploadAudio(file)
-          : await api.uploadImage(file)
+        const uploaded = file instanceof File
+          ? await (type === 'audio' ? api.uploadAudio(file) : api.uploadImage(file))
+          : webMediaSource(file)
         next.push({
           id: newId(),
           type,
@@ -257,6 +297,7 @@ export function OmniReferenceSection({
           has_audio: type === 'video' ? Boolean('has_audio' in uploaded && uploaded.has_audio) : type === 'audio',
           include_audio: type === 'video' ? Boolean('has_audio' in uploaded && uploaded.has_audio) : undefined,
           audio_intent: type === 'audio' ? 'voice' : undefined,
+          video_intent: type === 'video' ? 'motion' : undefined,
           follow_timeline: type === 'video' ? true : undefined,
           role: '',
         })
@@ -264,7 +305,7 @@ export function OmniReferenceSection({
         counts.total += 1
       }
       update(next)
-      return next.length > references.length
+      return next.length > current.length
     } catch (uploadError) {
       setError(uploadError instanceof Error ? uploadError.message : 'Reference upload failed.')
       return false
@@ -277,26 +318,40 @@ export function OmniReferenceSection({
     update(references.map((reference, itemIndex) => itemIndex === index ? { ...reference, ...patch } : reference))
   }
 
-  const replaceReference = async (reference: MiniMaxH3Reference, file?: File) => {
-    if (!file || disabled || uploading) return
-    if (mediaType(file) !== reference.type) { setError(`Choose a ${reference.type} to replace this reference.`); return }
+  const replaceReference = async (reference: MiniMaxH3Reference, file?: File | WebMediaAsset) => {
+    if (!file || disabled || uploading) return false
+    if (mediaType(file) !== reference.type) { setError(`Choose a ${reference.type} to replace this reference.`); return false }
     setUploading(true)
     setError('')
     try {
-      const uploaded = reference.type === 'audio' ? await api.uploadAudio(file) : await api.uploadImage(file)
+      const uploaded = file instanceof File
+        ? await (reference.type === 'audio' ? api.uploadAudio(file) : api.uploadImage(file))
+        : webMediaSource(file)
+      const hasAudio = reference.type === 'video'
+        ? Boolean('has_audio' in uploaded && uploaded.has_audio)
+        : reference.type === 'audio'
       update(currentReferences().map(item => item.id === reference.id ? {
         ...item, path: uploaded.path, filename: file.name, url: uploaded.url,
         duration_seconds: uploaded.duration_seconds ?? null,
         source_duration_seconds: undefined,
         effective_duration_seconds: undefined,
-        has_audio: reference.type === 'video' ? Boolean('has_audio' in uploaded && uploaded.has_audio) : reference.type === 'audio',
+        has_audio: hasAudio,
+        video_audio_role: item.video_audio_role === 'output_only' && !hasAudio && !item.audio_path
+          ? 'ignore'
+          : item.video_audio_role,
       } : item))
-    } catch (error) { setError(error instanceof Error ? error.message : 'Could not replace reference.') }
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Could not replace reference.')
+      return false
+    }
     finally { setUploading(false) }
   }
 
-  const addCharacter = (character: SavedOmniCharacter) => {
-    const current = currentReferences()
+  const addCharacter = (character: SavedOmniCharacter, replaceId?: string) => {
+    const current = [...currentReferences()]
+    const insertAt = replaceId == null ? current.length : current.findIndex(reference => reference.id === replaceId)
+    if (insertAt < 0) return false
+    if (replaceId != null) current.splice(insertAt, 1)
     const currentCharacterReferences = current.filter(
       reference => reference.library_character_id === character.id && reference.image_intent !== 'object',
     )
@@ -334,8 +389,9 @@ export function OmniReferenceSection({
         has_audio: true,
       })
     }
-    if (additions.length === 0) return
-    const counts = referenceCounts([...current, ...additions])
+    if (additions.length === 0) return true
+    current.splice(insertAt, 0, ...additions)
+    const counts = referenceCounts(current)
     if (
       counts.total > limits.total
       || counts.image > limits.image
@@ -343,10 +399,11 @@ export function OmniReferenceSection({
       || counts.audio > limits.audio
     ) {
       setError(`Adding ${characterDisplayName(character.name)} would exceed this model's Omni reference limits.`)
-      return
+      return false
     }
     setError('')
-    update([...current, ...additions])
+    update(current)
+    return true
   }
 
   const saveCharacter = async () => {
@@ -427,6 +484,12 @@ export function OmniReferenceSection({
 
   const setAudioIntent = (index: number, intent: MiniMaxH3AudioIntent) => {
     const reference = references[index]
+    const next = references.map((item, position) => position === index ? {...item, audio_intent: intent} : item)
+    if (hasOutputOnlySoundtrackConflict(next)) {
+      setError('Choose one output soundtrack. An output-only track and a performance timeline cannot be selected together.')
+      return
+    }
+    setError('')
     patchReference(index, { audio_intent: intent })
     if (intent === 'drive') applyDriveDuration(Number(reference?.duration_seconds))
   }
@@ -434,6 +497,10 @@ export function OmniReferenceSection({
   const setVideoAudioRole = (index: number, role: MiniMaxH3VideoAudioRole) => {
     const reference = references[index]
     const next = references.map((item, position) => position === index ? {...item, video_audio_role: role} : item)
+    if (hasOutputOnlySoundtrackConflict(next)) {
+      setError('Choose one output soundtrack. Clear the other output-only track or performance timeline first.')
+      return
+    }
     const counts = referenceCounts(next)
     if (counts.total > limits.total || counts.audio > limits.audio) {
       setError('This soundtrack role needs an audio reference slot. Remove another reference or choose Ignore source audio.')
@@ -453,27 +520,28 @@ export function OmniReferenceSection({
     }
   }
 
-  const attachAudio = async (referenceId: string, file: File | undefined) => {
-    if (!file || disabled || uploading) return
+  const attachAudio = async (referenceId: string, file: File | WebMediaAsset | undefined) => {
+    if (!file || disabled || uploading) return false
     const type = mediaType(file)
     if (type !== 'audio' && type !== 'video') {
       setError(`${file.name} is not a supported audio file or a video with an audio track.`)
-      return
+      return false
     }
     setUploading(true)
     setError('')
     try {
-      const uploaded = await api.uploadAudio(file)
+      const uploaded = file instanceof File ? await api.uploadAudio(file) : webMediaSource(file)
       const current = currentReferences()
       update(current.map(reference => reference.id === referenceId ? {
         ...reference,
         audio_path: uploaded.path,
         audio_filename: file.name,
         audio_duration_seconds: uploaded.duration_seconds ?? null,
-        include_audio: true,
+        include_audio: !reference.video_audio_role || reference.video_audio_role === 'legacy',
       } : reference))
     } catch (uploadError) {
       setError(uploadError instanceof Error ? uploadError.message : 'Soundtrack upload failed.')
+      return false
     } finally {
       setUploading(false)
     }
@@ -498,8 +566,11 @@ export function OmniReferenceSection({
     : (params.minimax_h3_reference_detail
       ?? modelOptions?.omni_reference_detail_default
       ?? 'match')
+  const detailHelp = detail === 'ptd768'
+    ? 'PTD RefAsymOPD fixes reference preparation to a 768px short edge as part of its eight-hop recipe.'
+    : 'Match output preserves the selected output-sized preparation and avoids reference upscaling. High detail follows the official Ref2VA PDD 2048px-short-edge recipe, but can use substantially more memory and time.'
 
-  const setDetail = (next: 'match' | 'max') => {
+  const setDetail = (next: 'match' | 'max' | 'ptd768') => {
     if (scope === 'director') setDirectorDetail(next)
     else setParam('minimax_h3_reference_detail', next)
   }
@@ -589,6 +660,21 @@ export function OmniReferenceSection({
             <option value="voice">Voice reference</option><option value="drive">Music / performance timeline</option><option value="style">Music / sound style only</option><option value="sound">Sound effect reference</option>
           </select>
         </label>}
+        {reference.type === 'video' && <label className="min-w-[165px] flex-1 space-y-1 text-[11px] text-text-muted">
+          <span>Type</span>
+          <select aria-label={`${labels[index]} type`} value={reference.video_intent ?? 'motion'} disabled={disabled || !!reference.refmod_path}
+            onChange={event => patchReference(index, {
+              video_intent: event.target.value as MiniMaxH3Reference['video_intent'],
+              follow_timeline: event.target.value !== 'character',
+            })} className={fieldClass}>
+            <option value="character">Character / identity</option>
+            <option value="motion">Motion / camera</option>
+            <option value="scene">Scene</option>
+          </select>
+        </label>}
+        {reference.type === 'video' && <p className="basis-full min-w-0 text-[11px] leading-relaxed text-text-muted">
+          {VIDEO_INTENT_HELP[reference.video_intent ?? 'motion']}
+        </p>}
         {reference.type === 'audio' && <p className="basis-full min-w-0 text-[11px] leading-relaxed text-text-muted">
           {AUDIO_INTENT_HELP[reference.audio_intent ?? 'voice']}
         </p>}
@@ -611,6 +697,7 @@ export function OmniReferenceSection({
             title={VIDEO_AUDIO_ROLE_HELP[effectiveVideoAudioRole(reference)]} className={fieldClass}>
             <option value="ignore">Ignore source audio</option>
             <option value="legacy">Audio reference (generative)</option>
+            {scope === 'studio' && <option value="output_only">Keep source audio (output only)</option>}
             <option value="drive">Preserve soundtrack / performance timeline</option>
             <option value="voice">Voice reference</option>
             <option value="style">Music / sound style</option>
@@ -641,6 +728,10 @@ export function OmniReferenceSection({
           <input type="file" disabled={disabled || uploading} aria-label={`Replace ${labels[index]}`} className="sr-only"
             onChange={event => { void replaceReference(reference, event.target.files?.[0]); event.currentTarget.value = '' }} />
         </label>
+        {reference.type !== 'image' && <MediaUrlImportButton kind={reference.type}
+          label={labels[index] + ' replacement'} disabled={disabled || uploading}
+          onAsset={asset => replaceReference(reference, asset)}
+          onCharacter={character => addCharacter(character, reference.id)} />}
         {reference.type === 'video' && <>
           <label className="inline-flex min-h-8 cursor-pointer items-center hover:text-text-primary focus-within:underline">
             {reference.audio_path ? 'Replace audio' : 'Attach audio'}
@@ -648,8 +739,18 @@ export function OmniReferenceSection({
             <input type="file" disabled={disabled || uploading} aria-label={`Attach audio to ${labels[index]}`} className="sr-only"
               onChange={event => { void attachAudio(reference.id, event.target.files?.[0]); event.currentTarget.value = '' }} />
           </label>
+          <MediaUrlImportButton kind="audio" label={'audio for ' + labels[index]} disabled={disabled || uploading}
+            onAsset={asset => attachAudio(reference.id, asset)} />
           {reference.audio_path && <button type="button" disabled={disabled} title="Remove attached soundtrack"
-            onClick={() => patchReference(index, { audio_path: undefined, audio_filename: undefined, audio_duration_seconds: undefined, include_audio: reference.has_audio === true })}
+            onClick={() => patchReference(index, {
+              audio_path: undefined,
+              audio_filename: undefined,
+              audio_duration_seconds: undefined,
+              video_audio_role: reference.video_audio_role === 'output_only' && !reference.has_audio
+                ? 'ignore'
+                : reference.video_audio_role,
+              include_audio: reference.has_audio === true && effectiveVideoAudioRole(reference) === 'legacy',
+            })}
             className="flex min-h-8 min-w-0 items-center gap-1 text-text-muted hover:text-indicator-error">
             <X size={12} className="shrink-0" /><span className="truncate">{reference.audio_filename || 'Attached audio'}</span>
           </button>}
@@ -734,32 +835,40 @@ export function OmniReferenceSection({
                   placeholder="Character name"
                   className="w-full bg-bg-tertiary border border-border rounded px-2 py-1 text-[10px] text-text-primary placeholder:text-text-muted focus:outline-none focus:border-accent-blue"
                 />
-                <label className="block rounded border border-dashed border-border px-2 py-1.5 text-[9px] text-text-secondary cursor-pointer hover:border-border-light">
-                  <span className="font-medium">Image or video:</span> {characterVisual?.name || 'Choose visual reference'}
-                  <input
-                    type="file"
-                    disabled={disabled || savingCharacter}
-                    className="hidden"
-                    onChange={event => {
-                      const file = event.target.files?.[0] ?? null
-                      setCharacterVisual(file)
-                      if (file && mediaType(file) !== 'video') setUseVideoVoice(false)
-                      event.currentTarget.value = ''
-                    }}
-                  />
-                </label>
-                <label className="block rounded border border-dashed border-border px-2 py-1.5 text-[9px] text-text-secondary cursor-pointer hover:border-border-light">
-                  <span className="font-medium">Voice (optional):</span> {characterVoice?.name || 'Choose audio or video'}
-                  <input
-                    type="file"
-                    disabled={disabled || savingCharacter}
-                    className="hidden"
-                    onChange={event => {
-                      setCharacterVoice(event.target.files?.[0] ?? null)
-                      event.currentTarget.value = ''
-                    }}
-                  />
-                </label>
+                <div className="flex items-center gap-1.5">
+                  <label className="min-w-0 flex-1 rounded border border-dashed border-border px-2 py-1.5 text-[9px] text-text-secondary cursor-pointer hover:border-border-light">
+                    <span className="font-medium">Image or video:</span> {characterVisual?.name || 'Choose visual reference'}
+                    <input
+                      type="file"
+                      disabled={disabled || savingCharacter}
+                      className="hidden"
+                      onChange={event => {
+                        const file = event.target.files?.[0] ?? null
+                        setCharacterVisual(file)
+                        if (file && mediaType(file) !== 'video') setUseVideoVoice(false)
+                        event.currentTarget.value = ''
+                      }}
+                    />
+                  </label>
+                  <MediaUrlImportButton kind="video" label="character reference video"
+                    disabled={disabled || savingCharacter} onFile={setCharacterVisual} onCharacter={addCharacter} />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <label className="min-w-0 flex-1 rounded border border-dashed border-border px-2 py-1.5 text-[9px] text-text-secondary cursor-pointer hover:border-border-light">
+                    <span className="font-medium">Voice (optional):</span> {characterVoice?.name || 'Choose audio or video'}
+                    <input
+                      type="file"
+                      disabled={disabled || savingCharacter}
+                      className="hidden"
+                      onChange={event => {
+                        setCharacterVoice(event.target.files?.[0] ?? null)
+                        event.currentTarget.value = ''
+                      }}
+                    />
+                  </label>
+                  <MediaUrlImportButton kind="audio" label="character voice"
+                    disabled={disabled || savingCharacter} onFile={setCharacterVoice} />
+                </div>
                 {characterVisual && mediaType(characterVisual) === 'video' && !characterVoice && (
                   <label className="flex items-center gap-1.5 text-[9px] text-text-secondary cursor-pointer">
                     <input
@@ -838,7 +947,10 @@ export function OmniReferenceSection({
             })}
             {/* No mixed-media accept filter: iOS greys out valid audio files.
                 addFiles validates type and both per-type and total budgets. */}
-            {canAddMore && rowIndex === referenceRows.length - 1 && <MediaAddTile disabled={disabled} busy={uploading} hint="Image, video or audio" onFiles={files => void addFiles(files)} />}
+            {canAddMore && rowIndex === referenceRows.length - 1 && <MediaAddTile disabled={disabled} busy={uploading} hint="Image, video or audio" onFiles={files => void addFiles(files)}
+              urlImport={(canImportAudio || canImportVideo) && <MediaUrlImportButton label="reference"
+                kind={canImportAudio && canImportVideo ? 'any' : canImportAudio ? 'audio' : 'video'}
+                disabled={disabled || uploading} onAsset={asset => addFiles([asset])} onCharacter={addCharacter} />} />}
             {editedItem && <div id={editorId} role="group" aria-label={`${itemTitle(editedItem)} reference settings`}
               onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeEditor() } }}
               className="relative col-span-3 min-w-0 rounded-xl border border-accent-blue/40 bg-bg-tertiary p-2.5">
@@ -861,8 +973,8 @@ export function OmniReferenceSection({
           <select
             value={detail}
             disabled={disabled}
-            onChange={event => setDetail(event.target.value as 'match' | 'max')}
-            title="Match output preserves the selected output-sized preparation and avoids reference upscaling. High detail follows the official Ref2VA PDD 2048px-short-edge recipe, but can use substantially more memory and time."
+            onChange={event => setDetail(event.target.value as 'match' | 'max' | 'ptd768')}
+            title={detailHelp}
             className="bg-bg-tertiary border border-border rounded px-2 py-1 text-[9px] text-text-secondary focus:outline-none focus:border-accent-blue"
           >
             {(modelOptions?.omni_reference_detail_choices ?? [

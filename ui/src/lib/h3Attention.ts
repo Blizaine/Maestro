@@ -5,7 +5,9 @@ export function normalizeH3Attention(
   options: ModelOptions,
   requested: unknown,
 ): GenerateParams['override_attention'] {
-  if (!options.sla_attention && !options.sol_attention && !options.veda_attention) return undefined
+  if (!options.sla_attention && !options.sol_attention && !options.veda_attention && !options.minimax_h3_pika_flex) return undefined
+  // Preserve an explicit Pika Sage2 opt-out without carrying it into ordinary H3.
+  if (requested === 'sage2' && options.minimax_h3_pika_flex) return 'sage2'
   if (requested === 'sdpa') return 'sdpa'
   if (
     requested === 'veda'
@@ -16,6 +18,13 @@ export function normalizeH3Attention(
   if (requested === 'sla' && options.sla_attention) return 'sla'
   if (requested === 'sol' && options.sol_attention && options.sol_attention_status?.supported) {
     return 'sol'
+  }
+  if (requested === 'sol3' && options.sol_attention && !options.minimax_h3_pika_flex) return 'sol3'
+  if (options.minimax_h3_pika_flex) {
+    return options.sla_attention
+      && (options.sla_attention_default ?? options.minimax_h3_fused_turbo) === true
+      ? 'sla'
+      : 'sage2'
   }
   return options.sla_attention
     && (options.sla_attention_default ?? options.minimax_h3_fused_turbo) === true ? 'sla' : ''

@@ -11,9 +11,11 @@ import {
   X,
 } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import type { RepaintRegionMapping } from '../../types'
 import { VideoTimelineSelector } from '../shared/VideoTimelineSelector'
 import { GalleryInput } from '../shared/GalleryInput'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import { loadMediaInput } from '../../lib/mediaInput'
 import { InfoTooltip } from './InfoTooltip'
 import { ScailResolutionSelector } from './ScailResolutionSelector'
@@ -71,11 +73,17 @@ export function RestyleControls() {
     setPreviewError('')
   }, [])
 
-  const handleVideoUpload = useCallback(async (file: File) => {
+  const handleVideoUpload = useCallback(async (media: File | WebMediaAsset) => {
     try {
-      const result = await api.uploadImage(file)
-      const { url, duration, resolution } = await loadMediaInput(file)
-      setEditVideo(file, result.path, url, duration, resolution)
+      if (media instanceof File) {
+        const result = await api.uploadImage(media)
+        const { url, duration, resolution } = await loadMediaInput(media)
+        setEditVideo(media, result.path, url, duration, resolution)
+      } else {
+        const source = webMediaSource(media)
+        const resolution = media.width > 0 && media.height > 0 ? `${media.width}x${media.height}` : ''
+        setEditVideo(new File([], source.filename, { type: 'video/mp4' }), source.path, source.url, source.duration_seconds, resolution)
+      }
       // An edited frame is composition-specific. A new source must not
       // silently reuse a target made for the previous video.
       setTargetFrame(null, '', '')
@@ -152,6 +160,9 @@ export function RestyleControls() {
       <GalleryInput kind="video" label="Repaint source" onFile={handleVideoUpload} />
       <GalleryInput kind="image" label="Repaint edited frame" onFile={handleTargetUpload}
         getImages={() => targetFrameUrl ? [{url: targetFrameUrl, name: 'Repaint edited frame'}] : []} />
+      <div className="flex justify-end">
+        <MediaUrlImportButton label="Repaint source video" kind="video" onAsset={handleVideoUpload} />
+      </div>
       <div className="flex items-center gap-1.5">
         <Paintbrush size={13} className="shrink-0 text-accent-blue" />
         <span className="text-[10px] font-medium text-text-primary">

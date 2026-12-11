@@ -1,0 +1,39 @@
+{
+    "model": {
+        "name": "Ideogram 4.0 FP8 (Experimental)",
+        "architecture": "ideogram4_fp8",
+        "description": "Local text-to-image for posters, logos, typography and composition, up to 2048 pixels per side. Plain prompts are formatted as Ideogram captions automatically. Enhance Now creates a more detailed, editable layout. Uses Comfy-Org's FP8 package under the Ideogram Non-Commercial Model Agreement.",
+        "URLs": ["ideogram4_fp8_scaled.safetensors"],
+        "URLs2": ["ideogram4_unconditional_fp8_scaled.safetensors"],
+        "download_sources": {
+            "ideogram4_fp8_scaled.safetensors": {
+                "url": "https://huggingface.co/Comfy-Org/Ideogram-4/resolve/2aa6c75ce6d5fabded0ca4d0f76abbfaf8edc87d/diffusion_models/ideogram4_fp8_scaled.safetensors",
+                "size_bytes": 9280741285,
+                "sha256": "49a946f1b0f8bcf5eab7d3b1ecc7b453c104e034cb1b592032745692724bd306",
+                "anonymous": true
+            },
+            "ideogram4_unconditional_fp8_scaled.safetensors": {
+                "url": "https://huggingface.co/Comfy-Org/Ideogram-4/resolve/2aa6c75ce6d5fabded0ca4d0f76abbfaf8edc87d/diffusion_models/ideogram4_unconditional_fp8_scaled.safetensors",
+                "size_bytes": 9280741293,
+                "sha256": "9b359007dae162cca7591d00868feea733eb7c56e56e3a214a4d5a9a2a07cd60",
+                "anonymous": true
+            }
+        },
+        "license_name": "Ideogram Non-Commercial Model Agreement",
+        "license_url": "https://ideogram.ai/legal/non-commercial-model-agreement/",
+        "runtime_license_name": "WanGP Community License 2.0 and Apache-2.0",
+        "runtime_license_file": "app/models/ideogram4/THIRD_PARTY_NOTICES.md"
+    },
+    "prompt": "A midnight-blue art print of a small observatory above a snowy ridge. Above the dome, a clear title reads \"NIGHT WATCH\" in pale ivory block letters. Leave a generous margin around the type.",
+    "image_mode": 1,
+    "resolution": "1024x1024",
+    "num_inference_steps": 20,
+    "guidance_phases": 2,
+    "guidance_scale": 7,
+    "guidance2_scale": 3,
+    "switch_threshold": 211,
+    "sample_solver": "euler",
+    "flow_shift": 1,
+    "batch_size": 1,
+    "multi_prompts_gen_type": 2
+}

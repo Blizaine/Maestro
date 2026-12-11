@@ -1,0 +1,21 @@
+{
+  "model": {
+    "name": "Ideogram 4.6 Dev FP8 (Gated)",
+    "architecture": "ideogram46_dev_fp8",
+    "description": "Native local Ideogram 4.6 Dev text-to-image and multi-reference editing. Uses the official 12-step CFG-free sampler, Qwen3-VL-8B encoder, and Flux2 VAE. The FP8 checkpoint is gated and governed by the Ideogram 4.6 Non-Commercial Model Agreement; it is not downloaded until the user has access.",
+    "URLs": [
+      "ideogram46/ideogram46_dev_fp8/model_index.json"
+    ],
+    "license_name": "Ideogram 4.6 Non-Commercial Model Agreement",
+    "license_url": "https://ideogram.ai/legal/non-commercial-model-agreement/",
+    "runtime_license_name": "Apache-2.0",
+    "runtime_license_file": "app/models/ideogram46/UPSTREAM_SOURCE.md"
+  },
+  "prompt": "A midnight-blue art print of a small observatory above a snowy ridge. Above the dome, a clear title reads \"NIGHT WATCH\" in pale ivory block letters. Leave a generous margin around the type.",
+  "image_mode": 1,
+  "resolution": "1024x1024",
+  "num_inference_steps": 12,
+  "guidance_phases": 0,
+  "batch_size": 1,
+  "multi_prompts_gen_type": 2
+}
