@@ -18,7 +18,11 @@ export function AspectRatioGrid({ menu = false, onSelect }: { menu?: boolean; on
   const supportsUltraWide = isImage || Object.values(modelOptions?.resolution_presets || {}).some(
     preset => preset?.values?.['21:9'] != null,
   )
-  const modelRatios = supportsUltraWide
+  const resolutionPreset = useStore(s => s.resolutionPreset)
+  const supportedRatios = modelOptions?.resolution_presets?.[resolutionPreset]?.values
+  const modelRatios = modelOptions?.fixed_resolution_presets
+    ? standardRatios.filter(ratio => supportedRatios?.[ratio.value])
+    : supportsUltraWide
     ? [{ value: '21:9' as AspectRatio, icon: '━' }, ...standardRatios]
     : standardRatios
 

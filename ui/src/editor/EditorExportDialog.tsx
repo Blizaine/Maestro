@@ -103,7 +103,9 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
       : null
   })
   const project = useEditorStore(state => state.project)
-  const transparent = Boolean(overlayItemIds?.length) || project?.export.format === 'prores4444'
+  const exportFormat = overlayItemIds?.length ? 'prores4444' : project?.export.format ?? 'mp4'
+  const transparent = exportFormat === 'prores4444'
+  const prores = exportFormat !== 'mp4'
   const exportOptions = overlayItemIds?.length ? { itemIds: overlayItemIds, format: 'prores4444' as const } : undefined
   const exportJobId = useEditorStore(state => state.exportJobId)
   const exportProgress = useEditorStore(state => state.exportProgress)
@@ -167,8 +169,8 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
     option.value === (project?.export.spatial_upsampling || '')
   )) || UPSCALE_OPTIONS[0]
   const deliveryDimensions = {
-    width: dimensions.width * (transparent ? 1 : upscaleOption.scale),
-    height: dimensions.height * (transparent ? 1 : upscaleOption.scale),
+    width: dimensions.width * (prores ? 1 : upscaleOption.scale),
+    height: dimensions.height * (prores ? 1 : upscaleOption.scale),
   }
   const outputFps = project ? editorExportFps(project) : 0
   const selectedItems = project?.tracks.flatMap(track => track.items).filter(item => overlayItemIds?.includes(item.id)) || []
@@ -176,7 +178,7 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
     ? selectedItems.length ? Math.max(...selectedItems.map(item => item.start + item.duration)) - Math.min(...selectedItems.map(item => item.start)) : 0
     : editorProjectDuration(project)
   const lastExport = project?.exports?.[0]
-  const selectedEncoder = transparent ? 'software' : project?.export.encoder || 'auto'
+  const selectedEncoder = prores ? 'software' : project?.export.encoder || 'auto'
   const effectiveEncoder = selectedEncoder === 'auto'
     ? capabilities?.recommended && capabilities.recommended !== 'auto' ? capabilities.recommended : null
     : selectedEncoder
@@ -184,12 +186,13 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
     ? capabilities?.encoders[effectiveEncoder]
     : undefined
   const unavailableExplicitEncoder = capabilityState === 'ready'
-    && !transparent
+    && !prores
     && selectedEncoder !== 'auto'
     && encoderAvailable === false
   const alphaUnavailable = transparent && (capabilityState !== 'ready' || capabilities?.prores4444 !== true)
-  const exportDisabled = duration <= 0 || unavailableExplicitEncoder || alphaUnavailable
-  const finishingEnabled = !transparent && Boolean(project?.export.spatial_upsampling || (project?.export.film_grain_intensity || 0) > 0)
+  const prores422Unavailable = exportFormat === 'prores422' && (capabilityState !== 'ready' || capabilities?.prores422 !== true)
+  const exportDisabled = duration <= 0 || unavailableExplicitEncoder || alphaUnavailable || prores422Unavailable
+  const finishingEnabled = !prores && Boolean(project?.export.spatial_upsampling || (project?.export.film_grain_intensity || 0) > 0)
   const activeJobPhase = exportQueueJob?.phase || ''
   const activeJobMessage = exportQueueJob?.message || 'Preparing export'
 
@@ -235,11 +238,16 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
           <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_280px]">
             <div className="space-y-4">
               <label className="block space-y-1.5 text-[11px] font-medium uppercase tracking-wider text-text-muted">Output format
-                <select aria-label="Export format" disabled={Boolean(overlayItemIds)} value={transparent ? 'prores4444' : 'mp4'}
-                  onChange={event => setExportSettings(event.target.value === 'prores4444'
-                    ? { format: 'prores4444', encoder: 'software', spatial_upsampling: '', film_grain_intensity: 0 }
-                    : { format: 'mp4' })} className="w-full rounded-lg border border-border bg-bg-tertiary px-3 py-2 text-xs normal-case text-text-primary">
-                  <option value="mp4">MP4 · Finished video</option><option value="prores4444">MOV · ProRes 4444 with alpha</option>
+                <select aria-label="Export format" disabled={Boolean(overlayItemIds)} value={exportFormat}
+                  onChange={event => {
+                    const format = event.target.value
+                    setExportSettings(format === 'prores4444' || format === 'prores422'
+                      ? { format, encoder: 'software', spatial_upsampling: '', film_grain_intensity: 0 }
+                      : { format: 'mp4' })
+                  }} className="w-full rounded-lg border border-border bg-bg-tertiary px-3 py-2 text-xs normal-case text-text-primary">
+                  <option value="mp4">MP4 · Finished video</option>
+                  <option value="prores422">MOV · ProRes 422</option>
+                  <option value="prores4444">MOV · ProRes 4444 with alpha</option>
                 </select>
               </label>
               {transparent && <p className="rounded-lg border border-accent-blue/25 bg-accent-blue/5 p-3 text-[11px] leading-relaxed text-text-secondary">
@@ -256,7 +264,7 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
                     onChange={event => setExportSettings({ filename: safeFilename(event.target.value) })}
                     className="min-w-0 flex-1 bg-transparent px-3 py-2 text-xs text-text-primary outline-none"
                   />
-                  <span className="border-l border-border px-2.5 text-[10px] text-text-muted">{transparent ? '.mov' : '.mp4'}</span>
+                  <span className="border-l border-border px-2.5 text-[10px] text-text-muted">{prores ? '.mov' : '.mp4'}</span>
                 </div>
               </div>
 
@@ -278,7 +286,7 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
                 </div>
               </div>
 
-              <div hidden={transparent} className="space-y-1.5" data-testid="editor-delivery-presets">
+              <div hidden={prores} className="space-y-1.5" data-testid="editor-delivery-presets">
                 <div className="text-[11px] font-medium uppercase tracking-wider text-text-muted">Delivery preset</div>
                 <div className="grid gap-1.5 sm:grid-cols-3">
                   {DELIVERY_PRESETS.map(preset => {
@@ -326,13 +334,14 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
                   <label htmlFor="editor-export-codec" className="text-[11px] font-medium uppercase tracking-wider text-text-muted">Codec</label>
                   <select
                     id="editor-export-codec"
-                    value={transparent ? 'prores4444' : project.export.codec}
-                    disabled={transparent}
+                    value={prores ? exportFormat : project.export.codec}
+                    disabled={prores}
                     onChange={event => setExportSettings({ codec: event.target.value as EditorExportSettings['codec'] })}
                     className="w-full rounded-lg border border-border bg-bg-tertiary px-2.5 py-2 text-xs text-text-primary outline-none focus:border-accent-blue/60"
                   >
                     <option value="h264">H.264 · Most compatible</option>
                     {transparent && <option value="prores4444">ProRes 4444 · Alpha</option>}
+                    {exportFormat === 'prores422' && <option value="prores422">ProRes 422</option>}
                     <option value="h265">H.265 · Smaller master</option>
                   </select>
                 </div>
@@ -341,8 +350,8 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
                   <select
                     id="editor-export-encoder"
                     data-testid="editor-export-encoder"
-                    value={transparent ? 'software' : project.export.encoder || 'auto'}
-                    disabled={transparent}
+                    value={selectedEncoder}
+                    disabled={prores}
                     onChange={event => setExportSettings({ encoder: event.target.value as EditorExportSettings['encoder'] })}
                     className="w-full rounded-lg border border-border bg-bg-tertiary px-2.5 py-2 text-xs text-text-primary outline-none focus:border-accent-blue/60"
                   >
@@ -371,10 +380,11 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
                       </span>
                     )}
                     {transparent && capabilityState === 'ready' && (capabilities?.prores4444 ? 'Ready · Software ProRes 4444 with alpha' : 'ProRes 4444 is unavailable in this FFmpeg build.')}
-                    {!transparent && capabilityState === 'ready' && effectiveEncoder && encoderAvailable === true && (
+                    {exportFormat === 'prores422' && capabilityState === 'ready' && (capabilities?.prores422 ? 'Ready · Software ProRes 422' : 'ProRes 422 is unavailable in this FFmpeg build.')}
+                    {!prores && capabilityState === 'ready' && effectiveEncoder && encoderAvailable === true && (
                       <>Ready · {encoderLabel(effectiveEncoder)}{selectedEncoder === 'auto' ? ` recommended by Auto` : ''}</>
                     )}
-                    {!transparent && capabilityState === 'ready' && effectiveEncoder && encoderAvailable === false && (
+                    {!prores && capabilityState === 'ready' && effectiveEncoder && encoderAvailable === false && (
                       <>{encoderLabel(effectiveEncoder)} is unavailable here. Choose Auto or Software to export.</>
                     )}
                   </div>
@@ -382,9 +392,9 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
               </div>
 
               <div className="space-y-1.5">
-                <label hidden={transparent} className="text-[11px] font-medium uppercase tracking-wider text-text-muted">Quality</label>
+                <label hidden={prores} className="text-[11px] font-medium uppercase tracking-wider text-text-muted">Quality</label>
                 <div className="grid grid-cols-3 gap-1.5">
-                  {!transparent && QUALITY.map(option => (
+                  {!prores && QUALITY.map(option => (
                     <button
                       key={option.value}
                       type="button"
@@ -413,7 +423,7 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
                 </span>
               </button>
 
-              <div hidden={transparent} className="space-y-3 rounded-xl border border-border bg-bg-tertiary p-3" data-testid="editor-export-finishing">
+              <div hidden={prores} className="space-y-3 rounded-xl border border-border bg-bg-tertiary p-3" data-testid="editor-export-finishing">
                 <div className="flex items-start gap-2">
                   <span className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-md bg-cta/10 text-cta">
                     <Sparkles size={12} />
@@ -494,7 +504,7 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
                   <div className="flex justify-between gap-3"><dt className="text-text-muted">Delivered frame</dt><dd className="font-mono text-text-primary">{deliveryDimensions.width}×{deliveryDimensions.height}</dd></div>
                   <div className="flex justify-between gap-3"><dt className="text-text-muted">Rate</dt><dd className="font-mono text-text-secondary">{outputFps.toFixed(outputFps % 1 ? 2 : 0)} fps</dd></div>
                   <div className="flex justify-between gap-3"><dt className="text-text-muted">Duration</dt><dd className="font-mono text-text-secondary">{formatEditorTime(duration)}</dd></div>
-                  <div className="flex justify-between gap-3"><dt className="text-text-muted">Format</dt><dd className="text-right text-text-secondary">{transparent ? 'MOV · ProRes 4444 · Alpha' : `MP4 · ${project.export.codec.toUpperCase()}`}</dd></div>
+                  <div className="flex justify-between gap-3"><dt className="text-text-muted">Format</dt><dd className="text-right text-text-secondary">{transparent ? 'MOV · ProRes 4444 · Alpha' : prores ? 'MOV · ProRes 422' : `MP4 · ${project.export.codec.toUpperCase()}`}</dd></div>
                 </dl>
                 <div className="mt-3 rounded-lg border border-border bg-bg-secondary px-2.5 py-2 text-[11px] leading-relaxed text-text-secondary" data-testid="editor-export-stage-summary">
                   {finishingEnabled ? (
@@ -588,7 +598,7 @@ export function EditorExportDialog({ open, onClose, overlayItemIds }: { open: bo
                   {exportQueueStatus === 'cancelled' ? 'Cancelling…' : 'Cancel export'}
                 </button>
               ) : (
-                <p className="text-[11px] leading-relaxed text-text-muted">Export creates a new {transparent ? 'MOV with alpha' : 'MP4'} and does not alter the timeline or source media.</p>
+                <p className="text-[11px] leading-relaxed text-text-muted">Export creates a new {transparent ? 'MOV with alpha' : prores ? 'ProRes MOV' : 'MP4'} and does not alter the timeline or source media.</p>
               )}
               <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:justify-end">
                 {!exportJobId && (

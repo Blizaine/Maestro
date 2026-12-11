@@ -44,6 +44,8 @@ const videoCodecOptions = [
   { value: 'libx264_lossless', label: 'H.264 Lossless' },
   { value: 'libx265_8', label: 'H.265 CRF 8' },
   { value: 'libx265_28', label: 'H.265 CRF 28 (Fast)' },
+  { value: 'h264_nvenc', label: 'H.264 NVIDIA (CPU fallback)' },
+  { value: 'hevc_nvenc', label: 'H.265 NVIDIA (CPU fallback)' },
 ]
 
 const imageCodecOptions = [
@@ -1041,6 +1043,14 @@ export function AutoPerformanceCard() {
           )}
           <div className="flex gap-3">
             <button className="hover:text-text-primary underline" onClick={() => void loadSystemDetect()}>Refresh learning</button>
+            <button className="hover:text-text-primary underline" onClick={async () => {
+              try {
+                await api.clearTritonCache()
+                showToast('Triton cache cleared. Kernels will rebuild as needed.')
+              } catch (error) {
+                showToast(error instanceof Error ? error.message : 'Could not clear the Triton cache')
+              }
+            }}>Clear Triton cache</button>
             {(detect?.learning?.completed_renders ?? 0) > 0 && (
               <button className="hover:text-text-primary underline" onClick={async () => {
                 try {
@@ -1312,6 +1322,15 @@ export function SystemSettingsPanel() {
             })()} Lower = more headroom for spikes (long videos, VAE decode). Takes effect on next model load.
           </p>
         </div>
+        <label className="flex items-center gap-2 text-xs text-text-secondary">
+          <input
+            type="checkbox"
+            checked={systemConfig.keep_loras_loaded === true}
+            onChange={event => updateConfig({ keep_loras_loaded: event.target.checked })}
+            className="accent-[var(--accent)]"
+          />
+          Reuse unchanged LoRAs when RAM permits
+        </label>
       </div>
     </>
   )
@@ -1394,6 +1413,16 @@ export function SystemSettingsPanel() {
           options={videoCodecOptions}
           onChange={val => updateConfig({ video_output_codec: val })}
         />
+
+        <label className="flex items-center gap-2 text-xs text-text-secondary">
+          <input
+            type="checkbox"
+            checked={systemConfig.background_video_save === true}
+            onChange={event => updateConfig({ background_video_save: event.target.checked })}
+            className="accent-[var(--accent)]"
+          />
+          Save single-window H3 Frames videos in the background (experimental)
+        </label>
 
         <SelectField
           label="Image Codec"

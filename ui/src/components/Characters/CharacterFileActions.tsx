@@ -3,6 +3,7 @@ import { Download, Loader2, Upload, Mic } from 'lucide-react'
 import * as api from '../../api/client'
 import type { SavedOmniCharacter } from '../../types'
 import { characterDisplayName } from '../../lib/characters'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 
 const buttonClass = 'inline-flex items-center justify-center gap-1 rounded px-1.5 py-1 text-[10px] text-accent-blue hover:bg-bg-hover disabled:opacity-40 disabled:cursor-not-allowed'
 
@@ -104,10 +105,13 @@ export function CharacterVoiceButton({ character }: { character: SavedOmniCharac
     }
   }
   return <div className="min-w-0">
-    <button type="button" onClick={() => input.current?.click()} disabled={busy} className={buttonClass}
-      aria-label={`${character.voice ? 'Replace' : 'Add'} voice for ${characterDisplayName(character.name)}`}>
-      {busy ? <Loader2 size={11} className="animate-spin" /> : <Mic size={11} />}{character.voice ? 'Replace voice' : 'Add voice'}
-    </button>
+    <div className="flex items-center gap-1.5">
+      <button type="button" onClick={() => input.current?.click()} disabled={busy} className={buttonClass}
+        aria-label={`${character.voice ? 'Replace' : 'Add'} voice for ${characterDisplayName(character.name)}`}>
+        {busy ? <Loader2 size={11} className="animate-spin" /> : <Mic size={11} />}{character.voice ? 'Replace voice' : 'Add voice'}
+      </button>
+      <MediaUrlImportButton label="character voice" kind="audio" disabled={busy} onFile={file => run(file)} />
+    </div>
     <input ref={input} type="file" className="hidden" accept="audio/*,video/*" onChange={event => void run(event.target.files?.[0])} />
     {error && <p role="alert" className="text-[10px] text-indicator-error break-words">{error}</p>}
   </div>

@@ -52,7 +52,7 @@ def planning_reference_inputs(params: dict) -> dict:
 
 def _identity_card(item: dict) -> bool:
     return (
-        item.get("type") == "image" and item.get("image_intent", "identity") == "identity"
+        item.get("type") == "image" and (item.get("image_intent") or "identity") == "identity"
     ) or (
         item.get("type") == "video" and item.get("video_intent") == "character"
     )

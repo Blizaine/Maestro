@@ -1,0 +1,100 @@
+.gallery-audio-player {
+  --audio-accent: var(--color-accent-blue);
+  position: absolute;
+  inset: 0;
+  isolation: isolate;
+  background:
+    radial-gradient(ellipse at 50% 44%, color-mix(in srgb, var(--audio-accent) 17%, transparent), transparent 62%),
+    radial-gradient(ellipse at 94% -18%, color-mix(in srgb, var(--color-accent-cool-to) 27%, transparent), transparent 57%),
+    var(--color-media-canvas);
+}
+
+.gallery-audio-player__art {
+  position: absolute;
+  inset: 0 0 clamp(3.75rem, 8vw, 6.3rem);
+  display: grid;
+  place-items: center;
+}
+
+.gallery-audio-player__art::before {
+  position: absolute;
+  inset: 0;
+  content: '';
+  background-image:
+    linear-gradient(to right, #ffffff0d 1px, transparent 1px),
+    linear-gradient(to bottom, #ffffff0d 1px, transparent 1px);
+  background-size: 28px 28px;
+  mask-image: radial-gradient(ellipse at center, black, transparent 69%);
+  pointer-events: none;
+}
+
+.gallery-audio-player__spectrum {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.gallery-audio-player__play {
+  position: relative;
+  translate: 0 16%;
+  display: grid;
+  place-items: center;
+  width: clamp(2.5rem, 5vw, 3.875rem);
+  aspect-ratio: 1;
+  border: 1px solid color-mix(in srgb, var(--audio-accent) 72%, white 28%);
+  border-radius: 50%;
+  background: var(--audio-accent);
+  color: var(--color-media-canvas);
+  box-shadow:
+    0 0 0 6px color-mix(in srgb, var(--audio-accent) 12%, transparent),
+    0 5px 28px color-mix(in srgb, var(--audio-accent) 22%, transparent);
+  cursor: pointer;
+}
+
+.gallery-audio-player__play:hover {
+  background: var(--color-accent-blue-hover);
+}
+
+.gallery-audio-player__play:focus-visible {
+  outline: 2px solid white;
+  outline-offset: 4px;
+}
+
+.gallery-audio-player__play svg.lucide-play {
+  translate: 1px 0;
+}
+
+.gallery-audio-player__controls {
+  position: absolute;
+  inset: auto clamp(0.6rem, 3vw, 2rem) clamp(0.3rem, 2vw, 1.3rem);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  gap: 0.3rem;
+  color-scheme: dark;
+}
+
+.gallery-audio-player__controls p {
+  overflow: hidden;
+  max-width: min(100%, 36rem);
+  margin: 0;
+  color: #ffffffb8;
+  font-size: clamp(0.625rem, 1.2vw, 0.8rem);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gallery-audio-player__controls audio {
+  width: min(100%, 27rem);
+  height: clamp(2rem, 5vw, 2.6rem);
+}
+
+.gallery-audio-thumbnail {
+  background:
+    radial-gradient(ellipse at center, color-mix(in srgb, var(--color-accent-blue) 23%, transparent), transparent 73%),
+    var(--color-media-canvas);
+  color: var(--color-accent-blue);
+}

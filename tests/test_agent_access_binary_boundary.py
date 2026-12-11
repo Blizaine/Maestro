@@ -173,6 +173,30 @@ def setup(
     return boundary, runtime, journal
 
 
+@pytest.mark.parametrize("path", [
+    "/api/v1/models/minimax_h3/download",
+    "/api/v1/director/pipelines/example/rejoin",
+])
+def test_empty_agent_action_is_authorized_and_replayed(tmp_path, path):
+    calls = []
+
+    async def app(scope, receive, send):
+        calls.append(await receive())
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": b'{"accepted":true}'})
+
+    boundary, _, _ = setup(tmp_path, app)
+    scope = request_scope(body=b"", key="empty", content_type="", path=path)
+    scope["headers"] = [(name, value) for name, value in scope["headers"] if name != b"content-type"]
+    assert response_status(run_request(boundary, scope, b"")) == 200
+    assert response_body(run_request(boundary, scope, b"")) == b'{"accepted":true}'
+    assert calls == [{"type": "http.request", "body": b"", "more_body": False}]
+
+    rejected = run_request(boundary, scope, b"unexpected bytes")
+    assert response_status(rejected) == 400
+    assert len(calls) == 1
+
+
 def test_multipart_is_spooled_hashed_replayed_once_and_cleaned(tmp_path):
     body = multipart("maestro-boundary-1", image=b"image-content" * 4096)
     calls = []

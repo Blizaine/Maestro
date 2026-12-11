@@ -383,7 +383,8 @@ async function measure(page, width, baseline = false) {
 
     const toolbarButtons = [
       page.getByRole('button', {name: 'Upload media'}),
-      page.getByRole('button', {name: 'Add text title'}),
+      page.getByRole('button', {name: 'Import from URL', exact: true}),
+      page.getByRole('button', {name: 'Add text or graphic overlay'}),
       page.getByRole('button', {name: 'Create animated title'}),
     ];
     for (const button of toolbarButtons) {
@@ -394,13 +395,23 @@ async function measure(page, width, baseline = false) {
     assert.ok(filterBounds && filterBounds.height >= 32, `Filter buttons remain touch-usable: ${JSON.stringify(filterBounds)}`);
     assert.equal(await toolbar.getByRole('button', {name: 'Upload media'}).getAttribute('title'), 'Upload media');
 
+    const importLink = toolbar.getByRole('button', {name: 'Import from URL', exact: true});
+    assert.equal(await importLink.getAttribute('aria-haspopup'), 'dialog');
+    await importLink.click();
+    const urlDialog = page.getByRole('dialog', {name: 'Import from URL', exact: true});
+    await urlDialog.waitFor();
+    await urlDialog.getByRole('textbox', {name: 'Media URL', exact: true}).waitFor();
+    await urlDialog.getByRole('button', {name: 'Close URL import', exact: true}).click();
+    await urlDialog.waitFor({state: 'detached'});
+
     await page.getByRole('button', {name: 'Create animated title'}).click();
     const titleDialog = page.getByRole('dialog', {name: 'Create animated title'});
     await titleDialog.waitFor();
     await page.getByRole('button', {name: 'Close animated title'}).click();
     await titleDialog.waitFor({state: 'detached'});
 
-    await page.getByRole('button', {name: 'Add text title'}).click();
+    await page.getByRole('button', {name: 'Add text or graphic overlay'}).click();
+    await page.getByRole('menuitem', {name: 'Text title', exact: true}).click();
     const titleText = await page.evaluate(() => {
       const project = window.editorStore.getState().project;
       return project.tracks.flatMap(track => track.items).find(item => item.text === 'Your title')?.text;

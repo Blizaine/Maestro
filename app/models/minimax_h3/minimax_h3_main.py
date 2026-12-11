@@ -4177,7 +4177,33 @@ class MiniMaxH3Model:
         if dmad:
             self.scheduler.set_shift(12.0)
             self.audio_scheduler.set_shift(2.0)
-        self.scheduler.set_solver("euler" if dmad or hyperflow_tables is not None or hyperflow_flash else self.sample_solver)
+        runtime_sample_solver = self.sample_solver
+        try:
+            refiner_setting = int(_kwargs.get("self_refiner_setting", 0) or 0)
+        except (TypeError, ValueError) as error:
+            raise ValueError("H3 Self Refiner setting must be Disabled, P1, or P2.") from error
+        if refiner_setting not in (0, 1, 2):
+            raise ValueError("H3 Self Refiner setting must be Disabled, P1, or P2.")
+        fused_refiner_enabled = self._fused_turbo and refiner_setting > 0
+        requested_solver = str(_kwargs.get("sample_solver") or "").strip().lower()
+        if self._fused_turbo:
+            if requested_solver in ("euler", "res_multistep"):
+                runtime_sample_solver = requested_solver
+            elif requested_solver not in ("", "default"):
+                raise ValueError("H3 Fused supports the RES Multistep or Euler sampler.")
+        if fused_refiner_enabled:
+            if runtime_sample_solver != "euler":
+                raise ValueError("H3 Fused Self Refiner requires the Euler sampler.")
+            if _kwargs.get("skip_steps_cache_type") not in (None, ""):
+                raise ValueError("H3 Fused Self Refiner requires No Skipping.")
+            request_cache = getattr(self.transformer, "cache", None)
+            if getattr(request_cache, "cache_type", "") not in (None, ""):
+                raise ValueError("H3 Fused Self Refiner requires No Skipping.")
+        self.scheduler.set_solver(
+            "euler"
+            if dmad or hyperflow_tables is not None or hyperflow_flash
+            else runtime_sample_solver
+        )
         self.scheduler.set_timesteps(scheduler_points, device=self.device)
         self.audio_scheduler.set_timesteps(scheduler_points, device=self.device)
         if pi_steps:
@@ -4414,7 +4440,7 @@ class MiniMaxH3Model:
         if editable_mask_rows is not None and mask_mode == "grouped_rows":
             if self.vdn:
                 raise ValueError("H3 grouped-mask editing uses ordinary H3 attention; select the First / Last model without VDN")
-            if offload.shared_state.get("_attention") in ("sol", "sla", "veda"):
+            if offload.shared_state.get("_attention") in ("sol", "sol3", "sla", "veda"):
                 raise ValueError("H3 Grouped Rows requires dense attention; select SDPA or SageAttention")
             group_order, group_inverse, fixed_rows = grouped_rows(editable_mask_rows)
         position_ids = layout.position_ids.to(self.device)
@@ -4455,6 +4481,8 @@ class MiniMaxH3Model:
             0,
             target_video_row_count - layout.num_target_condition_video_rows,
         )
+        if fused_refiner_enabled and generated_video_row_count == 0:
+            raise ValueError("H3 Fused Self Refiner requires generated video frames.")
         conditioned_audio_latents = min(
             num_audio_latents,
             layout.num_target_condition_audio_latents,
@@ -4562,9 +4590,32 @@ class MiniMaxH3Model:
 
         if callback is not None:
             callback(-1, None, True, override_num_inference_steps=len(timesteps))
+        video_refiner = audio_refiner = refiner_generator = None
+        refine_fused_h3_euler_step = replace_fused_h3_refiner_targets = None
+        if fused_refiner_enabled:
+            from .fused_turbo_self_refiner import (
+                create_fused_h3_self_refiners,
+                refine_fused_h3_euler_step,
+                replace_fused_h3_refiner_targets,
+            )
+
+            video_refiner, audio_refiner = create_fused_h3_self_refiners(
+                refiner_setting,
+                _kwargs.get("self_refiner_plan"),
+                float(_kwargs.get("self_refiner_f_uncertainty", 0.0) or 0.0),
+                float(
+                    0.999
+                    if _kwargs.get("self_refiner_certain_percentage") is None
+                    else _kwargs["self_refiner_certain_percentage"]
+                ),
+                model_steps,
+            )
+            refiner_generator = torch.Generator(device=video_rows.device).manual_seed(
+                int(request_seed) + 2
+            )
         old_audio_denoised = None
         res_multistep = (
-            self.sample_solver == "res_multistep"
+            runtime_sample_solver == "res_multistep"
             and not dmad
             and hyperflow_tables is None
             and (self.remake_mode is None or aligned_guide)
@@ -4688,9 +4739,23 @@ class MiniMaxH3Model:
                     else:
                         video_velocity, audio_velocity = prediction
                     preview_denoised_rows = None
+                    video_start = layout.num_condition_video_rows
+                    video_stop = video_start + generated_video_row_count
+                    refiner_video_latents = (
+                        video_rows[video_start:video_stop].clone()
+                        if fused_refiner_enabled and generated_video_row_count
+                        else None
+                    )
+                    refiner_audio_latents = None
+                    if (
+                        fused_refiner_enabled
+                        and not _h3_freeze_audio
+                        and generated_audio_local_indices.numel()
+                    ):
+                        refiner_audio_latents = audio_rows[
+                            layout.num_condition_audio_rows :
+                        ][generated_audio_local_indices].clone()
                     if generated_video_row_count:
-                        video_start = layout.num_condition_video_rows
-                        video_stop = video_start + generated_video_row_count
                         updated_video_rows, preview_denoised_rows = _h3_video_scheduler_step(
                             self.scheduler,
                             video_velocity[0, video_start:video_stop].float(),
@@ -4780,6 +4845,184 @@ class MiniMaxH3Model:
                                 audio_target[generated_audio_local_indices],
                                 return_dict=False,
                                 )[0]
+                            )
+                    if fused_refiner_enabled and refiner_video_latents is not None:
+                        refiner_latents = [refiner_video_latents]
+                        refiner_predictions = [
+                            video_velocity[0, video_start:video_stop].float()
+                        ]
+                        refiner_sigmas = [
+                            (
+                                1.0 - video_timestep,
+                                self.scheduler.sigmas[index + 1],
+                            )
+                        ]
+                        refiner_sigma_ratios = [
+                            self.scheduler.sigmas[index + 1]
+                            / self.scheduler.sigmas[index]
+                        ]
+                        refiner_handlers = [video_refiner]
+                        refiner_base_next = [
+                            video_rows[video_start:video_stop].clone()
+                        ]
+                        refiner_base_original = [
+                            refiner_video_latents
+                            + refiner_sigmas[0][0] * refiner_predictions[0]
+                        ]
+                        if refiner_audio_latents is not None:
+                            audio_target = audio_rows[
+                                layout.num_condition_audio_rows :
+                            ]
+                            audio_velocity_target = audio_velocity[
+                                0, layout.num_condition_audio_rows :
+                            ]
+                            audio_prediction = audio_velocity_target[
+                                generated_audio_local_indices
+                            ].float()
+                            audio_sigma = 1.0 - audio_timestep
+                            refiner_latents.append(refiner_audio_latents)
+                            refiner_predictions.append(audio_prediction)
+                            refiner_sigmas.append(
+                                (audio_sigma, self.audio_scheduler.sigmas[index + 1])
+                            )
+                            refiner_sigma_ratios.append(
+                                self.audio_scheduler.sigmas[index + 1]
+                                / self.audio_scheduler.sigmas[index]
+                            )
+                            refiner_handlers.append(audio_refiner)
+                            refiner_base_next.append(
+                                audio_target[generated_audio_local_indices].clone()
+                            )
+                            refiner_base_original.append(
+                                refiner_audio_latents + audio_sigma * audio_prediction
+                            )
+
+                        def denoise_refiner(perturbed_latents):
+                            if self._interrupt:
+                                return None
+                            pass_video_rows, pass_audio_rows = (
+                                replace_fused_h3_refiner_targets(
+                                    video_rows,
+                                    audio_rows,
+                                    video_start=video_start,
+                                    video_stop=video_stop,
+                                    audio_condition_rows=layout.num_condition_audio_rows,
+                                    generated_audio_indices=generated_audio_local_indices,
+                                    target_latents=perturbed_latents,
+                                )
+                            )
+                            if source_video_rows is not None and (
+                                index < denoising_start_step
+                                or index < mask_end_step
+                            ):
+                                _reinject_video_source(
+                                    pass_video_rows[video_start:video_stop],
+                                    source_video_rows,
+                                    source_noise_rows,
+                                    (
+                                        None
+                                        if index < denoising_start_step
+                                        else editable_mask_rows
+                                    ),
+                                    self.scheduler.sigmas[index],
+                                    source_buffer_rows,
+                                    preserved_sigma=(
+                                        1.0 - MINIMAX_H3_KEYFRAME_NOISE_AUG
+                                        if grouped_active and index < mask_end_step
+                                        else None
+                                    ),
+                                )
+                            offload.set_step_no_for_lora(self.transformer, index)
+                            self.transformer.sla_attention.begin_step(
+                                index,
+                                model_steps,
+                            )
+                            refiner_prediction = self.transformer(
+                                hidden_states=pass_video_rows[None],
+                                audio_hidden_states=pass_audio_rows[None],
+                                encoder_hidden_states=prompt_embeds,
+                                timestep=unique_timesteps,
+                                timestep_indices=timestep_indices,
+                                token_tags=token_tags,
+                                position_ids=position_ids,
+                                video_indices=video_indices,
+                                audio_indices=audio_indices,
+                                text_indices=text_indices,
+                                return_dict=False,
+                                first_block_cache=first_block_cache,
+                                target_start_index=target_start_index,
+                                video_sink_tokens=video_sink_tokens,
+                                packed_layout=layout,
+                                prepared_references=references if getattr(self, "fasth3_omniref", False) else None,
+                                latent_shape=(num_latent_frames, latent_height, latent_width),
+                                target_video_order=group_order,
+                                target_video_inverse_order=group_inverse,
+                                condition_video_rows=layout.num_condition_video_rows,
+                                veda_payload=veda_payload,
+                                **hyperflow_args,
+                            )
+                            if self._interrupt:
+                                return None
+                            if refiner_prediction is None:
+                                raise RuntimeError(
+                                    "H3 Fused Self Refiner did not receive a denoiser prediction."
+                                )
+                            refiner_video_velocity, refiner_audio_velocity = refiner_prediction
+                            velocities = [
+                                refiner_video_velocity[
+                                    0, video_start:video_stop
+                                ].float()
+                            ]
+                            if refiner_audio_latents is not None:
+                                refiner_audio_target_velocity = refiner_audio_velocity[
+                                    0, layout.num_condition_audio_rows :
+                                ]
+                                velocities.append(
+                                    refiner_audio_target_velocity[
+                                        generated_audio_local_indices
+                                    ].float()
+                                )
+                            return velocities
+
+                        refined_latents = refine_fused_h3_euler_step(
+                            latents=refiner_latents,
+                            noise_predictions=refiner_predictions,
+                            sigmas=refiner_sigmas,
+                            sigma_ratios=refiner_sigma_ratios,
+                            handlers=refiner_handlers,
+                            step_index=index,
+                            generator=refiner_generator,
+                            denoise=denoise_refiner,
+                            base_latents_next=refiner_base_next,
+                            base_pred_original=refiner_base_original,
+                        )
+                        if refined_latents is None:
+                            return None
+                        video_rows[video_start:video_stop] = refined_latents[0]
+                        if refiner_audio_latents is not None:
+                            audio_rows[
+                                layout.num_condition_audio_rows :
+                            ][generated_audio_local_indices] = refined_latents[1]
+                        if source_video_rows is not None and (
+                            index < denoising_start_step
+                            or index < mask_end_step
+                        ):
+                            _reinject_video_source(
+                                video_rows[video_start:video_stop],
+                                source_video_rows,
+                                source_noise_rows,
+                                (
+                                    None
+                                    if index < denoising_start_step
+                                    else editable_mask_rows
+                                ),
+                                self.scheduler.sigmas[index + 1],
+                                source_buffer_rows,
+                                preserved_sigma=(
+                                    1.0 - MINIMAX_H3_KEYFRAME_NOISE_AUG
+                                    if grouped_active and index + 1 < mask_end_step
+                                    else None
+                                ),
                             )
                     if callback is not None:
                         preview = _prepare_h3_clean_preview(

@@ -11,6 +11,7 @@ import { MusicTrainingWorkflow } from './MusicTrainingWorkflow'
 import { AutoMusicTraining, AutoTrainingTargets } from './AutoMusicTraining'
 import { validAutoSteps } from '../../lib/musicTraining'
 import { deselectMusicStyle } from '../../lib/musicStyles'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 
 const field = 'w-full rounded-lg border border-border bg-bg-tertiary p-2 text-sm text-text-primary'
 const button = 'rounded-lg border border-border px-3 py-2 text-xs hover:bg-bg-tertiary disabled:opacity-40'
@@ -61,6 +62,13 @@ export function MyMusicDialog({onClose, onSelect}: {onClose: () => void; onSelec
     try {await action(); await refresh()}
     catch (reason) {setError(reason instanceof Error ? reason.message : 'Music request failed')}
     finally {setBusy(false)}
+  }
+  const addRecordings = async (files: File[]) => {
+    if (tracks.length + files.length > 50) throw new Error('Choose up to 50 recordings')
+    for (const file of files) {
+      const uploaded = await uploadAudio(file)
+      setTracks(previous => [...previous, {audio_path: uploaded.path, preview_url: uploaded.url, name: file.name, lyrics: '', style: '', holdout: previous.length === 1}])
+    }
   }
   const editTrack = (index: number, changes: Partial<MusicTrack>) => setTracks(previous => previous.map((track, at) => at === index ? {...track, ...changes} : track))
   const editDataset = (values: MusicTrack[]) => {
@@ -173,16 +181,17 @@ export function MyMusicDialog({onClose, onSelect}: {onClose: () => void; onSelec
           </details>
           <label className="block text-xs">Project name<input className={`${field} mt-1`} value={name} maxLength={100} onChange={event => setName(event.target.value)}/></label>
           <label className="block text-xs">Style trigger<input className={`${field} mt-1`} value={trigger} maxLength={200} placeholder="e.g. My midnight acoustic sessions" onChange={event => setTrigger(event.target.value)}/></label>
-          <label className="block text-xs">Recordings<input className={`${field} mt-1`} type="file" accept="audio/*" multiple disabled={busy} onChange={event => {
-            const files = Array.from(event.target.files || []); event.target.value = ''
-            void run(async () => {
-              if (tracks.length + files.length > 50) throw new Error('Choose up to 50 recordings')
-              for (const file of files) {
-                const uploaded = await uploadAudio(file)
-                setTracks(previous => [...previous, {audio_path: uploaded.path, preview_url: uploaded.url, name: file.name, lyrics: '', style: '', holdout: previous.length === 1}])
-              }
-            })
-          }}/></label>
+          <div className="block text-xs">
+            <label htmlFor="my-music-recordings">Recordings</label>
+            <div className="mt-1 flex min-w-0 items-center gap-2">
+              <input id="my-music-recordings" className={`${field} min-w-0 flex-1`} type="file" accept="audio/*" multiple disabled={busy} onChange={event => {
+                const files = Array.from(event.target.files || []); event.target.value = ''
+                void run(() => addRecordings(files))
+              }}/>
+              <MediaUrlImportButton label="music training recording" kind="audio" disabled={busy}
+                onFile={file => run(() => addRecordings([file]))} />
+            </div>
+          </div>
           <p className="text-xs text-text-muted">Use 2–50 distinct songs{automatic ? ', up to 20 minutes each' : ''}. Choose at least one for checking only (held out). The model learns from the others; this separate song helps check whether the learning works beyond its practice material. It is not a voice reference fed into new songs.</p>
           {tracks.map((track, index) => <div key={`${track.audio_path}-${index}`} className="space-y-2 rounded-lg border border-border p-3">
             <div className="flex items-center justify-between gap-2"><span className="min-w-0 break-words text-xs">{track.name}</span><button type="button" className="text-xs text-text-muted" onClick={() => setTracks(previous => previous.filter((_, at) => at !== index))}>Remove</button></div>

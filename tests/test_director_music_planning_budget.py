@@ -52,6 +52,27 @@ class MusicPlanningBudgetTests(unittest.TestCase):
         self.assertEqual(generate.call_args.kwargs["thinking_budget"], 0)
         self.assertGreaterEqual(generate.call_args.kwargs["max_tokens"], 7000)
 
+    def test_h3_direct_music_uses_typed_portraits_and_scene_as_separate_sources(self):
+        planner = MusicVideoPlanner(llm_generate=lambda **kwargs: "[]")
+        planner._uses_generated_shot_images = False
+        with patch.object(planner, "_call_llm_json", return_value=[]) as generate:
+            self.request(
+                planner, 1, "minimax_h3_ref2va_fused_turbo",
+                _bounded_music_batch=True, shot_image_policy="direct_references",
+                minimax_h3_references=[
+                    {"type": "image", "image_intent": None, "role": "Alex"},
+                    {"type": "image", "image_intent": "identity", "role": "Riley"},
+                    {"type": "image", "image_intent": "scene", "role": "Alex and Riley at the club"},
+                ],
+            )
+        system = generate.call_args.kwargs["system_prompt"]
+        self.assertIn('CHARACTER PORTRAITS: ["Alex", "Riley"]', system)
+        self.assertIn("only appearance details specified in the brief", system)
+        self.assertIn("SCENE PHOTO: Use its venue", system)
+        self.assertIn("including the backdrop, signs, materials, lighting colors", system)
+        self.assertIn("placement of the audience and stage", system)
+        self.assertNotIn("Alex and Riley at the club", system)
+
     def test_tail_repair_receives_final_pose_without_replaying_previous_opening(self):
         planner = MusicVideoPlanner(llm_generate=lambda **kwargs: "[]")
         planner._uses_generated_shot_images = False

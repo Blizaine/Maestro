@@ -1,5 +1,7 @@
 import { useEffect, useRef } from 'react'
 
+const openDialogs: HTMLDivElement[] = []
+
 /** Keep modal keyboard gestures out of the timeline and return focus on close. */
 export function useEditorDialog(open: boolean, onClose: () => void) {
   const root = useRef<HTMLDivElement>(null)
@@ -11,8 +13,10 @@ export function useEditorDialog(open: boolean, onClose: () => void) {
     const previous = document.activeElement as HTMLElement | null
     const controls = () => [...element.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex="0"]')]
       .filter(control => control.getClientRects().length > 0)
+    openDialogs.push(element)
     controls()[0]?.focus()
     const keyboard = (event: KeyboardEvent) => {
+      if (openDialogs.at(-1) !== element) return
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopImmediatePropagation()
@@ -28,7 +32,9 @@ export function useEditorDialog(open: boolean, onClose: () => void) {
     document.addEventListener('keydown', keyboard, true)
     return () => {
       document.removeEventListener('keydown', keyboard, true)
-      if (previous?.isConnected) previous.focus()
+      const isTopDialog = openDialogs.at(-1) === element
+      openDialogs.splice(openDialogs.indexOf(element), 1)
+      if (isTopDialog && previous?.isConnected) previous.focus()
     }
   }, [open])
   return root

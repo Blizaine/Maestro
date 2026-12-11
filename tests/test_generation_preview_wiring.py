@@ -18,7 +18,6 @@ sys.path.insert(0, str(APP))
 
 from services.generation_preview import configured_preview_mode, preview_mode
 from services.memory_runtime import RuntimeSelection
-from shared import sagegp_runtime
 
 
 def legacy_runtime_selection():
@@ -110,7 +109,7 @@ def make_callback(mode="off", decoder=None, sender=None, handler=None, config=No
         "transformer_type": "test-model", "offloadobj": SimpleNamespace(tiny_vae=decoder, preview_notice=None),
         "wan_model": None, "merge_status_context": lambda status, phase: phase,
         "format_time": lambda seconds: "0s",
-        "sagegp_runtime": sagegp_runtime,
+        "sagegp_runtime": SimpleNamespace(set_step=mock.Mock()),
     }
     build = isolated_function("wgp.py", "build_callback", namespace)
     callback = build({}, SimpleNamespace(), sender or (lambda cmd, data=None: events.append((cmd, data))),
@@ -125,6 +124,16 @@ def test_off_skips_model_handler_and_latent_capture_but_keeps_progress():
     callback.close_preview()
     ns["get_model_handler"].assert_not_called()
     assert [cmd for cmd, _ in events] == ["progress"]
+
+
+def test_named_model_phases_keep_separate_totals_from_denoising():
+    callback, gen, events, namespace = make_callback()
+    callback(1, override_num_inference_steps=42, progress_unit="layers", progress_title="Encoding Prompt")
+    assert events[-1] == ("progress", [(2, 42), "Encoding Prompt | 0s", 42, "layers"])
+    assert gen["num_inference_steps"] == 24
+    namespace["sagegp_runtime"].set_step.assert_not_called()
+    callback(0)
+    assert events[-1] == ("progress", [(1, 24), "Denoising | 0s", 24])
 
 
 def test_explicit_internal_off_does_not_inherit_live_video_default():

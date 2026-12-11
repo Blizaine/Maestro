@@ -613,12 +613,17 @@ def test_launch_attaches_native_routes_during_generation_submission_and_executes
     native_dispatch = [max(execute_calls, key=lambda call: call.lineno)]
     assert max(call.lineno for call in try_start) < native_dispatch[0].lineno
     assert max(call.lineno for call in enhancement) < native_dispatch[0].lineno
-    first_wgp_reference = min(node.lineno for node in ast.walk(run) if isinstance(node, ast.Name) and node.id == "wgp")
+    native_budget = [
+        call for call in ast.walk(run) if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name) and call.func.id == "_apply_per_job_coefficient"
+    ]
+    native_generation = _attr_calls(run, "generate_video")
+    assert native_budget and native_generation
     assert max(call.lineno for call in try_start) < run_attach[0].lineno
-    assert max(call.lineno for call in enhancement) < run_attach[0].lineno < first_wgp_reference
-    assert native_dispatch[0].lineno < first_wgp_reference
-    assert any(
-        isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "generation_slot"
-        for node in ast.walk(run) if isinstance(node, ast.With)
-        for item in node.items for call in ast.walk(item.context_expr)
+    assert max(call.lineno for call in enhancement) < run_attach[0].lineno < native_dispatch[0].lineno
+    assert native_dispatch[0].lineno < min(call.lineno for call in (*native_budget, *native_generation))
+    slot_entry = next(
+        call for call in _attr_calls(run, "enter_context")
+        if any(isinstance(node, ast.Name) and node.id == "generation_slot" for node in ast.walk(call))
     )
+    assert slot_entry.lineno < min(call.lineno for call in try_start)

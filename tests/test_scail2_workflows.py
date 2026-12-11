@@ -2405,12 +2405,11 @@ class TestMultiPersonRecast(unittest.TestCase):
                     },
                 },
             }
+            from services.video_encoding import get_video_encoding
+
             fake_wgp = types.SimpleNamespace(
                 server_config={"video_output_codec": "libx264_lossless", "video_container": "mkv"},
-                get_video_encoding=_load_functions(
-                    os.path.join(_ROOT, "app", "services", "video_encoding.py"),
-                    ("get_imageio_codec_params", "get_video_encoding"),
-                )["get_video_encoding"],
+                get_video_encoding=get_video_encoding,
                 get_available_filename=(
                     lambda out_dir, name: os.path.join(out_dir, name)
                 ),

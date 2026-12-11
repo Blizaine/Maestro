@@ -84,6 +84,22 @@ def reference_context(prompt: str) -> str:
 
 
 class H3DialogueSourceTests(unittest.TestCase):
+    def test_script_keeps_continuation_and_binds_question_to_speaker(self):
+        for punctuation in (",", ":"):
+            with self.subTest(punctuation=punctuation):
+                source = (
+                    "[Clip 1] Mira Chen stands beside Jonah Reed. "
+                    'Jonah says, “We are ready.”\n'
+                    "[Clip 2] Mira turns to Jonah Reed and asks, “Should I start?”\n"
+                    f"Jonah continues{punctuation} “Wait for the light.”\n"
+                    'Jonah continues walking to the screen marked “Standby.”'
+                )
+                self.assertEqual(
+                    [(line["speaker"], line["text"]) for line in extract_locked_dialogue(source)],
+                    [("Jonah", "We are ready."), ("Mira", "Should I start?"),
+                     ("Jonah", "Wait for the light.")],
+                )
+
     def test_scene_cut_speakers_resolve_to_explicit_picture_owners(self):
         expected = [
             ("Mina Park", INTERVIEW_LINE),

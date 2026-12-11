@@ -1,6 +1,8 @@
 import { useState, useCallback } from 'react'
 import { Upload, X, ImageIcon } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import * as api from '../../api/client'
 
 export function VideoEditControls() {
@@ -11,14 +13,15 @@ export function VideoEditControls() {
   const [refImage, setRefImage] = useState<File | null>(null)
   const [uploading, setUploading] = useState(false)
 
-  const handleVideoUpload = useCallback(async (file: File) => {
+  const handleVideoUpload = useCallback(async (media: File | WebMediaAsset) => {
     setUploading(true)
     try {
+      const source = media instanceof File ? await api.uploadImage(media) : webMediaSource(media)
+      const file = media instanceof File ? media : new File([], source.filename, { type: 'video/mp4' })
       // Upload as video guide (same path as control video)
-      const result = await api.uploadImage(file)
       setSourceVideo(file)
-      setSourceVideoPath(result.path)
-      setParam('video_guide', result.path)
+      setSourceVideoPath(source.path)
+      setParam('video_guide', source.path)
       // Set the video prompt type to include V for video guide
       const vpt = params.video_prompt_type || ''
       if (!vpt.includes('V')) setParam('video_prompt_type', 'V' + vpt)
@@ -49,9 +52,10 @@ export function VideoEditControls() {
     <div className="space-y-3">
       {/* Source Video */}
       <div>
-        <label className="text-[11px] text-text-muted uppercase tracking-wider mb-1.5 block">
-          Source Video
-        </label>
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <label className="text-[11px] text-text-muted uppercase tracking-wider">Source Video</label>
+          <MediaUrlImportButton label="source video" kind="video" disabled={uploading} onAsset={handleVideoUpload} />
+        </div>
         <div
           className={`relative border border-dashed rounded-lg overflow-hidden transition-colors cursor-pointer
             ${sourceVideo ? 'border-accent-blue' : 'border-border hover:border-border-light'}`}

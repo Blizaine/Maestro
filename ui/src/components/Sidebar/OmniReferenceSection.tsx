@@ -1,3 +1,5 @@
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import { useEffect, useId, useRef, useState } from 'react'
 import { ChevronDown, FileAudio, Info, Loader2, UserPlus, UserRound, X } from 'lucide-react'
 import * as api from '../../api/client'
@@ -63,7 +65,8 @@ function referenceCounts(references: MiniMaxH3Reference[]) {
   return counts
 }
 
-function mediaType(file: File): MiniMaxH3ReferenceType | null {
+function mediaType(file: File | WebMediaAsset): MiniMaxH3ReferenceType | null {
+  if (!(file instanceof File)) return file.type === 'video' || file.type === 'audio' ? file.type : null
   // Prefer a recognized extension. Some iOS document providers expose M4A
   // files with a generic or video/mp4 MIME type even though they are audio.
   if (IMAGE_RE.test(file.name)) return 'image'
@@ -233,6 +236,8 @@ export function OmniReferenceSection({
   }
   const labels = referenceLabels(references)
   const budget = referenceCounts(references)
+  const canImportVideo = budget.video < limits.video
+  const canImportAudio = budget.audio < limits.audio
 
   useEffect(() => {
     const needsVoiceLock = references.some(reference => (
@@ -261,12 +266,13 @@ export function OmniReferenceSection({
       : (useStore.getState().params.minimax_h3_references ?? [])
   )
 
-  const addFiles = async (files: File[]) => {
+  const addFiles = async (files: Array<File | WebMediaAsset>) => {
     if (disabled || uploading || files.length === 0) return false
     setUploading(true)
     setError('')
     try {
-      const next = [...references]
+      const current = currentReferences()
+      const next = [...current]
       const counts = referenceCounts(next)
       for (const file of files) {
         const type = mediaType(file)
@@ -278,9 +284,9 @@ export function OmniReferenceSection({
           setError(`Reference limit reached (${limits.image} images, ${limits.video} videos, ${limits.audio} audio; ${limits.total} total).`)
           break
         }
-        const uploaded = type === 'audio'
-          ? await api.uploadAudio(file)
-          : await api.uploadImage(file)
+        const uploaded = file instanceof File
+          ? await (type === 'audio' ? api.uploadAudio(file) : api.uploadImage(file))
+          : webMediaSource(file)
         next.push({
           id: newId(),
           type,
@@ -299,7 +305,7 @@ export function OmniReferenceSection({
         counts.total += 1
       }
       update(next)
-      return next.length > references.length
+      return next.length > current.length
     } catch (uploadError) {
       setError(uploadError instanceof Error ? uploadError.message : 'Reference upload failed.')
       return false
@@ -312,13 +318,15 @@ export function OmniReferenceSection({
     update(references.map((reference, itemIndex) => itemIndex === index ? { ...reference, ...patch } : reference))
   }
 
-  const replaceReference = async (reference: MiniMaxH3Reference, file?: File) => {
-    if (!file || disabled || uploading) return
-    if (mediaType(file) !== reference.type) { setError(`Choose a ${reference.type} to replace this reference.`); return }
+  const replaceReference = async (reference: MiniMaxH3Reference, file?: File | WebMediaAsset) => {
+    if (!file || disabled || uploading) return false
+    if (mediaType(file) !== reference.type) { setError(`Choose a ${reference.type} to replace this reference.`); return false }
     setUploading(true)
     setError('')
     try {
-      const uploaded = reference.type === 'audio' ? await api.uploadAudio(file) : await api.uploadImage(file)
+      const uploaded = file instanceof File
+        ? await (reference.type === 'audio' ? api.uploadAudio(file) : api.uploadImage(file))
+        : webMediaSource(file)
       const hasAudio = reference.type === 'video'
         ? Boolean('has_audio' in uploaded && uploaded.has_audio)
         : reference.type === 'audio'
@@ -332,12 +340,18 @@ export function OmniReferenceSection({
           ? 'ignore'
           : item.video_audio_role,
       } : item))
-    } catch (error) { setError(error instanceof Error ? error.message : 'Could not replace reference.') }
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Could not replace reference.')
+      return false
+    }
     finally { setUploading(false) }
   }
 
-  const addCharacter = (character: SavedOmniCharacter) => {
-    const current = currentReferences()
+  const addCharacter = (character: SavedOmniCharacter, replaceId?: string) => {
+    const current = [...currentReferences()]
+    const insertAt = replaceId == null ? current.length : current.findIndex(reference => reference.id === replaceId)
+    if (insertAt < 0) return false
+    if (replaceId != null) current.splice(insertAt, 1)
     const currentCharacterReferences = current.filter(
       reference => reference.library_character_id === character.id && reference.image_intent !== 'object',
     )
@@ -375,8 +389,9 @@ export function OmniReferenceSection({
         has_audio: true,
       })
     }
-    if (additions.length === 0) return
-    const counts = referenceCounts([...current, ...additions])
+    if (additions.length === 0) return true
+    current.splice(insertAt, 0, ...additions)
+    const counts = referenceCounts(current)
     if (
       counts.total > limits.total
       || counts.image > limits.image
@@ -384,10 +399,11 @@ export function OmniReferenceSection({
       || counts.audio > limits.audio
     ) {
       setError(`Adding ${characterDisplayName(character.name)} would exceed this model's Omni reference limits.`)
-      return
+      return false
     }
     setError('')
-    update([...current, ...additions])
+    update(current)
+    return true
   }
 
   const saveCharacter = async () => {
@@ -504,17 +520,17 @@ export function OmniReferenceSection({
     }
   }
 
-  const attachAudio = async (referenceId: string, file: File | undefined) => {
-    if (!file || disabled || uploading) return
+  const attachAudio = async (referenceId: string, file: File | WebMediaAsset | undefined) => {
+    if (!file || disabled || uploading) return false
     const type = mediaType(file)
     if (type !== 'audio' && type !== 'video') {
       setError(`${file.name} is not a supported audio file or a video with an audio track.`)
-      return
+      return false
     }
     setUploading(true)
     setError('')
     try {
-      const uploaded = await api.uploadAudio(file)
+      const uploaded = file instanceof File ? await api.uploadAudio(file) : webMediaSource(file)
       const current = currentReferences()
       update(current.map(reference => reference.id === referenceId ? {
         ...reference,
@@ -525,6 +541,7 @@ export function OmniReferenceSection({
       } : reference))
     } catch (uploadError) {
       setError(uploadError instanceof Error ? uploadError.message : 'Soundtrack upload failed.')
+      return false
     } finally {
       setUploading(false)
     }
@@ -711,6 +728,10 @@ export function OmniReferenceSection({
           <input type="file" disabled={disabled || uploading} aria-label={`Replace ${labels[index]}`} className="sr-only"
             onChange={event => { void replaceReference(reference, event.target.files?.[0]); event.currentTarget.value = '' }} />
         </label>
+        {reference.type !== 'image' && <MediaUrlImportButton kind={reference.type}
+          label={labels[index] + ' replacement'} disabled={disabled || uploading}
+          onAsset={asset => replaceReference(reference, asset)}
+          onCharacter={character => addCharacter(character, reference.id)} />}
         {reference.type === 'video' && <>
           <label className="inline-flex min-h-8 cursor-pointer items-center hover:text-text-primary focus-within:underline">
             {reference.audio_path ? 'Replace audio' : 'Attach audio'}
@@ -718,6 +739,8 @@ export function OmniReferenceSection({
             <input type="file" disabled={disabled || uploading} aria-label={`Attach audio to ${labels[index]}`} className="sr-only"
               onChange={event => { void attachAudio(reference.id, event.target.files?.[0]); event.currentTarget.value = '' }} />
           </label>
+          <MediaUrlImportButton kind="audio" label={'audio for ' + labels[index]} disabled={disabled || uploading}
+            onAsset={asset => attachAudio(reference.id, asset)} />
           {reference.audio_path && <button type="button" disabled={disabled} title="Remove attached soundtrack"
             onClick={() => patchReference(index, {
               audio_path: undefined,
@@ -812,32 +835,40 @@ export function OmniReferenceSection({
                   placeholder="Character name"
                   className="w-full bg-bg-tertiary border border-border rounded px-2 py-1 text-[10px] text-text-primary placeholder:text-text-muted focus:outline-none focus:border-accent-blue"
                 />
-                <label className="block rounded border border-dashed border-border px-2 py-1.5 text-[9px] text-text-secondary cursor-pointer hover:border-border-light">
-                  <span className="font-medium">Image or video:</span> {characterVisual?.name || 'Choose visual reference'}
-                  <input
-                    type="file"
-                    disabled={disabled || savingCharacter}
-                    className="hidden"
-                    onChange={event => {
-                      const file = event.target.files?.[0] ?? null
-                      setCharacterVisual(file)
-                      if (file && mediaType(file) !== 'video') setUseVideoVoice(false)
-                      event.currentTarget.value = ''
-                    }}
-                  />
-                </label>
-                <label className="block rounded border border-dashed border-border px-2 py-1.5 text-[9px] text-text-secondary cursor-pointer hover:border-border-light">
-                  <span className="font-medium">Voice (optional):</span> {characterVoice?.name || 'Choose audio or video'}
-                  <input
-                    type="file"
-                    disabled={disabled || savingCharacter}
-                    className="hidden"
-                    onChange={event => {
-                      setCharacterVoice(event.target.files?.[0] ?? null)
-                      event.currentTarget.value = ''
-                    }}
-                  />
-                </label>
+                <div className="flex items-center gap-1.5">
+                  <label className="min-w-0 flex-1 rounded border border-dashed border-border px-2 py-1.5 text-[9px] text-text-secondary cursor-pointer hover:border-border-light">
+                    <span className="font-medium">Image or video:</span> {characterVisual?.name || 'Choose visual reference'}
+                    <input
+                      type="file"
+                      disabled={disabled || savingCharacter}
+                      className="hidden"
+                      onChange={event => {
+                        const file = event.target.files?.[0] ?? null
+                        setCharacterVisual(file)
+                        if (file && mediaType(file) !== 'video') setUseVideoVoice(false)
+                        event.currentTarget.value = ''
+                      }}
+                    />
+                  </label>
+                  <MediaUrlImportButton kind="video" label="character reference video"
+                    disabled={disabled || savingCharacter} onFile={setCharacterVisual} onCharacter={addCharacter} />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <label className="min-w-0 flex-1 rounded border border-dashed border-border px-2 py-1.5 text-[9px] text-text-secondary cursor-pointer hover:border-border-light">
+                    <span className="font-medium">Voice (optional):</span> {characterVoice?.name || 'Choose audio or video'}
+                    <input
+                      type="file"
+                      disabled={disabled || savingCharacter}
+                      className="hidden"
+                      onChange={event => {
+                        setCharacterVoice(event.target.files?.[0] ?? null)
+                        event.currentTarget.value = ''
+                      }}
+                    />
+                  </label>
+                  <MediaUrlImportButton kind="audio" label="character voice"
+                    disabled={disabled || savingCharacter} onFile={setCharacterVoice} />
+                </div>
                 {characterVisual && mediaType(characterVisual) === 'video' && !characterVoice && (
                   <label className="flex items-center gap-1.5 text-[9px] text-text-secondary cursor-pointer">
                     <input
@@ -916,7 +947,10 @@ export function OmniReferenceSection({
             })}
             {/* No mixed-media accept filter: iOS greys out valid audio files.
                 addFiles validates type and both per-type and total budgets. */}
-            {canAddMore && rowIndex === referenceRows.length - 1 && <MediaAddTile disabled={disabled} busy={uploading} hint="Image, video or audio" onFiles={files => void addFiles(files)} />}
+            {canAddMore && rowIndex === referenceRows.length - 1 && <MediaAddTile disabled={disabled} busy={uploading} hint="Image, video or audio" onFiles={files => void addFiles(files)}
+              urlImport={(canImportAudio || canImportVideo) && <MediaUrlImportButton label="reference"
+                kind={canImportAudio && canImportVideo ? 'any' : canImportAudio ? 'audio' : 'video'}
+                disabled={disabled || uploading} onAsset={asset => addFiles([asset])} onCharacter={addCharacter} />} />}
             {editedItem && <div id={editorId} role="group" aria-label={`${itemTitle(editedItem)} reference settings`}
               onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeEditor() } }}
               className="relative col-span-3 min-w-0 rounded-xl border border-accent-blue/40 bg-bg-tertiary p-2.5">

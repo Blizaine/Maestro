@@ -1,0 +1,21 @@
+{
+    "model": {
+        "name": "Ming Image 0.2 Design Architecture Base",
+        "architecture": "ming_image_0_1_design",
+        "parent_model_type": "ming_image_0_2_design",
+        "visible": false,
+        "priority": 99,
+        "ming_release": "0.2",
+        "resolution_budget": "2432x1824",
+        "URLs": [
+            "https://huggingface.co/DeepBeepMeep/MingImage/resolve/9757b49d28b4f8ddb8103b18023755bd5eaea0e2/Ming-Image-0.2-Design_bf16.safetensors",
+            "https://huggingface.co/DeepBeepMeep/MingImage/resolve/9757b49d28b4f8ddb8103b18023755bd5eaea0e2/Ming-Image-0.2-Design_int8_convrot.safetensors"
+        ],
+        "license_name": "MIT",
+        "license_url": "https://huggingface.co/inclusionAI/Ming-Image-0.2-Design/blob/3538f4c311cf8f5256d631ddb7f47793f741aa2e/LICENSE",
+        "runtime_license_name": "WanGP Community License 2.0",
+        "runtime_license_file": "app/models/LICENSE.WanGP.txt",
+        "ming_source_revision": "3538f4c311cf8f5256d631ddb7f47793f741aa2e",
+        "prepared_checkpoint_revision": "9757b49d28b4f8ddb8103b18023755bd5eaea0e2"
+    }
+}

@@ -28,6 +28,7 @@ import { EditorGraphicControls } from './EditorGraphicControls'
 import { EditorKeyingControls } from './EditorKeyingControls'
 import { EditorExportDialog } from './EditorExportDialog'
 import { EditorTakeComparison } from './EditorTakeComparison'
+import { MediaUrlImportButton } from '../components/shared/MediaUrlImportButton'
 import { getApplicableEditorProperties } from './editorAnimation'
 import { useEditorStore } from './useEditorStore'
 
@@ -449,13 +450,18 @@ function EditorInspectorContent({
                         if (file) void relinkMedia(asset.id, file)
                       }}
                     />
-                    <button
-                      type="button"
-                      onClick={() => relinkInputRef.current?.click()}
-                      className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg border border-red-400/25 bg-bg-secondary py-2.5 text-[11px] font-medium text-red-100 hover:border-red-300/45"
-                    >
-                      <FolderOpen size={13} /> Relink source file
-                    </button>
+                    <div className="mt-2 flex min-w-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => relinkInputRef.current?.click()}
+                        className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-red-400/25 bg-bg-secondary py-2.5 text-[11px] font-medium text-red-100 hover:border-red-300/45"
+                      >
+                        <FolderOpen size={13} /> Relink source file
+                      </button>
+                      {(asset.type === 'audio' || asset.type === 'video') && <MediaUrlImportButton
+                        label={`${asset.type} source`} kind={asset.type} workspace={project.workspace}
+                        onFile={file => relinkMedia(asset.id, file)} />}
+                    </div>
                   </div>
                 )}
 

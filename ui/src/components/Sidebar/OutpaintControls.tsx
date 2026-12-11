@@ -1,8 +1,10 @@
 import { useState, useRef, useCallback, useEffect, useMemo } from 'react'
 import { Upload, X } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
+import { webMediaSource, type WebMediaAsset } from '../../api/webMedia'
 import { VideoTimelineSelector } from '../shared/VideoTimelineSelector'
 import { GalleryInput } from '../shared/GalleryInput'
+import { MediaUrlImportButton } from '../shared/MediaUrlImportButton'
 import { loadMediaInput } from '../../lib/mediaInput'
 import { OutpaintCanvas } from './OutpaintCanvas'
 import * as api from '../../api/client'
@@ -86,12 +88,31 @@ export function OutpaintControls() {
     return { srcW: parseInt(m[1], 10), srcH: parseInt(m[2], 10) }
   }, [editVideoResolution])
 
-  const handleUpload = useCallback(async (file: File) => {
+  const handleUpload = useCallback(async (media: File | WebMediaAsset) => {
     setError(null)
     try {
-      const result = await api.uploadImage(file)
-      const { url, duration, resolution } = await loadMediaInput(file)
-      setEditVideo(file, result.path, url, duration, resolution)
+      let path: string
+      let url: string
+      let duration: number
+      let resolution: string
+      let displayFile: File
+      if (media instanceof File) {
+        const result = await api.uploadImage(media)
+        const loaded = await loadMediaInput(media)
+        path = result.path
+        url = loaded.url
+        duration = loaded.duration
+        resolution = loaded.resolution
+        displayFile = media
+      } else {
+        const source = webMediaSource(media)
+        path = source.path
+        url = source.url
+        duration = source.duration_seconds
+        resolution = media.width > 0 && media.height > 0 ? `${media.width}x${media.height}` : ''
+        displayFile = new File([], source.filename, { type: 'video/mp4' })
+      }
+      setEditVideo(displayFile, path, url, duration, resolution)
       // A new source starts with the full clip selected.
       setTrimStart(0)
       setTrimEnd(duration)
@@ -131,6 +152,9 @@ export function OutpaintControls() {
       <GalleryInput kind="video" label="Outpaint source" onFile={handleUpload} />
       <GalleryInput kind="image" label="Outpaint source image" onFile={handleUpload}
         getImages={() => editVideoFile?.type.startsWith('image/') ? [editVideoFile] : []} />
+      <div className="flex justify-end">
+        <MediaUrlImportButton label="Outpaint source video" kind="video" onAsset={handleUpload} />
+      </div>
       {/* Upload zone — shown only when no clip loaded. Same dashed-border
           + drop-target treatment as the other Edit-mode flows. */}
       {!editVideoFile ? (
