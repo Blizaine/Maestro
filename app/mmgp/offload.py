@@ -63,12 +63,12 @@ import sys
 import os
 import json
 import inspect
+from contextvars import ContextVar
+from contextlib import contextmanager
 import psutil
 import builtins
 import fnmatch
 import traceback
-from contextlib import contextmanager
-from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import threading
@@ -94,6 +94,192 @@ from .quant_router import (
     normalize_extension_path,
 )
 from optimum.quanto import freeze,  qfloat8, qint4 , qint8, quantize, QModuleMixin, QLinear, QTensor,  quantize_module, register_qmodule
+
+
+# Opt-in row-scoped adapters are deliberately separate from the ordinary
+# active-adapter list. WanGP's CodecOPSD port uses this hook only while an H3
+# transformer block is projecting the retained visual-reference token rows.
+SUPPORTS_ROW_SCOPED_LORAS = True
+_ROW_SCOPED_LORA_CONTEXT = ContextVar("mmgp_row_scoped_lora", default=None)
+
+
+def supports_row_scoped_loras():
+    """Whether this active MMGP implementation can keep a LoRA on selected rows."""
+
+    return True
+
+
+def _lora_root(model):
+    target = getattr(model, "_lora_owner", None)
+    while target is not None and target is not model:
+        model = target
+        target = getattr(model, "_lora_owner", None)
+    return model
+
+
+class RowScopedLoraRows:
+    """A LoRA and the compact packed-sequence rows on which it may run."""
+
+    __slots__ = (
+        "model",
+        "name",
+        "indices",
+        "sequence_length",
+        "multiplier",
+        "_range_cache",
+    )
+
+    def __init__(self, model, name, indices, sequence_length, multiplier=1.0):
+        self.model = _lora_root(model)
+        self.name = str(name)
+        self.indices = torch.as_tensor(indices, dtype=torch.long, device="cpu").reshape(-1)
+        self.sequence_length = int(sequence_length)
+        self.multiplier = float(multiplier)
+        self._range_cache = {}
+        if self.sequence_length < 0:
+            raise ValueError("Row-scoped LoRA sequence length cannot be negative.")
+        if self.indices.numel() and (
+            int(self.indices.min()) < 0 or int(self.indices.max()) >= self.sequence_length
+        ):
+            raise ValueError("Row-scoped LoRA indices are outside the packed sequence.")
+        if self.indices.unique().numel() != self.indices.numel():
+            raise ValueError("Row-scoped LoRA indices must be unique.")
+        if self.name not in (getattr(self.model, "_loras_row_scoped_adapters", {}) or {}):
+            raise ValueError(f"LoRA '{self.name}' is not loaded as a row-scoped adapter.")
+
+    @contextmanager
+    def on(self):
+        """Enable this adapter for the enclosed block's linear projections."""
+
+        state = {
+            "rows": self,
+            "start": 0,
+            "stop": self.sequence_length,
+        }
+        token = _ROW_SCOPED_LORA_CONTEXT.set(state)
+        try:
+            yield self
+        finally:
+            _ROW_SCOPED_LORA_CONTEXT.reset(token)
+
+
+def make_row_scoped_lora_rows(model, name, indices, sequence_length, multiplier=1.0):
+    """Construct a checked row selector for a loaded row-scoped LoRA."""
+
+    return RowScopedLoraRows(model, name, indices, sequence_length, multiplier)
+
+
+@contextmanager
+def row_scoped_lora_range(start, stop):
+    """Narrow an active row selector to a token chunk passed to one projection."""
+
+    state = _ROW_SCOPED_LORA_CONTEXT.get()
+    if state is None:
+        yield
+        return
+    start, stop = int(start), int(stop)
+    rows = state["rows"]
+    if start < 0 or stop < start or stop > rows.sequence_length:
+        raise ValueError("Row-scoped LoRA projection range is outside the packed sequence.")
+    token = _ROW_SCOPED_LORA_CONTEXT.set(
+        {"rows": rows, "start": start, "stop": stop}
+    )
+    try:
+        yield
+    finally:
+        _ROW_SCOPED_LORA_CONTEXT.reset(token)
+
+
+def row_scoped_lora_active(model=None):
+    """Return whether a row-scoped adapter is active for this model call."""
+
+    state = _ROW_SCOPED_LORA_CONTEXT.get()
+    if state is None:
+        return False
+    return model is None or _lora_root(model) is state["rows"].model
+
+
+def _apply_row_scoped_lora(model, submodule, loras_data, x, result, *, manager=None):
+    state = _ROW_SCOPED_LORA_CONTEXT.get()
+    if state is None:
+        return result
+    rows = state["rows"]
+    if _lora_root(model) is not rows.model:
+        return result
+    adapter = rows.name
+    if not loras_data or loras_data.get(adapter) is None:
+        return result
+    if not torch.is_tensor(x) or not torch.is_tensor(result) or x.ndim < 2 or result.ndim < 2:
+        raise RuntimeError("Row-scoped H3 LoRA requires token-major linear projections.")
+
+    start, stop = int(state["start"]), int(state["stop"])
+    token_count = int(x.shape[-2])
+    if token_count != stop - start or tuple(result.shape[:-1]) != tuple(x.shape[:-1]):
+        raise RuntimeError(
+            "Row-scoped H3 LoRA projection rows do not match the current packed-sequence slice."
+        )
+    cache_key = (str(x.device), start, stop)
+    local_indices = rows._range_cache.get(cache_key)
+    if local_indices is None:
+        local_indices = rows.indices[(rows.indices >= start) & (rows.indices < stop)] - start
+        local_indices = local_indices.to(device=x.device)
+        rows._range_cache[cache_key] = local_indices
+    if not local_indices.numel():
+        return result
+    flat_x = x.reshape(-1, x.shape[-1])
+    flat_result = result.reshape(-1, result.shape[-1])
+    if flat_x.shape[0] != token_count:
+        raise RuntimeError("Row-scoped H3 LoRA currently requires a single packed batch.")
+
+    data = loras_data.get(adapter + "_GPU")
+    temporary_gpu_data = False
+    if data is None:
+        # The transformer may have brought this block onto the GPU before the
+        # request installed its row-scoped adapter. Move only this target
+        # module's factors through MMGP's normal alias-aware residency code,
+        # then discard the temporary copy after this projection.
+        move_loras = getattr(manager, "_move_loras", None)
+        if not callable(move_loras):
+            raise RuntimeError(
+                f"Row-scoped LoRA '{adapter}' has no GPU weights for a layer that is running."
+            )
+        move_loras([], {submodule: loras_data}, True, rows.model)
+        data = loras_data.get(adapter + "_GPU")
+        temporary_gpu_data = data is not None
+    try:
+        if data is None:
+            raise RuntimeError(
+                f"Row-scoped LoRA '{adapter}' has no CPU factors for a layer that is running."
+            )
+        lora_a, lora_b, diff_b, dora_scale, alpha = data[:5]
+        metadata = data[5] if len(data) > 5 and isinstance(data[5], dict) else {}
+        if dora_scale is not None or metadata.get("type", "lora") != "lora":
+            raise RuntimeError("Row-scoped H3 adapters must use ordinary LoRA factors.")
+        if lora_a is None or lora_b is None:
+            raise RuntimeError("Row-scoped H3 adapter is missing a low-rank factor.")
+        source = flat_x.index_select(0, local_indices).to(dtype=lora_a.dtype)
+        delta = (source @ lora_a.T) @ lora_b.T
+        multiplier = rows.multiplier * float(alpha)
+        if multiplier:
+            flat_result.index_add_(
+                0,
+                local_indices,
+                delta.to(dtype=flat_result.dtype),
+                alpha=multiplier,
+            )
+        if diff_b is not None and multiplier:
+            flat_result.index_add_(
+                0,
+                local_indices,
+                diff_b.to(device=flat_result.device, dtype=flat_result.dtype).expand(
+                    local_indices.numel(), -1
+                ),
+                alpha=multiplier,
+            )
+        return flat_result.reshape_as(result)
+    finally:
+        if temporary_gpu_data:
+            loras_data.pop(adapter + "_GPU", None)
 # support for Embedding module quantization that is not supported by default by quanto
 @register_qmodule(torch.nn.Embedding)
 class QEmbedding(QModuleMixin, torch.nn.Embedding):
@@ -1818,7 +2004,7 @@ def _quantize(model_to_quantize, weights=qint8, verboseLevel = 1, threshold = 2*
     print(f"Quantization of model '{model_id}' done")
 
     return True
-def load_loras_into_model(model, lora_path, lora_multi = None, activate_all_loras = True, check_only = False, ignore_model_variations = False, pinnedLora = False, maxReservedLoras = -1, split_linear_modules_map = None, preprocess_sd = None, verboseLevel = -1,):
+def load_loras_into_model(model, lora_path, lora_multi = None, activate_all_loras = True, check_only = False, ignore_model_variations = False, pinnedLora = False, maxReservedLoras = -1, split_linear_modules_map = None, preprocess_sd = None, verboseLevel = -1, _append_lora = False):
     verboseLevel = _compute_verbose_level(verboseLevel)
 
     loras_model_data = getattr(model, "_loras_model_data", None)
@@ -1857,7 +2043,10 @@ def load_loras_into_model(model, lora_path, lora_multi = None, activate_all_lora
         else:
             raise Exception(f"No Loras has been declared for this model while creating the corresponding offload object")
     
-    if not check_only:
+    existing_adapters = dict(getattr(model, "_loras_adapters", None) or {}) if _append_lora else {}
+    active_before = list(getattr(model, "_loras_active_adapters", []) or []) if _append_lora else None
+    scaling_before = dict(getattr(model, "_loras_scaling", {}) or {}) if _append_lora else None
+    if not check_only and not _append_lora:
         unload_loras_from_model(model)
 
     modules_dict = {k: v for k,v in model.named_modules()}
@@ -2008,8 +2197,12 @@ def load_loras_into_model(model, lora_path, lora_multi = None, activate_all_lora
     loras_multi = []
     new_lora_path = []
     errors  = []
-    adapters = {}
-    adapter_no = 0
+    adapters = existing_adapters
+    adapter_no = (
+        max((int(name) for name in existing_adapters if str(name).isdecimal()), default=-1) + 1
+        if _append_lora
+        else 0
+    )
     pinned_sd_list = []
     pinned_names_list = []
     pinned_tied_weights_list = []
@@ -2376,9 +2569,146 @@ def load_loras_into_model(model, lora_path, lora_multi = None, activate_all_lora
         if pinnedLora and len(pinned_sd_list) > 0:
             _pin_sd_to_memory(pinned_sd_list, pinned_names_list, pinned_tied_weights_list)
         model._loras_adapters = adapters
+        if _append_lora:
+            # Appending a hidden model-owned adapter must not alter the user's
+            # ordinary LoRA composition or schedules.
+            model._loras_active_adapters = active_before
+            model._loras_scaling = scaling_before
     if activate_all_loras:
         activate_loras(model, loras_nos, loras_multi)
     return new_lora_path
+
+
+def load_row_scoped_lora(
+    model,
+    lora_path,
+    *,
+    preprocess_sd=None,
+    split_linear_modules_map=None,
+    multiplier=1.0,
+    pinnedLora=False,
+    maxReservedLoras=-1,
+    verboseLevel=-1,
+):
+    """Load a model-owned LoRA without adding it to ordinary active adapters.
+
+    The asset must declare ``lora_rows=model`` in its safetensors metadata.
+    Its factors are added to the existing MMGP LoRA tables and follow the same
+    block residency path, but the row selector is the only way they can affect
+    a forward pass.
+    """
+
+    model = _lora_root(model)
+    path = os.path.abspath(os.fspath(lora_path))
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Row-scoped LoRA file was not found: {path}")
+    if not getattr(model, "_loras_model_data", None) and not any(
+        getattr(module, "_loras_model_data", None)
+        for module in model.modules()
+    ):
+        raise RuntimeError(
+            "The active MMGP model has no LoRA hook slots. Load it with its transformer LoRA slots enabled."
+        )
+    with safetensors2.safe_open(path, framework="pt", device="cpu", writable_tensors=False) as safefile:
+        metadata = safefile.metadata() or {}
+    if metadata.get("lora_rows") != "model":
+        raise ValueError("Row-scoped LoRAs must declare lora_rows=model in safetensors metadata.")
+
+    loaded = getattr(model, "_loras_adapters", None) or {}
+    existing_name = next(
+        (
+            str(name)
+            for name, existing_path in loaded.items()
+            if os.path.abspath(os.fspath(existing_path)) == path
+        ),
+        None,
+    )
+    row_adapters = dict(getattr(model, "_loras_row_scoped_adapters", {}) or {})
+    if existing_name is not None:
+        if existing_name not in row_adapters:
+            raise ValueError("The requested row-scoped LoRA is already loaded as a global adapter.")
+        return existing_name
+
+    before = set(str(name) for name in loaded)
+    candidate = str(max((int(name) for name in before if name.isdecimal()), default=-1) + 1)
+    active_before = list(getattr(model, "_loras_active_adapters", []) or [])
+    scaling_before = dict(getattr(model, "_loras_scaling", {}) or {})
+    errors_before = getattr(model, "_loras_errors", None)
+    try:
+        new_paths = load_loras_into_model(
+            model,
+            path,
+            [float(multiplier)],
+            activate_all_loras=False,
+            pinnedLora=pinnedLora,
+            maxReservedLoras=maxReservedLoras,
+            split_linear_modules_map=split_linear_modules_map,
+            preprocess_sd=preprocess_sd,
+            verboseLevel=verboseLevel,
+            _append_lora=True,
+        )
+        if len(new_paths) != 1 or len(getattr(model, "_loras_errors", ()) or ()):
+            errors = getattr(model, "_loras_errors", None) or []
+            detail = "; ".join(str(message) for _, message in errors)
+            raise RuntimeError(detail or "MMGP did not load the row-scoped H3 LoRA.")
+        added = [
+            str(name)
+            for name in (getattr(model, "_loras_adapters", {}) or {})
+            if str(name) not in before
+        ]
+        if len(added) != 1 or added[0] != candidate:
+            raise RuntimeError("MMGP could not identify the appended row-scoped H3 adapter.")
+        adapter_name = added[0]
+        row_adapters[adapter_name] = path
+        model._loras_row_scoped_adapters = row_adapters
+        return adapter_name
+    except BaseException:
+        # Loading installs factors module by module. Roll back every partial
+        # factor and restore the user's adapter composition even when parsing
+        # or validation raises halfway through the file.
+        for module_data in (getattr(model, "_loras_model_data", {}) or {}).values():
+            module_data.pop(candidate, None)
+            module_data.pop(candidate + "_GPU", None)
+        adapters = dict(getattr(model, "_loras_adapters", {}) or {})
+        adapters.pop(candidate, None)
+        model._loras_adapters = adapters
+        model._loras_active_adapters = active_before
+        model._loras_scaling = scaling_before
+        if errors_before is None:
+            try:
+                delattr(model, "_loras_errors")
+            except AttributeError:
+                pass
+        else:
+            model._loras_errors = errors_before
+        raise
+
+
+def unload_row_scoped_lora(model, name):
+    """Remove one hidden row adapter and release all of its GPU copies."""
+
+    if model is None or not name:
+        return False
+    model = _lora_root(model)
+    row_adapters = dict(getattr(model, "_loras_row_scoped_adapters", {}) or {})
+    if str(name) not in row_adapters:
+        return False
+    for module_data in (getattr(model, "_loras_model_data", {}) or {}).values():
+        module_data.pop(str(name), None)
+        module_data.pop(str(name) + "_GPU", None)
+    row_adapters.pop(str(name), None)
+    model._loras_row_scoped_adapters = row_adapters
+    adapters = dict(getattr(model, "_loras_adapters", {}) or {})
+    adapters.pop(str(name), None)
+    model._loras_adapters = adapters
+    # This adapter never belongs in the normal selection or multiplier map,
+    # but defensively clear it if a caller modified those attributes.
+    active = list(getattr(model, "_loras_active_adapters", []) or [])
+    model._loras_active_adapters = [item for item in active if str(item) != str(name)]
+    scaling = dict(getattr(model, "_loras_scaling", {}) or {})
+    scaling.pop(str(name), None)
+    model._loras_scaling = scaling
+    return True
 
 
 def merge_dicts(A, B):
@@ -2412,6 +2742,7 @@ def unload_loras_from_model(model):
     model._loras_errors = None
     model._loras_adapters = None
     model._loras_scaling = None
+    model._loras_row_scoped_adapters = {}
 
 
 def set_step_no_for_lora(model, step_no):
@@ -3273,6 +3604,14 @@ class LinearInput:
 def linear_rows_supported(modules, x):
     """True when every module can be computed by ranges of output rows from x (*, in_features), LoRAs included."""
     x = x.reshape(-1, x.shape[-1])
+    if builtins.any(
+        row_scoped_lora_active(getattr(module, "_mm_lora_model", None))
+        for module in modules
+    ):
+        # The H3 row adapter is applied by the ordinary token-major linear
+        # hook. Fall back to the caller's range path so each input slice has
+        # an explicit packed-row offset.
+        return False
     return builtins.all(_row_projection(module, x) is not None and _row_lora_adapters(module) is not None for module in modules)
 
 
@@ -3728,7 +4067,14 @@ class offload:
                 for key in [key for key in lora_module if key.endswith("_GPU")]:
                     del lora_module[key]
             return
-        idle = {adapter for adapter in loras_active_adapters if self._get_lora_scaling(model._loras_scaling, model, adapter) == 0} if skip_idle else ()
+        ordinary_adapters = list(loras_active_adapters or ())
+        row_adapters = (
+            list((getattr(model, "_loras_row_scoped_adapters", {}) or {}))
+            if model is not None and row_scoped_lora_active(model)
+            else []
+        )
+        adapters_to_move = list(dict.fromkeys(ordinary_adapters + row_adapters))
+        idle = {adapter for adapter in ordinary_adapters if self._get_lora_scaling(model._loras_scaling, model, adapter) == 0} if skip_idle else ()
         shortcuts = getattr(model, "_loras_model_shortcuts", None) if model is not None else None
         tensor_cache = {}
         alias_cache = {}
@@ -3760,7 +4106,7 @@ class offload:
             return resolved
 
         for _, lora_module in loras_modules.items():
-            for adapter in loras_active_adapters:
+            for adapter in adapters_to_move:
                 lora_data = lora_module.get(adapter, None)
                 key = adapter + '_GPU'
                 if lora_data is None or key in lora_module or adapter in idle and _plain_lora(lora_data):
@@ -3775,8 +4121,13 @@ class offload:
         # prefetches the first block of the next forward, which may use other multipliers. Copy whatever the current step needs.
         model = self.models[model_id]
         loras_active_adapters = getattr(model, "_loras_active_adapters", None)
+        row_adapters = (
+            getattr(model, "_loras_row_scoped_adapters", None)
+            if row_scoped_lora_active(model)
+            else None
+        )
         loras_model_data = getattr(model, "_loras_model_data", None)
-        if not loras_active_adapters or loras_model_data is None:
+        if not loras_active_adapters and not row_adapters or loras_model_data is None:
             return
         loras_modules = {parent_module: loras_model_data[parent_module] for parent_module, _, _, _, _ in self.blocks_of_modules[entry_name] if parent_module in loras_model_data}
         if loras_modules:
@@ -3793,7 +4144,12 @@ class offload:
             model = self.models[model_id]
             loras_modules = {}
             loras_active_adapters =  getattr(model ,"_loras_active_adapters", None)
-            if loras_active_adapters == None or len(loras_active_adapters) == 0:
+            row_adapters = (
+                getattr(model, "_loras_row_scoped_adapters", None)
+                if row_scoped_lora_active(model)
+                else None
+            )
+            if (loras_active_adapters == None or len(loras_active_adapters) == 0) and not row_adapters:
                 loras_model_data = None
             else:
                 loras_model_data =  getattr(model, "_loras_model_data", None)
@@ -4142,7 +4498,10 @@ class offload:
         if original_weight is not None: weight.data  = original_weight    
         if original_bias is not None: bias.data = original_bias
 
-        return ret
+        x = args[0] if args else kwargs.get("input")
+        return _apply_row_scoped_lora(
+            model, submodule, loras_data, x, ret, manager=self
+        )
 
 
     def _dora_linear_forward(
@@ -4387,7 +4746,9 @@ class offload:
                 if result.dtype != target_dtype:
                     result = result.to(target_dtype)
 
-        return result
+        return _apply_row_scoped_lora(
+            model, submodule, loras_data, x, result, manager=self
+        )
 
 
     def hook_lora(self, submodule, current_model, model_id, loras_model_data, loras_model_shortcuts, submodule_name):

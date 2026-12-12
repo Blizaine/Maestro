@@ -38,6 +38,20 @@ def test_model_guides_are_available_without_importing_a_model_runtime(monkeypatc
     assert len(result["guide_revision"]) == 64
 
 
+@pytest.mark.parametrize("instrumental", [False, True])
+def test_ace_music_flash_uses_its_caption_and_lyrics_guide(instrumental):
+    result = authoring_guide_bundle(
+        "ace_music_v1_flash",
+        "audio.music",
+        {"params": {"instrumental": instrumental}},
+        {"architecture": "ace_music_v1_flash"},
+    )
+    guide = result["format_guide"]
+    assert "ACE Music V1 Flash" in guide
+    assert "4096 characters" in guide
+    assert ("Do not write [Instrumental]" in guide) is instrumental
+
+
 def test_h3_image_agent_access_help_explains_reference_labels_and_routes_native_guides():
     generation = authoring_guide_bundle(
         "h3_image", "image.generate", {}, {"architecture": "h3_image"},

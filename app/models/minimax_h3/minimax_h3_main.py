@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import os
 from contextlib import nullcontext
-from functools import partial
+from functools import partial, wraps
 
 import numpy as np
 import torch
@@ -81,6 +81,13 @@ from .ref2va import (
 from .reference_handoff import compile_ref2va_prompt_handoff
 from .handoff_metadata import capture_reference_handoff
 from .reference_manifest import apply_exact_drive_audio_prompt_contract
+from .reference_compression import (
+    resolve_h3_reference_lora,
+    compact_ref2va_packed_layout,
+    kept_reference_tokens,
+    submit_reference_masks,
+    validate_h3_reference_compression_request,
+)
 from .scheduler import (
     MiniMaxH3Scheduler,
     res_multistep_update,
@@ -1702,6 +1709,20 @@ def _log_h3_asset_sources(components: dict[str, str]) -> None:
             )
 
 
+def _release_reference_adapter_after_generate(method):
+    """Release request-owned CodecOPSD factors on every return path."""
+
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._h3_reference_compression_enabled = False
+            self._release_h3_reference_lora()
+
+    return wrapped
+
+
 class MiniMaxH3Model:
     """Maestro generation wrapper for the H3 FL2VA, Ref2VA and audio checkpoints."""
     audio_only = False
@@ -1722,6 +1743,7 @@ class MiniMaxH3Model:
         self.device = torch.device("cuda")
         self.dtype = dtype
         self.model_def = model_def
+        self._h3_reference_lora_name = None
         raw_dwd_steps = model_def.get("dwd", 0)
         try:
             self.dwd_steps = int(raw_dwd_steps or 0)
@@ -2497,8 +2519,32 @@ class MiniMaxH3Model:
         self,
         references: list,
         generator: torch.Generator,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        *,
+        compress_visual_references: bool = False,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Encode ordered Ref2VA visual and audio conditioning rows."""
+
+        visual_references = [reference for reference in references if reference.kind != "audio"]
+        mask_futures = []
+        compression_fallback = None
+        if compress_visual_references:
+            try:
+                if any(
+                    getattr(reference, "refmod_latent", None) is not None
+                    for reference in visual_references
+                ):
+                    raise ValueError("pre-encoded RefMods do not expose matching source pixels")
+                for reference in visual_references:
+                    mask_futures.append(
+                        (reference, submit_reference_masks(reference))
+                    )
+                if not mask_futures:
+                    compression_fallback = "there are no visual references in this request"
+            except Exception as error:
+                compression_fallback = str(error)
+                for _, future in mask_futures:
+                    future.cancel()
+                mask_futures = []
 
         video_mean, video_std = _keyframe_latent_stats_cpu()
         audio_mean = torch.tensor(
@@ -2518,7 +2564,9 @@ class MiniMaxH3Model:
         audio_rows: list[torch.Tensor] = []
         for reference in references:
             if self._interrupt:
-                return None, None
+                for _, future in mask_futures:
+                    future.cancel()
+                return None, None, None
             if reference.kind != "audio" and getattr(reference, "refmod_latent", None) is not None:
                 # RefMods already contain normalized H3 visual latents. Keep
                 # their native spatial/temporal layout and apply only the usual
@@ -2563,6 +2611,12 @@ class MiniMaxH3Model:
                 normalized = (latents - audio_mean) / audio_std
                 audio_rows.append(normalized.reshape(-1, 32))
 
+        if self._interrupt:
+            for _, future in mask_futures:
+                future.cancel()
+            return None, None, None
+
+        reference_video_keep = None
         visual_conditions = torch.cat(video_rows) if video_rows else None
         if visual_conditions is not None:
             noise = keyframe_condition_noise(
@@ -2576,13 +2630,91 @@ class MiniMaxH3Model:
                 generator=generator,
                 device=self.device,
             )
+            full_visual_conditions = visual_conditions
+            full_noise = noise
+            if mask_futures and compression_fallback is None:
+                try:
+                    keep_masks = [
+                        kept_reference_tokens(
+                            future,
+                            latent_shape=(
+                                reference.num_latent_frames,
+                                reference.latent_height,
+                                reference.latent_width,
+                            ),
+                        )
+                        for reference, future in mask_futures
+                    ]
+                    if len(keep_masks) != len(video_rows):
+                        raise ValueError("visual reference mask count does not match encoded Ref2VA references")
+                    filtered_rows = []
+                    filtered_noise = []
+                    offset = 0
+                    for rows, keep in zip(video_rows, keep_masks):
+                        if int(rows.shape[0]) != int(keep.numel()):
+                            raise ValueError(
+                                "CodecOPSD mask token count does not match the encoded visual reference "
+                                f"({keep.numel()} versus {rows.shape[0]} rows)."
+                            )
+                        row_keep = keep.to(device=rows.device)
+                        filtered_rows.append(rows[row_keep])
+                        filtered_noise.append(
+                            full_noise[offset : offset + rows.shape[0]][
+                                row_keep.to(full_noise.device)
+                            ]
+                        )
+                        offset += int(rows.shape[0])
+                    visual_conditions = torch.cat(filtered_rows)
+                    noise = torch.cat(filtered_noise)
+                    reference_video_keep = torch.cat(keep_masks)
+                    adapter_path = resolve_h3_reference_lora()
+                    adapter_name = offload.load_row_scoped_lora(
+                        self.transformer,
+                        adapter_path,
+                        preprocess_sd=lambda state_dict: self.transformer.preprocess_loras(
+                            "minimax_h3_ref2va_full",
+                            state_dict,
+                        ),
+                        split_linear_modules_map=getattr(
+                            self.transformer,
+                            "split_linear_modules_map",
+                            None,
+                        ),
+                    )
+                    self._h3_reference_lora_name = adapter_name
+                    print(
+                        "[MiniMax H3 CodecOPSD] Enabled for canonical visual references: "
+                        f"kept {int(reference_video_keep.sum())}/{reference_video_keep.numel()} rows."
+                    )
+                except Exception as error:
+                    self._release_h3_reference_lora()
+                    compression_fallback = str(error)
+                    visual_conditions = full_visual_conditions
+                    reference_video_keep = None
+                    noise = full_noise
+            if compression_fallback:
+                print(
+                    "[MiniMax H3 CodecOPSD] Keeping full visual reference conditioning; "
+                    f"compression unavailable: {compression_fallback}"
+                )
             visual_conditions = self.scheduler.scale_noise(
                 visual_conditions.to(self.device),
                 MINIMAX_H3_KEYFRAME_NOISE_AUG,
                 noise,
             )
         audio_conditions = torch.cat(audio_rows).to(self.device) if audio_rows else None
-        return visual_conditions, audio_conditions
+        return visual_conditions, audio_conditions, reference_video_keep
+
+    def _release_h3_reference_lora(self):
+        adapter_name = getattr(self, "_h3_reference_lora_name", None)
+        if not adapter_name:
+            return
+        try:
+            offload.unload_row_scoped_lora(self.transformer, adapter_name)
+        except Exception as error:
+            print(f"[MiniMax H3 CodecOPSD] Adapter cleanup failed: {error}")
+        finally:
+            self._h3_reference_lora_name = None
 
     @torch.inference_mode()
     def _generate_h3_two_pass(self, request: dict, settings: dict):
@@ -2767,6 +2899,7 @@ class MiniMaxH3Model:
             return None
         return self.generate(**phase2_request)
 
+    @_release_reference_adapter_after_generate
     @torch.inference_mode()
     def generate(
         self,
@@ -2816,6 +2949,37 @@ class MiniMaxH3Model:
         _h3_phase2_accelerator_strength=None,
         **_kwargs,
     ):
+        compression_mode = validate_h3_reference_compression_request(
+            {
+                "custom_settings": custom_settings,
+                "generation_mode": _kwargs.get(
+                    "generation_mode",
+                    _kwargs.get("mode", "video"),
+                ),
+                "denoising_strength": denoising_strength,
+                "input_masks": input_masks,
+                "outpainting_dims": outpainting_dims,
+                "input_video": input_video,
+                "input_frames": input_frames,
+                "image_start": image_start,
+                "image_end": image_end,
+                "prefix_frames_count": prefix_frames_count,
+                "window_start_frame_no": window_start_frame_no,
+                "skip_steps_cache_type": _kwargs.get("skip_steps_cache_type"),
+                "loras_selected": _kwargs.get("loras_selected"),
+                "override_attention": _kwargs.get("override_attention"),
+                "attention_mode": _kwargs.get("attention_mode"),
+                "active_transformer_cache": getattr(self.transformer, "cache", None),
+            },
+            getattr(self, "model_def", {}) or {},
+            model_type=str(
+                (getattr(self, "model_def", {}) or {}).get(
+                    "minimax_h3_selected_model_type",
+                    "",
+                )
+            ),
+        )
+        self._h3_reference_compression_enabled = compression_mode == "on"
         if not _audio_segment:
             self._interrupt = False
         aligned_guide = bool(getattr(self, "minimax_h3_aligned_guide", False))
@@ -3728,6 +3892,8 @@ class MiniMaxH3Model:
         audio_condition_rows = None
         reference_handoff_trace = None
         regenerate_latents = None
+        reference_video_keep = None
+        reference_lora_rows = None
         if self.omni_reference:
             if self.regenerate_ic:
                 from .regenerate_ic import TASK, prepare_latents
@@ -3923,9 +4089,12 @@ class MiniMaxH3Model:
                     raise ValueError(
                         "BFS Aligned Swap guide latents do not match the target frame grid."
                     )
-            reference_rows, reference_audio_rows = self._encode_references(
+            reference_rows, reference_audio_rows, reference_video_keep = self._encode_references(
                 references,
                 generator,
+                compress_visual_references=(
+                    getattr(self, "_h3_reference_compression_enabled", False)
+                ),
             )
             condition_parts = [
                 rows
@@ -3983,6 +4152,26 @@ class MiniMaxH3Model:
                 target_condition_audio_latents=target_audio_condition_latents,
                 target_condition_video_frames=target_video_condition_frames,
             )
+            if reference_video_keep is not None:
+                layout, kept_reference_sequence_indices = compact_ref2va_packed_layout(
+                    layout,
+                    reference_video_keep,
+                    keyframe_video_rows=(
+                        int(keyframe_rows.shape[0])
+                        if keyframe_rows is not None
+                        else 0
+                    ),
+                )
+                reference_lora_rows = offload.make_row_scoped_lora_rows(
+                    self.transformer,
+                    self._h3_reference_lora_name,
+                    kept_reference_sequence_indices,
+                    layout.sequence_length,
+                )
+                print(
+                    "[MiniMax H3 CodecOPSD] Compacted packed Ref2VA layout to "
+                    f"{layout.sequence_length:,} rows; audio and target rows retain their original roles and positions."
+                )
             if continuation_count > 1:
                 print(
                     "[MiniMax H3 Ref2VA] Continuing with canonical references, "
@@ -4720,6 +4909,7 @@ class MiniMaxH3Model:
                         target_video_order=group_order,
                         target_video_inverse_order=group_inverse,
                         condition_video_rows=layout.num_condition_video_rows,
+                        reference_lora_rows=reference_lora_rows,
                         veda_payload=veda_payload,
                         dwd_convert=(
                             (lambda pixels: self.vae._prepare_decoded_chunk(pixels, "truncate"))

@@ -39,7 +39,12 @@ def authoring_guide_bundle(
     guide = get_enhance_guide(model_type, mode, has_images=has_images, model_def=md)
     if workflow == "audio.music":
         instrumental = bool((request.get("params") or {}).get("instrumental"))
-        family = "_yue2" if model_type.startswith("yue2") else "_minimax_music3" if model_type.startswith("minimax_music3") else ""
+        family = (
+            "_ace_music_v1_flash" if model_type == "ace_music_v1_flash"
+            else "_yue2" if model_type.startswith("yue2")
+            else "_minimax_music3" if model_type.startswith("minimax_music3")
+            else ""
+        )
         guide = load_guide("music", f"song_writer{family}{'_instrumental' if instrumental else ''}") or guide
     elif workflow == "audio.speech":
         from services.tts_prompt_guidance import TTS_MONOLOGUE_PROMPT, TTS_QWEN3_DIALOGUE_PROMPT

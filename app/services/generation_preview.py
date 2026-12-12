@@ -6,6 +6,7 @@ an immutable context, so a late encoder cannot publish into the next window.
 from __future__ import annotations
 
 import io
+import tempfile
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -144,6 +145,75 @@ class GenerationPreviewCache:
         with self._lock:
             entry = self._jobs.get(job_id)
             return entry.media.get(revision) if entry else None
+
+
+@dataclass
+class _AudioEntry:
+    file: Any
+    revision: int
+    frames: int = 0
+
+
+class LiveAudioPreviewCache:
+    """Spool contiguous, job-scoped stereo f32 PCM until the song is saved."""
+
+    FRAME_BYTES = 8
+    MAX_FRAMES = 48_000 * 602
+    MAX_READ_FRAMES = 48_000 * 4
+
+    def __init__(self):
+        self._entries: dict[str, _AudioEntry] = {}
+        self._revision = 0
+        self._lock = threading.Lock()
+
+    def append(self, job_id: str, start: int, data: bytes) -> None:
+        if not data or len(data) % self.FRAME_BYTES:
+            return
+        end = start + len(data) // self.FRAME_BYTES
+        if not 0 <= start < end <= self.MAX_FRAMES:
+            return
+        with self._lock:
+            entry = self._entries.get(job_id)
+            if entry is None:
+                if start != 0:
+                    return
+                self._revision += 1
+                entry = _AudioEntry(tempfile.TemporaryFile(), self._revision)
+                self._entries[job_id] = entry
+            if entry.frames != start:
+                return
+            entry.file.seek(start * self.FRAME_BYTES)
+            entry.file.write(data)
+            entry.frames = end
+
+    def clear(self, job_id: str) -> None:
+        with self._lock:
+            entry = self._entries.pop(job_id, None)
+            if entry is not None:
+                entry.file.close()
+
+    def fields(self, job: dict[str, Any]) -> dict[str, Any]:
+        job_id = str(job.get("id") or "")
+        with self._lock:
+            entry = self._entries.get(job_id)
+            if entry and entry.frames and job.get("status") == "running" and not job.get("cancel_requested"):
+                return {"audio_preview": {
+                    "url": f"/api/v1/jobs/{quote(job_id, safe='')}/preview-audio",
+                    "frames": entry.frames,
+                    "revision": entry.revision,
+                }}
+        return {"audio_preview": None}
+
+    def read(self, job_id: str, revision: int, start: int, end: int) -> bytes | None:
+        with self._lock:
+            entry = self._entries.get(job_id)
+            if (
+                entry is None or revision != entry.revision
+                or not 0 <= start < end <= entry.frames or end - start > self.MAX_READ_FRAMES
+            ):
+                return None
+            entry.file.seek(start * self.FRAME_BYTES)
+            return entry.file.read((end - start) * self.FRAME_BYTES)
 
 
 def preview_response(media: PreviewMedia, range_header: str | None = None,

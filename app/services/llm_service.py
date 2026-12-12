@@ -2167,6 +2167,11 @@ def load_model(
     repo_id = model_id or DEFAULT_HF_REPO
     registry_entry = MODEL_REGISTRY.get(repo_id, {})
     device = local_model_device(repo_id, device)
+    if device == "cuda":
+        # Direct writer loads and Director song writing can bypass WGP's
+        # normal model switch. Do this before acquiring the writer lock.
+        from services.ace_music_flash_runtime import release_ace_music_flash
+        release_ace_music_flash(wait=False)
     mtp_requested = (
         provider == "local"
         and mtp_acceleration is True

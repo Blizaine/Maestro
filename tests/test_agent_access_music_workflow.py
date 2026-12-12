@@ -45,8 +45,8 @@ def setup_workflow(tmp_path, monkeypatch, analyze_override=None):
             analyze_override()
         return {"duration": 12.125, "bpm": 120, "beats": [{"time": i / 2, "strength": 1} for i in range(24)], "downbeats": [0, 4, 8], "sections": [{"start": 0, "end": 6, "label": "intro", "energy": 0.2}, {"start": 6, "end": 12.125, "label": "chorus", "energy": 0.8}], "music_cues": [{"time": 6, "type": "percussion_entry"}]}
     service = make_native_creative_service(
-        backend, models=lambda: [{"model_type": "yue2", "is_downloaded": True}, {"model_type": model, "is_t2v": True, "is_downloaded": True}],
-        model_def=lambda mt: {"audio_only": True, "group": "music"} if mt == "yue2" else {"architecture": "minimax_h3_ref2va", "director_video_strategy": "omni_reference", "omni_reference": True, "any_audio_prompt": True, "audio_guide_window_slicing": True, "fps": 24, "frames_minimum": 124, "frames_maximum": 243, "frames_steps": 17},
+        backend, models=lambda: [{"model_type": "yue2", "is_downloaded": True}, {"model_type": "ace_music_v1_flash", "is_downloaded": True}, {"model_type": model, "is_t2v": True, "is_downloaded": True}],
+        model_def=lambda mt: {"architecture": mt, "audio_only": True, "group": "music"} if mt in {"yue2", "ace_music_v1_flash"} else {"architecture": "minimax_h3_ref2va", "director_video_strategy": "omni_reference", "omni_reference": True, "any_audio_prompt": True, "audio_guide_window_slicing": True, "fps": 24, "frames_minimum": 124, "frames_maximum": 243, "frames_steps": 17},
         defaults=lambda mt: {"video_length": 243}, options=lambda mt: {}, preferences=lambda: {}, hardware=lambda: {},
         lora_hint=lambda *args: "", injected_keyframes=lambda params: [], mature_mode=lambda: False,
         probe_audio=lambda path: 12.125, analyze_music=analyze,
@@ -71,6 +71,50 @@ def setup_workflow(tmp_path, monkeypatch, analyze_override=None):
     app.include_router(create_creative_router(backend, service, native_prepare=studio, native_director=director))
     request = {"workflow": "director.music_video", "brief": "The robot finds a garden; illustrated style.", "params": {"audio_path": str(song)}, "references": [{"id": "hero", "type": "image", "role": "character", "path": str(character)}, {"id": "garden", "type": "image", "role": "scene", "path": str(scene)}]}
     return app, request, analyzed, studio_calls, director_calls, song
+
+
+def test_ace_music_flash_context_and_authored_multiline_lyrics_reach_the_native_job(tmp_path, monkeypatch):
+    app, _, _, studio_calls, _, _ = setup_workflow(tmp_path, monkeypatch)
+    style = "Bright indie pop with picked electric guitar, warm bass, and an intimate lead vocal."
+    lyrics = "[Verse]\nStreetlights open on the rain\nWe take the long way home again\n\n[Chorus]\nKeep the porch light burning bright\nWe will find our way tonight"
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post("/api/v1/agent-access/creative-context", json={
+                "workflow": "audio.music",
+                "model_type": "ace_music_v1_flash",
+                "brief": "A hopeful night drive song",
+            })
+            assert response.status_code == 200, response.text
+            context = response.json()
+            assert context["selection_source"] == "requested"
+            assert context["params"]["model_type"] == "ace_music_v1_flash"
+            assert context["params"]["duration_seconds"] == 60
+            assert "ACE Music V1 Flash" in context["guides"]["format_guide"]
+            assert context["timeline"]["plan_schema"]["combined_style_lyrics_max_characters"] == 4096
+
+            prepared = await client.post("/api/v1/agent-access/prepare-authored", json={
+                "context_id": context["context_id"],
+                "plan": {"context_id": context["context_id"], "prompt": lyrics, "style": style},
+            })
+            assert prepared.status_code == 200, prepared.text
+            assert studio_calls[-1][0] is True
+            assert studio_calls[-1][1]["model_type"] == "ace_music_v1_flash"
+            assert studio_calls[-1][1]["duration_seconds"] == 60
+            assert studio_calls[-1][1]["prompt"] == lyrics
+            assert studio_calls[-1][1]["alt_prompt"] == style
+
+            submitted = await client.post("/api/v1/agent-access/submit-authored", json={
+                "prepared_id": prepared.json()["prepared_id"],
+            })
+            assert submitted.status_code == 200, submitted.text
+            assert submitted.json()["job_id"] == "song-job"
+            assert studio_calls[-1][0] is False
+            assert studio_calls[-1][1]["model_type"] == "ace_music_v1_flash"
+            assert studio_calls[-1][1]["prompt"] == lyrics
+            assert studio_calls[-1][1]["alt_prompt"] == style
+
+    asyncio.run(run())
 
 
 def test_song_guides_analysis_roles_and_authored_prompts_reach_exact_submission(tmp_path, monkeypatch):

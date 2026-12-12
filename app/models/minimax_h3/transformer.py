@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -52,6 +53,18 @@ MINIMAX_H3_RMS_NORM_NATIVE_MAX_TOKENS = 75000
 # Split Q/K/V groups still need per-token RMSNorm, but smaller chunks limit
 # PyTorch's FP32 scratch while the residual and assembled attention output live.
 MINIMAX_H3_GROUPED_RMS_NORM_CHUNK_BYTES = 64 << 20
+
+
+def _row_lora_range(start: int, stop: int):
+    """Scope one token chunk to its absolute packed-sequence row range."""
+
+    try:
+        from mmgp import offload
+
+        factory = getattr(offload, "row_scoped_lora_range", None)
+        return factory(start, stop) if callable(factory) else nullcontext()
+    except Exception:
+        return nullcontext()
 
 
 def _activation_chunk_tokens(
@@ -684,7 +697,8 @@ class MiniMaxH3Attention(nn.Module):
                     target = hidden_states.new_empty(shape)
                     for start in range(0, length, chunk):
                         end = min(length, start + chunk)
-                        rows = projection(hidden_states[:, start:end]).view(batch, end - start, self.heads, self.head_dim)
+                        with _row_lora_range(start, end):
+                            rows = projection(hidden_states[:, start:end]).view(batch, end - start, self.heads, self.head_dim)
                         if index < 2:
                             rows = _rms_norm_inplace(self.q_norm if index == 0 else self.k_norm, rows)
                             if rotary is not None:
@@ -695,19 +709,23 @@ class MiniMaxH3Attention(nn.Module):
                 projected = [hidden_states.new_empty(shape) for _ in range(4)]
                 for start in range(0, length, chunk):
                     end = min(length, start + chunk)
-                    q, k, v = _split_fused_qkv(self.qkv_proj(hidden_states[:, start:end]), self.heads, self.head_dim, self.qkv_layout)
+                    with _row_lora_range(start, end):
+                        qkv_rows = self.qkv_proj(hidden_states[:, start:end])
+                        gate_rows = self.to_gate_compress(hidden_states[:, start:end])
+                    q, k, v = _split_fused_qkv(qkv_rows, self.heads, self.head_dim, self.qkv_layout)
                     q = _rms_norm_inplace(self.q_norm, q)
                     k = _rms_norm_inplace(self.k_norm, k)
                     if rotary is not None:
                         q = _apply_rope_inplace(q, rotary[0][start:end], rotary[1][start:end])
                         k = _apply_rope_inplace(k, rotary[0][start:end], rotary[1][start:end])
-                    gate = self.to_gate_compress(hidden_states[:, start:end]).view(batch, end - start, self.heads, self.head_dim)
+                    gate = gate_rows.view(batch, end - start, self.heads, self.head_dim)
                     for target, rows in zip(projected, (q, k, v, gate)):
                         target[:, start:end].copy_(rows)
             hidden_states = rows = target = None
             attended = fast_attention(*projected)
             projected.clear()
-            return self.out_proj(attended.reshape(batch, length, self.heads * self.head_dim))
+            with _row_lora_range(0, length):
+                return self.out_proj(attended.reshape(batch, length, self.heads * self.head_dim))
         if self.vdn is not None:
             if batch != 1 or attention_mask is not None:
                 raise ValueError("H3 VDN requires one unpadded packed sequence")
@@ -836,9 +854,10 @@ class MiniMaxH3Attention(nn.Module):
                 self.heads,
                 self.head_dim,
             )
-            return self.out_proj(
-                attended.reshape(batch, length, self.heads * self.head_dim)
-            )
+            with _row_lora_range(0, length):
+                return self.out_proj(
+                    attended.reshape(batch, length, self.heads * self.head_dim)
+                )
         if (
             not torch.is_grad_enabled()
             and self.vdn is None
@@ -1012,9 +1031,10 @@ class MiniMaxH3Attention(nn.Module):
                 output = None
                 for start in range(0, length, chunk_size):
                     end = min(length, start + chunk_size)
-                    rows = projection(hidden_states[:, start:end]).view(
-                        batch, end - start, self.heads, self.head_dim
-                    )
+                    with _row_lora_range(start, end):
+                        rows = projection(hidden_states[:, start:end]).view(
+                            batch, end - start, self.heads, self.head_dim
+                        )
                     if normalization is not None:
                         rows = _rms_norm_inplace(normalization, rows)
                     if rope is not None:
@@ -1033,12 +1053,13 @@ class MiniMaxH3Attention(nn.Module):
                 query = key = None
                 for start in range(0, length, chunk_size):
                     end = min(length, start + chunk_size)
-                    q_rows = self.q_proj(hidden_states[:, start:end]).view(
-                        batch, end - start, self.heads, self.head_dim
-                    )
-                    k_rows = self.k_proj(hidden_states[:, start:end]).view(
-                        batch, end - start, self.heads, self.head_dim
-                    )
+                    with _row_lora_range(start, end):
+                        q_rows = self.q_proj(hidden_states[:, start:end]).view(
+                            batch, end - start, self.heads, self.head_dim
+                        )
+                        k_rows = self.k_proj(hidden_states[:, start:end]).view(
+                            batch, end - start, self.heads, self.head_dim
+                        )
                     normalized = denoiser_kernels.rms_rope(
                         q_rows,
                         k_rows,
@@ -1068,7 +1089,8 @@ class MiniMaxH3Attention(nn.Module):
             value = project_rows(self.v_proj)
             qkv = None
         elif length <= chunk_size:
-            qkv = self.qkv_proj(hidden_states)
+            with _row_lora_range(0, length):
+                qkv = self.qkv_proj(hidden_states)
             query, key, value = _split_fused_qkv(
                 qkv,
                 self.heads,
@@ -1106,7 +1128,8 @@ class MiniMaxH3Attention(nn.Module):
             query = key = value = None
             for start in range(0, length, chunk_size):
                 end = min(length, start + chunk_size)
-                qkv = self.qkv_proj(hidden_states[:, start:end])
+                with _row_lora_range(start, end):
+                    qkv = self.qkv_proj(hidden_states[:, start:end])
                 chunk_length = end - start
                 q_chunk, k_chunk, v_chunk = _split_fused_qkv(
                     qkv,
@@ -1186,7 +1209,8 @@ class MiniMaxH3Attention(nn.Module):
             )
         query = key = value = qkv = None
         attended = attended.reshape(batch, length, self.heads * self.head_dim)
-        return self.out_proj(attended)
+        with _row_lora_range(0, length):
+            return self.out_proj(attended)
 
 
 class MiniMaxH3MLP(nn.Module):
@@ -1199,13 +1223,17 @@ class MiniMaxH3MLP(nn.Module):
         # The released H3/Comfy checkpoint stores the fused projection as
         # [gate, value].  Keeping that native order avoids a 14k x 10k tensor
         # rewrite while loading the quantized transformer.
-        def project(rows: torch.Tensor) -> torch.Tensor:
-            gate, value = self.fc1(rows).chunk(2, dim=-1)
+        def project(rows: torch.Tensor, start: int, stop: int) -> torch.Tensor:
+            with _row_lora_range(start, stop):
+                projected = self.fc1(rows)
+            gate, value = projected.chunk(2, dim=-1)
             if not torch.is_grad_enabled():
                 gate = F.silu(gate, inplace=True)
                 gate.mul_(value)
-                return self.fc2(gate)
-            return self.fc2(value * F.silu(gate))
+                with _row_lora_range(start, stop):
+                    return self.fc2(gate)
+            with _row_lora_range(start, stop):
+                return self.fc2(value * F.silu(gate))
 
         length = hidden_states.shape[1]
         chunk_size = _activation_chunk_tokens(
@@ -1214,7 +1242,7 @@ class MiniMaxH3MLP(nn.Module):
             self.fc1.out_features,
         )
         if length <= chunk_size:
-            return project(hidden_states)
+            return project(hidden_states, 0, length)
 
         # Each token is independent in the MLP. During inference this input is
         # the freshly normalized/modulated branch, so recycle its storage for
@@ -1228,7 +1256,7 @@ class MiniMaxH3MLP(nn.Module):
         )
         for start in range(0, length, chunk_size):
             end = min(length, start + chunk_size)
-            projected = project(hidden_states[:, start:end])
+            projected = project(hidden_states[:, start:end], start, end)
             output[:, start:end].copy_(projected)
             del projected
         return output
@@ -1783,6 +1811,38 @@ class MiniMaxH3Transformer(nn.Module):
         sequence_length = position_ids.shape[0]
         if position_ids.shape != (sequence_length, 3):
             raise ValueError("MiniMax H3 position_ids must have shape [sequence, 3].")
+        reference_lora_rows = _kwargs.get("reference_lora_rows")
+        if reference_lora_rows is not None:
+            if first_block_cache is not None or self.endpoint_gate is not None:
+                raise ValueError(
+                    "Row-scoped H3 reference LoRA requires the full single-pass transformer path without caching."
+                )
+            if (
+                getattr(self, "fasth3_attention", None) is not None
+                or any(
+                    not isinstance(block, DroppedBlock)
+                    and (
+                        block.attn.vdn is not None
+                        or getattr(block.attn, "veda", None) is not None
+                    )
+                    for block in self.blocks
+                )
+            ):
+                raise ValueError(
+                    "Row-scoped H3 reference LoRA is unavailable with VSA-H3, VDN, or Veda attention."
+                )
+            try:
+                from mmgp import offload
+
+                attention_mode = str(
+                    offload.shared_state.get("_attention", "")
+                ).lower().split("/", 1)[0].strip()
+            except Exception:
+                attention_mode = ""
+            if attention_mode in {"sol", "sol3", "sla"}:
+                raise ValueError(
+                    f"Row-scoped H3 reference LoRA is unavailable with {attention_mode} attention."
+                )
         device = hidden_states.device
         video_indices = video_indices.to(device=device, dtype=torch.long)
         audio_indices = (
@@ -1928,27 +1988,39 @@ class MiniMaxH3Transformer(nn.Module):
                     return None
                 if isinstance(block, DroppedBlock):
                     continue
-                packed = block(
+                row_context = (
+                    reference_lora_rows.on()
+                    if reference_lora_rows is not None
+                    else nullcontext()
+                )
+                with row_context:
+                    packed = block(
+                        packed,
+                        curve,
+                        adaln_runs,
+                        rotary,
+                        attention_mask,
+                        **({"adaln_offset": hyperflow_offsets[index]} if hyperflow_offsets is not None else {}),
+                    )
+        else:
+            if self._interrupt:
+                return None
+            row_context = (
+                reference_lora_rows.on()
+                if reference_lora_rows is not None
+                else nullcontext()
+            )
+            with row_context:
+                packed, signature = first_active_block(
                     packed,
                     curve,
                     adaln_runs,
                     rotary,
                     attention_mask,
-                    **({"adaln_offset": hyperflow_offsets[index]} if hyperflow_offsets is not None else {}),
+                    residual_signature_elements=(
+                        first_block_cache.MAX_SIGNATURE_ELEMENTS
+                    ),
                 )
-        else:
-            if self._interrupt:
-                return None
-            packed, signature = first_active_block(
-                packed,
-                curve,
-                adaln_runs,
-                rotary,
-                attention_mask,
-                residual_signature_elements=(
-                    first_block_cache.MAX_SIGNATURE_ELEMENTS
-                ),
-            )
             if target_start_index is None:
                 # Backward-compatible direct calls have no reference-row
                 # counts, so fall back to the first media row. Production
@@ -1971,13 +2043,19 @@ class MiniMaxH3Transformer(nn.Module):
                 for _, block in active_blocks[1:]:
                     if self._interrupt:
                         return None
-                    packed = block(
-                        packed,
-                        curve,
-                        adaln_runs,
-                        rotary,
-                        attention_mask,
+                    row_context = (
+                        reference_lora_rows.on()
+                        if reference_lora_rows is not None
+                        else nullcontext()
                     )
+                    with row_context:
+                        packed = block(
+                            packed,
+                            curve,
+                            adaln_runs,
+                            rotary,
+                            attention_mask,
+                        )
                 first_block_cache.store_tail_residual(
                     packed[:, target_start:],
                     head_output,

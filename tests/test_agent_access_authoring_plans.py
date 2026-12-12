@@ -362,6 +362,44 @@ class StudioAuthoringPlanTests(unittest.TestCase):
         })
         self.assertEqual(result["plan_metadata"]["window_count"], 1)
 
+    def test_ace_music_flash_requires_caption_accepts_empty_instrumental_and_enforces_combined_limit(self):
+        context = _context(
+            "audio.music",
+            "ace_music_v1_flash",
+            {"architecture": "ace_music_v1_flash"},
+            {"duration_seconds": 60, "instrumental": True},
+        )
+        schema = context["timeline"]["plan_schema"]
+        self.assertIn("style", schema["required_fields"])
+        self.assertEqual(schema["instrumental_lyrics"], "empty when params.instrumental is true")
+        result = prepare_authored_generation(context, {
+            "context_id": context["context_id"],
+            "prompt": "",
+            "style": "Ambient piano, soft strings, no vocals",
+        })
+        self.assertEqual(result["native_params"], {
+            "prompt": "",
+            "alt_prompt": "Ambient piano, soft strings, no vocals",
+        })
+        with self.assertRaisesRegex(AuthoringPlanError, "leave plan.prompt empty"):
+            prepare_authored_generation(context, {
+                "context_id": context["context_id"],
+                "prompt": "These words should not be sung",
+                "style": "Ambient piano",
+            })
+        vocal_context = _context(
+            "audio.music",
+            "ace_music_v1_flash",
+            {"architecture": "ace_music_v1_flash"},
+            {"duration_seconds": 60, "instrumental": False},
+        )
+        with self.assertRaisesRegex(AuthoringPlanError, "4096 characters"):
+            prepare_authored_generation(vocal_context, {
+                "context_id": vocal_context["context_id"],
+                "prompt": "L" * 2049,
+                "style": "S" * 2048,
+            })
+
 
 class DirectorAuthoringPlanTests(unittest.TestCase):
     def setUp(self):

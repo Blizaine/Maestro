@@ -111,6 +111,7 @@ export interface ApiJobStatus {
   /** Small job-specific preview; absent on older backends. */
   preview?: GenerationPreview | null
   preview_notice?: string | null
+  audio_preview?: import('../types').LiveAudioPreview | null
   /** Trusted LingBot scene outputs, exposed after its archive is validated. */
   reconstruction_report?: {
     preview_url: string
@@ -829,6 +830,14 @@ export async function exportEditorProject(
 export async function cancelJob(jobId: string): Promise<void> {
   const res = await fetch(`${BASE}/api/v1/cancel/${encodeURIComponent(jobId)}`, { method: 'POST' })
   if (!res.ok) throw new Error('Failed to cancel job')
+}
+
+export async function keepLiveAudioTake(jobId: string): Promise<void> {
+  const response = await fetch(`${BASE}/api/v1/jobs/${encodeURIComponent(jobId)}/keep-audio-preview`, { method: 'POST' })
+  if (!response.ok) {
+    const error = await response.json().catch(() => null)
+    throw new Error(error?.detail || 'Could not save the unfinished take.')
+  }
 }
 
 export async function dismissJob(jobId: string): Promise<void> {

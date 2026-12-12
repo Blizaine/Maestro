@@ -39,7 +39,7 @@ _FALLBACKS = {
     "audio.speech": ("kugelaudio_0_open", "fish_drama3_int4", "fish_drama3_small"),
     "audio.sfx": ("mmaudio_v2",),
 }
-_MUSIC = ("yue2", "ace_step", "heartmula", "minimax_music3")
+_MUSIC = ("yue2", "ace_step", "ace_music_v1_flash", "heartmula", "minimax_music3")
 _MODEL_ID = re.compile(r"[A-Za-z0-9_.-]{1,200}\Z")
 _RESOLUTION = re.compile(r"[1-9][0-9]{1,4}x[1-9][0-9]{1,4}\Z")
 _PRIVATE = re.compile(r"(?:^|_)(?:api_?key|password|secret|token|authorization|credential)(?:_|$)", re.I)
@@ -237,6 +237,11 @@ class CreativeService:
         if not isinstance(brief, str) or len(brief) > 100_000:
             raise CreativeError("brief must be text up to 100,000 characters.")
         duration = body.get("duration_seconds", supplied.get("duration_seconds", configured.get("duration_seconds")))
+        if target == "audio.music" and mt == "ace_music_v1_flash":
+            if duration is None:
+                duration = 60
+            if type(duration) not in (int, float) or not math.isfinite(duration) or not 5 <= duration <= 600:
+                raise CreativeError("ACE Music V1 Flash duration must be finite seconds between 5 and 600.")
         if duration is not None:
             normalize_defaults({target: {"duration_seconds": duration}})
             params["duration_seconds"] = duration

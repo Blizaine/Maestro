@@ -69,6 +69,13 @@ export function MiniMaxH3Optimizations() {
   const slaEnabled = params.override_attention === 'sla'
   const vedaEnabled = params.override_attention === 'veda'
   const cacheEnabled = !pikaFlex && params.skip_steps_cache_type === 'first_block'
+  const compression = modelOptions?.minimax_h3_reference_compression
+  const compressionEnabled = !!compression && params.custom_settings?.h3_reference_compression === 'on'
+  const compressionConflict = turboEnabled || cacheEnabled
+    ? 'Turn off Turbo and First Block Cache to use this option.'
+    : compression?.blocked_attention.includes(params.override_attention || '')
+      ? 'Switch to dense attention to use this option.'
+      : ''
   const solSupported = modelOptions?.sol_attention_status?.supported === true
   const slaSupported = modelOptions?.sla_attention_status?.supported === true
   const slaFallbackActive = pikaFlex && slaEnabled && !slaSupported
@@ -76,7 +83,7 @@ export function MiniMaxH3Optimizations() {
   const vedaStatus = modelOptions?.veda_attention_status
   const vedaSupported = vedaStatus?.supported === true
   const vedaExperimental = modelOptions?.veda_attention_experimental === true
-  const activeCount = [turboEnabled, solEnabled && solSupported, slaEnabled && slaSupported, vedaEnabled && vedaSupported, cacheEnabled].filter(Boolean).length
+  const activeCount = [turboEnabled, solEnabled && solSupported, slaEnabled && slaSupported, vedaEnabled && vedaSupported, cacheEnabled, compressionEnabled].filter(Boolean).length
 
   if (!isH3 && !advisory) return null
 
@@ -200,7 +207,7 @@ export function MiniMaxH3Optimizations() {
         </div>
       )}
 
-      {(option || modelOptions?.sol_attention || modelOptions?.sla_attention || modelOptions?.first_block_cache) && (
+      {(option || modelOptions?.sol_attention || modelOptions?.sla_attention || modelOptions?.first_block_cache || compression) && (
         <section className="overflow-hidden rounded-lg border border-border bg-bg-tertiary/35">
           <button
             type="button"
@@ -304,6 +311,33 @@ export function MiniMaxH3Optimizations() {
                 <p className="text-[9px] leading-relaxed text-text-muted">
                   Starts at {selectedTurboPreset.weight.toFixed(2)} strength; tune it in Advanced.
                 </p>
+              </div>
+            )}
+
+            {compression && (
+              <div className="flex items-center gap-2 px-3 py-2">
+                <label className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={compressionEnabled}
+                    disabled={!!compressionConflict && !compressionEnabled}
+                    onChange={event => setParam('custom_settings', {
+                      ...params.custom_settings,
+                      h3_reference_compression: event.target.checked ? 'on' : 'off',
+                    })}
+                    className="accent-accent-blue"
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-[11px] font-medium text-text-primary">Compress references</span>
+                    <span className="block text-[9px] text-text-muted">
+                      {compressionConflict || 'Reduce visual reference tokens with CodecOPSD.'}
+                    </span>
+                  </span>
+                </label>
+                <InfoTooltip
+                  label="About reference compression"
+                  text="Keeps the most informative parts of reference images and videos to reduce denoising work. Compare fine details with compression off."
+                />
               </div>
             )}
 

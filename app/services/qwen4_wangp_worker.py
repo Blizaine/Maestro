@@ -18,10 +18,16 @@ import sys
 import threading
 import time
 import uuid
+from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
 from typing import Any
 from urllib.parse import urlsplit
+
+if __package__:
+    from .qwen4_wangp import SOURCE_DIRNAME
+else:
+    from qwen4_wangp import SOURCE_DIRNAME
 
 
 LOG = logging.getLogger("qwen4_wangp_worker")
@@ -52,6 +58,37 @@ def _prepend_source_dir(source_dir: Path) -> None:
     source = str(source_dir.resolve())
     source_key = os.path.normcase(source)
     sys.path[:] = [source, *(item for item in sys.path if os.path.normcase(os.path.abspath(item or os.curdir)) != source_key)]
+
+
+def _omit_disabled_triton_pdl(get_launch):
+    @wraps(get_launch)
+    def bind(kernel, grid):
+        launch = get_launch(kernel, grid)
+
+        @wraps(launch)
+        def run(*args, **kwargs):
+            if kwargs.get("launch_pdl") is False:
+                del kwargs["launch_pdl"]
+            return launch(*args, **kwargs)
+
+        return run
+
+    return bind
+
+
+def _configure_legacy_triton_launches() -> None:
+    try:
+        import triton
+        from triton.backends.nvidia.compiler import CUDAOptions
+        from triton.runtime.jit import KernelInterface
+    except ImportError:
+        return
+
+    if "launch_pdl" not in CUDAOptions.__dataclass_fields__:
+        # Some basic projections still use Triton in WanGP's eager mode.
+        # Preserve their non-PDL launches when the compiler has no PDL option.
+        KernelInterface.__getitem__ = _omit_disabled_triton_pdl(KernelInterface.__getitem__)
+        LOG.info("Legacy Triton %s launch compatibility enabled for Qwen4.", triton.__version__)
 
 
 def _basename_only(value: str) -> bool:
@@ -217,8 +254,7 @@ class WorkerState:
                     raise FileNotFoundError(f"Missing Qwen4 text asset: {required.name}")
 
             source_commit = source_dir.name
-            pinned_fragment = "58c475d3f6b97bc7d1cc31c12b58a9091423954c"
-            if pinned_fragment not in source_commit and not (source_dir / ".git").exists():
+            if source_commit != SOURCE_DIRNAME and not (source_dir / ".git").exists():
                 LOG.warning("Source directory name does not identify the pinned WanGP commit; using the supplied checkout as-is")
 
             model_context = _load_text_config_context(assets_dir / "config.json")
@@ -945,6 +981,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--draft", choices=("off", "mtp", "dflash2"), default="off", help="Speculative decoder (DFlash2 requires supported Triton/FlashAttention kernels)")
     parser.add_argument("--fast-cpu-experts", action="store_true", help="Use WanGP's faster CPU expert path for experts outside VRAM")
     parser.add_argument("--gpu-index", type=int, default=None, help="Optional CUDA device index within the visible GPU set")
+    parser.add_argument("--legacy-triton", action="store_true", help="Use compatible launch arguments with Maestro's CUDA 12.8 worker runtime")
     parser.add_argument("--max-vram", type=float, default=max_vram_env, help="Emulate this many GiB of VRAM before MMGP allocator startup (default: MAESTRO_QWEN4_MAX_VRAM_GB)")
     parser.add_argument("--vram-allocator", choices=("default", "vmm", "vmm_spill"), default=vram_allocator_env, help="WanGP VRAM allocator; defaults to WanGP's vmm_spill policy")
     args = parser.parse_args(argv)
@@ -962,6 +999,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="[Qwen4 WanGP] %(asctime)s %(levelname)s %(message)s")
     args = _parse_args(argv)
+    if args.legacy_triton:
+        # Import the compiler serially before WanGP starts its kernel probe
+        # thread. This does not initialize CUDA or select a GPU allocator.
+        _configure_legacy_triton_launches()
     worker = WorkerState(args)
     server = QwenHTTPServer(("127.0.0.1", args.port), RequestHandler, worker)
     loader = threading.Thread(target=worker.load, name="qwen4-model-loader", daemon=True)

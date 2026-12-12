@@ -3,6 +3,33 @@
 All notable changes to Maestro are documented here. The upstream WanGP
 pipeline's own history lives in [app/docs/CHANGELOG.md](app/docs/CHANGELOG.md).
 
+## [4.6.0] — 2026-12-11
+
+Public Dev preview. [Full v4.6.0 release notes](docs/RELEASE_NOTES_V4.6.0.md)
+
+### Music
+
+- Add experimental ACE Music V1 Flash for local vocals and instrumentals in
+  Studio and Director. Include first-use setup and dedicated songwriting guides.
+- Stream playable audio during generation. Studio's Keep take saves the
+  portion already rendered.
+- Reuse a healthy ACE worker between songs. Release it on a GPU model switch
+  or manual unload and discard per-song scratch files after saving.
+- Give MCP agents ACE-specific authoring guidance and validate captions,
+  lyrics, instrumental requests and duration before submission.
+
+### Images, video and writing
+
+- Add experimental Ideogram 4.6 Dev INT8 for generation, multiple reference
+  images and masked edits. Preserve text conditioning with unpadded prompts
+  and reduce peak memory during large image decoding.
+- Add opt-in CodecOPSD compression to H3 Full References. Preserve audio
+  conditioning and restore compatible compression settings from saved clips.
+- Update the WanGP Qwen4 worker and CUDA-specific kernels for long-context
+  processing. Use a compatible execution path on older Triton builds.
+- Match the Soundtrack and Control video tiles to Start / end frame in
+  Frames. Keep each URL import button inside its tile on narrow screens.
+
 ## [4.5.1] — 2026-12-09
 
 Public Main and Dev release. [Full v4.5.1 release notes](docs/RELEASE_NOTES_V4.5.1.md)

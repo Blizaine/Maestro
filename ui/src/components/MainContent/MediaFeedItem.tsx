@@ -970,6 +970,9 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
             <>
               <div className="text-xs text-text-secondary truncate">
                 {modelLabel && <span className="font-medium" title={modelType}>{modelLabel}</span>}
+                {modelType === 'ace_music_v1_flash' && (
+                  <> &middot; <a href="https://acemusic.ai" target="_blank" rel="noreferrer" className="underline underline-offset-2">ACE Music</a></>
+                )}
                 {resolution && <span className="text-text-muted"> &middot; {resolution}</span>}
                 {seed != null && seed >= 0 && <span className="text-text-muted"> &middot; seed {seed}</span>}
                 {generationTime != null && (

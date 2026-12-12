@@ -131,12 +131,18 @@ class family_handler:
         from .runtime import model_factory, get_bundle_path
 
         root = kwargs.get("ideogram46_bundle_path") or get_bundle_path()
+        runtime_kwargs = {
+            "device": kwargs.get("device") or "cuda",
+            "dtype": kwargs.get("dtype"),
+            "vae_dtype": kwargs.get("VAE_dtype"),
+        }
+        if model_def.get("ideogram46_int8"):
+            runtime_kwargs["int8"] = True
         runtime = model_factory.from_pretrained(
             root,
-            device=kwargs.get("device") or "cuda",
-            dtype=kwargs.get("dtype"),
-            vae_dtype=kwargs.get("VAE_dtype"),
+            **runtime_kwargs,
         )
+        runtime.model_type = model_type
         return runtime, {
             "pipe": {
                 "transformer": runtime.transformer,

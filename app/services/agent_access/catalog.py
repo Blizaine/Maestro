@@ -33,6 +33,7 @@ _BINARY_RESPONSE_PATTERNS = tuple(
         r"^/api/v1/characters/\{[^/]+\}/images\.zip$",
         r"^/api/v1/director/pipelines/\{[^/]+\}/thumbnail$",
         r"^/api/v1/jobs/\{[^/]+\}/preview/\{[^/]+\}$",
+        r"^/api/v1/jobs/\{[^/]+\}/preview-audio$",
         r"^/api/v1/face-refiner/analyses/\{[^/]+\}/faces/\{[^/]+\}$",
         r"^/api/v1/editor/media/cache/\{[^/]+\}/\{[^/]+\}$",
         r"^/api/v1/music-training/projects/\{[^/]+\}/preparation/\{[^/]+\}/audio$",

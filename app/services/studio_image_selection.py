@@ -499,6 +499,8 @@ class StudioImageSelector:
                     )
                 torch = None
                 try:
+                    from services.ace_music_flash_runtime import release_ace_music_flash
+                    release_ace_music_flash()
                     self._load_runtime()
                     torch = self._torch
                     from preprocessing.sam3.model.device_utils import (

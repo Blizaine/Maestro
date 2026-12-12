@@ -10,6 +10,7 @@ import { DEFAULT_DIRECTOR_VIDEO_MODEL, useStore, directorModelUsesFixedMediaStre
 import { fetchModelOptions, getFileUrl } from '../../api/client'
 import { DirectorLoraSelector } from '../SettingsDrawer/DirectorLoraSelector'
 import { DirectorSongSetup } from './DirectorSongSetup'
+import { AudioGenerationPreview } from '../MainContent/AudioGenerationPreview'
 import { DirectorH3Optimizations } from './DirectorH3Optimizations'
 import { OmniReferenceSection } from './OmniReferenceSection'
 import { GalleryInput } from '../shared/GalleryInput'
@@ -485,6 +486,7 @@ export function DirectorChat() {
   // loop in directorUploadAndAnalyze. Falls back to a static message
   // in the loading spinner when null.
   const loadingMessage = useStore(s => s.directorLoadingMessage)
+  const audioPreview = useStore(s => s.directorAudioPreview)
   // Tracks whether ANY generation job is currently running. Used to
   // gate the "Generate" button in the video-prompts review step so it
   // doesn't look pressable while the system is auto-generating (auto
@@ -1021,9 +1023,12 @@ export function DirectorChat() {
                   {/* Keep the newest track-generation activity at the bottom
                       of the input group so the chat scroll anchor reveals it. */}
                   {!isShortFilm && musicSource === 'generate' && loading && (
-                    <div className="flex items-center gap-2 py-2">
-                      <Loader2 size={14} className="animate-spin text-accent-blue" />
-                      <span className="text-xs text-text-muted">{loadingMessage || 'Generating…'}</span>
+                    <div className="space-y-2 py-2">
+                      <div className="flex items-center gap-2">
+                        <Loader2 size={14} className="animate-spin text-accent-blue" />
+                        <span className="text-xs text-text-muted">{loadingMessage || 'Generating…'}</span>
+                      </div>
+                      {audioPreview && <AudioGenerationPreview preview={audioPreview} />}
                     </div>
                   )}
                 </div>

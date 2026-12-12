@@ -1070,19 +1070,18 @@ function AddTile({ label, icon, onClick, onDropFile, dropAccept, urlImport }: {
     if (dropAccept && !f.type.startsWith(`${dropAccept}/`)) return
     onDropFile(f)
   }
-  const chooseFile = (
-    <button type="button" onClick={onClick}
-      onDrop={onDropFile ? handleDrop : undefined}
-      onDragOver={onDropFile ? (e => e.preventDefault()) : undefined}
-      className="w-[90px] h-[90px] shrink-0 rounded-xl border border-dashed border-border bg-bg-tertiary/30 hover:border-accent-blue hover:bg-bg-hover flex flex-col items-center justify-center gap-1 text-text-secondary hover:text-text-primary transition-colors">
-      {icon ?? <Plus size={18} />}
-      <span className="text-[11px] text-center px-2">{label}</span>
-    </button>
+  return (
+    <div className="relative @container">
+      <button type="button" onClick={onClick}
+        onDrop={onDropFile ? handleDrop : undefined}
+        onDragOver={onDropFile ? (e => e.preventDefault()) : undefined}
+        className={`flex h-full w-full flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-border bg-bg-tertiary/30 text-text-secondary transition-colors hover:border-accent-blue hover:bg-bg-hover hover:text-text-primary ${urlImport ? '@max-[104px]:pt-10' : ''}`}>
+        {icon ?? <Plus size={18} />}
+        <span className="px-1 text-center text-[11px] leading-tight">{label}</span>
+      </button>
+      {urlImport && <div className="absolute right-1 top-1">{urlImport}</div>}
+    </div>
   )
-  return urlImport ? <div className="relative w-[90px] h-[90px] shrink-0">
-    {chooseFile}
-    <div className="absolute right-0.5 top-0.5">{urlImport}</div>
-  </div> : chooseFile
 }
 
 function Tile({ role, imgSrc, videoSrc, icon, badge, selected, filledIcon, filledLabel, onPick, onClear, onSelect, onDropFile }: {

@@ -33,6 +33,7 @@ jobs:
           app/models/minimax_h3 app/models/qwen21 app/models/flux3 app/models/moss_image app/models/TTS/fish_audio app/models/longcat app/shared/kernels app/shared/tinyvae
           app/models/magi2 app/models/abot_world app/models/lingbot_map2 app/models/ming_image app/models/sensenova_u1 app/models/ideogram4 app/models/ideogram46 app/postprocessing/kandinsky_upscale
           app/shared/preview_runtime.py app/shared/qtypes app/shared/sol_attn
+          app/models/TTS/ace_music_flash_handler.py app/shared/codec_pruning
           app/shared/attention.py app/shared/attention_kit.py app/shared/cuda_memory.py
           app/shared/sage2_core.py app/shared/utils/default_device.py
           app/shared/llm_engines/nanovllm/layerwise.py app/scripts/install_wgp_kernels.py app/scripts/install_gguf_kernels.py app/shared/reference_cache.py app/postprocessing/flashvsr
@@ -148,6 +149,12 @@ jobs:
           tests/test_production_review.py
           tests/test_production_finishing_graphics.py
 
+      - name: ACE Music streaming, model residency and H3 reference compression
+        run: >-
+          python -m pytest -q
+          tests/test_ace_music_flash_generation.py
+          tests/test_ace_music_flash_residency.py
+          tests/test_minimax_h3_reference_compression.py
       - name: Ideogram 4.6 and Studio image selection regressions
         run: >-
           python -m pytest -q

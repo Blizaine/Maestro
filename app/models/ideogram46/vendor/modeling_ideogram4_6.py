@@ -43,6 +43,10 @@ class Ideogram4_6Config:
 
   norm_eps: float = 1e-5
 
+  # WanGP's pinned INT8 ConvRot export stores Q, K, and V as separate linears.
+  # Keep the official fused projection as the FP8/default architecture.
+  split_qkv: bool = False
+
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
   half = x.shape[-1] // 2
@@ -118,14 +122,24 @@ class Ideogram4_6RMSNorm(nn.Module):
 
 
 class Ideogram4_6Attention(nn.Module):
-  def __init__(self, hidden_size: int, num_heads: int, eps: float = 1e-5) -> None:
+  def __init__(
+    self,
+    hidden_size: int,
+    num_heads: int,
+    eps: float = 1e-5,
+    *,
+    split_qkv: bool = False,
+  ) -> None:
     super().__init__()
     assert hidden_size % num_heads == 0
     self.hidden_size = hidden_size
     self.num_heads = num_heads
     self.head_dim = hidden_size // num_heads
 
-    self.qkv = nn.Linear(hidden_size, hidden_size * 3, bias=False)
+    self.qkv = None if split_qkv else nn.Linear(hidden_size, hidden_size * 3, bias=False)
+    self.q = nn.Linear(hidden_size, hidden_size, bias=False) if split_qkv else None
+    self.k = nn.Linear(hidden_size, hidden_size, bias=False) if split_qkv else None
+    self.v = nn.Linear(hidden_size, hidden_size, bias=False) if split_qkv else None
     self.norm_q = Ideogram4_6RMSNorm(self.head_dim, eps=eps)
     self.norm_k = Ideogram4_6RMSNorm(self.head_dim, eps=eps)
     self.o = nn.Linear(hidden_size, hidden_size, bias=False)
@@ -133,15 +147,21 @@ class Ideogram4_6Attention(nn.Module):
   def forward(
     self,
     x: torch.Tensor,
-    segment_ids: torch.Tensor,
+    segment_ids: torch.Tensor | None,
     cos: torch.Tensor,
     sin: torch.Tensor,
   ) -> torch.Tensor:
     batch_size, seq_len, _ = x.shape
 
-    qkv = self.qkv(x)
-    qkv = qkv.view(batch_size, seq_len, 3, self.num_heads, self.head_dim)
-    q, k, v = qkv.unbind(dim=2)
+    if self.qkv is not None:
+      qkv = self.qkv(x)
+      qkv = qkv.view(batch_size, seq_len, 3, self.num_heads, self.head_dim)
+      q, k, v = qkv.unbind(dim=2)
+    else:
+      shape = (batch_size, seq_len, self.num_heads, self.head_dim)
+      q = self.q(x).view(shape)
+      k = self.k(x).view(shape)
+      v = self.v(x).view(shape)
 
     q = self.norm_q(q)
     k = self.norm_k(k)
@@ -153,8 +173,11 @@ class Ideogram4_6Attention(nn.Module):
 
     q, k = _apply_rotary_pos_emb(q, k, cos, sin)
 
-    # Block-diagonal mask from segment ids: (B, 1, L, L), True = attend.
-    attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
+    # A single unpadded sample can attend without allocating a dense L×L mask.
+    # Packed samples still use their block-diagonal segment mask.
+    attn_mask = None
+    if segment_ids is not None:
+      attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
 
     out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
     out = out.transpose(1, 2).reshape(batch_size, seq_len, self.hidden_size)
@@ -180,9 +203,15 @@ class Ideogram4_6TransformerBlock(nn.Module):
     num_heads: int,
     norm_eps: float,
     adanln_dim: int,
+    split_qkv: bool = False,
   ) -> None:
     super().__init__()
-    self.attention = Ideogram4_6Attention(hidden_size, num_heads, eps=1e-5)
+    self.attention = Ideogram4_6Attention(
+      hidden_size,
+      num_heads,
+      eps=1e-5,
+      split_qkv=split_qkv,
+    )
     self.feed_forward = Ideogram4_6MLP(hidden_size, intermediate_size)
 
     self.attention_norm1 = Ideogram4_6RMSNorm(hidden_size, eps=norm_eps)
@@ -195,7 +224,7 @@ class Ideogram4_6TransformerBlock(nn.Module):
   def forward(
     self,
     x: torch.Tensor,
-    segment_ids: torch.Tensor,
+    segment_ids: torch.Tensor | None,
     cos: torch.Tensor,
     sin: torch.Tensor,
     adaln_input: torch.Tensor,
@@ -303,6 +332,7 @@ class Ideogram4_6Transformer(nn.Module):
           num_heads=config.num_heads,
           norm_eps=config.norm_eps,
           adanln_dim=config.adanln_dim,
+          split_qkv=config.split_qkv,
         )
         for _ in range(config.num_layers)
       ]
@@ -326,19 +356,21 @@ class Ideogram4_6Transformer(nn.Module):
     ref_latents: torch.Tensor,
     t: torch.Tensor,
     position_ids: torch.Tensor,
-    segment_ids: torch.Tensor,
+    segment_ids: torch.Tensor | None,
     indicator: torch.Tensor,
   ) -> torch.Tensor:
     """Velocity prediction.
 
     Args:
-      llm_features: (B, L, llm_features_dim) Qwen3-VL conditioning features.
+      llm_features: (B, L, llm_features_dim) Qwen3-VL features, or just the
+        leading text positions for an unpadded sample.
       x: (B, L, in_channels) noise tokens.
       ref_latents: (B, L, ref_in_channels) reference image latents for img2img
         conditioning.
       t: (B,) or (B, L) flow-matching time in [0, 1].
       position_ids: (B, L, 3) (t, h, w) positions for MRoPE.
-      segment_ids: (B, L) sample id within a packed batch.
+      segment_ids: (B, L) sample id within a packed batch, or ``None`` for one
+        unpadded sample.
       indicator: (B, L) per-token role: LLM_TOKEN_INDICATOR, OUTPUT_IMAGE_INDICATOR or
         INPUT_IMAGE_LATENT_INDICATOR.
 
@@ -360,7 +392,10 @@ class Ideogram4_6Transformer(nn.Module):
     ref_latents = ref_latents.to(param_dtype)
 
     indicator = indicator.to(torch.long)
-    llm_token_mask = (indicator == LLM_TOKEN_INDICATOR).to(x.dtype).unsqueeze(-1)
+    text_length = llm_features.shape[1]
+    if text_length != seq_len and (batch_size != 1 or segment_ids is not None or text_length > seq_len):
+      raise ValueError("Compact text conditioning requires one unpadded sample.")
+    llm_token_mask = (indicator[:, :text_length] == LLM_TOKEN_INDICATOR).to(x.dtype).unsqueeze(-1)
     output_image_mask = (indicator == OUTPUT_IMAGE_INDICATOR).to(x.dtype).unsqueeze(-1)
     ref_latent_mask = (
       (indicator == INPUT_IMAGE_LATENT_INDICATOR).to(x.dtype).unsqueeze(-1)
@@ -383,7 +418,11 @@ class Ideogram4_6Transformer(nn.Module):
     llm_features = self.llm_cond_norm(llm_features)
     llm_features = self.llm_cond_proj(llm_features) * llm_token_mask
 
-    h = x + llm_features + ref_latents
+    if text_length == seq_len:
+      h = x + llm_features + ref_latents
+    else:
+      h = x + ref_latents
+      h[:, :text_length] += llm_features
 
     image_indicator_embedding = self.embed_image_indicator(
       (indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long)

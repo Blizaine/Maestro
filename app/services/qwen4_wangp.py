@@ -20,15 +20,16 @@ LOW_VRAM_ID = "maestro/qwen4-wangp-iq2-xs"
 MODEL_IDS = (AUTO_ID, LOW_VRAM_ID)
 CONTEXT_TOKENS = 65536
 
-SOURCE_REVISION = "58c475d3f6b97bc7d1cc31c12b58a9091423954c"
+SOURCE_REVISION = "9dd430f6196ea11a05938323273555d2e48d5d2a"
+SOURCE_DIRNAME = f"WanGP-{SOURCE_REVISION}"
 SOURCE_URL = f"https://codeload.github.com/deepbeepmeep/WanGP/zip/{SOURCE_REVISION}"
-SOURCE_SHA256 = "fee13fbc26293c5c59e03b601e074075798eb278411851be3adeb53a99a45008"
+SOURCE_SHA256 = "5bb65c975fe5231fb49d2a9400841bc49037fa105646d19f65c84608b828099b"
 MODEL_REPO = "DeepBeepMeep/Qwen4"
 MODEL_REVISION = "ace8c0a63ee529a18ff9043477a0d64ce00ad971"
 MODEL_FOLDER = "Qwen4_35B_A3B"
 CACHE_FOLDER = "Qwen4-WanGP"
 
-WGP_KERNEL_VERSION = "1.6.0"
+WGP_KERNEL_VERSIONS = {"cu128": "1.6.0", "cu130": "1.7.0"}
 GGUF_KERNEL_VERSION = "1.0.34"
 CUDA_BUILDS = {
     ("13.0", "2.10.0", (3, 11)): ("cu130", "torch210cu130py311", "cp311"),
@@ -36,11 +37,11 @@ CUDA_BUILDS = {
 }
 WHEEL_HASHES = {
     ("cu130", "win_amd64"): (
-        "a03be3f07c75ea1f2e91a84c29db567b033d2731fa6686811d1a31924d778b9a",
+        "1d24cf512f1f58b3fdc190525e12b5bc1d32c9c08a0c8b516bd0424eca678c2f",
         "57c3a505ea630231d242bae7d307850c4d9af295f8f52ed5c2d9624a34eb2f03",
     ),
     ("cu130", "linux_x86_64"): (
-        "96dabe87fc67fff20d76f48d91cc5f31dcf65ea3d960ce60b335641075689664",
+        "f5b0244ac3713c3328103a0ffed5d67550a1b8a97b16617b66f210bd98a9f6e8",
         "db010eef2d211b051307edfebff1389c5b34d0f22bff7d44ba5bceb3697ffa9b",
     ),
     ("cu128", "win_amd64"): (
@@ -142,9 +143,10 @@ class Profile:
     def files(self) -> tuple[str, ...]:
         names = [*COMMON_FILES, EXPERTS[self.quantization]]
         names.extend(DENSE_FP8 if self.lm_parts else DENSE_GGUF)
-        if self.draft == "mtp":
-            names.extend(MTP_FILES)
-        elif self.draft == "dflash2":
+        # The pinned split-checkpoint loader resolves the MTP weights and head
+        # before choosing the requested draft mode.
+        names.extend(MTP_FILES)
+        if self.draft == "dflash2":
             names.extend(DFLASH2_FILES)
             if self.lm_parts:
                 names.append(DFLASH2_FP8)
@@ -206,13 +208,12 @@ def _fetch_verified(url: str, sha256: str, destination: Path) -> None:
 
 
 def _extract_source(archive_path: Path, destination: Path) -> None:
-    root_name = f"WanGP-{SOURCE_REVISION}"
     with zipfile.ZipFile(archive_path) as archive:
         for entry in archive.infolist():
             path = PurePosixPath(entry.filename)
             if (
                 not path.parts
-                or path.parts[0] != root_name
+                or path.parts[0] != SOURCE_DIRNAME
                 or ".." in path.parts
                 or "\\" in entry.filename
                 or ":" in entry.filename
@@ -226,16 +227,16 @@ def _install_runtime(runtime: Path, wheel_platform: str, build: tuple[str, str, 
     from filelock import FileLock
 
     cuda, abi, py_tag = build
-    sources = f"WanGP-{SOURCE_REVISION}"
+    wgp_version = WGP_KERNEL_VERSIONS[cuda]
     runtime.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(f"{runtime}.lock", timeout=900):
         if (
-            (runtime / sources / "LICENSE.txt").is_file()
+            (runtime / SOURCE_DIRNAME / "LICENSE.txt").is_file()
             and (runtime / "packages" / "wgpkernels").is_dir()
             and (runtime / "packages" / "llamacpp_gguf_cuda").is_dir()
         ):
             return
-        wgp_name = f"wgpkernels-{WGP_KERNEL_VERSION}+{cuda}-py3-none-{wheel_platform}.whl"
+        wgp_name = f"wgpkernels-{wgp_version}+{cuda}-py3-none-{wheel_platform}.whl"
         gguf_name = f"llamacpp_gguf_cuda-{GGUF_KERNEL_VERSION}+{abi}-{py_tag}-{py_tag}-{wheel_platform}.whl"
         wgp_hash, gguf_hash = WHEEL_HASHES[cuda, wheel_platform]
         with tempfile.TemporaryDirectory(dir=runtime.parent, prefix="qwen4-setup-") as tmp:
@@ -247,7 +248,7 @@ def _install_runtime(runtime: Path, wheel_platform: str, build: tuple[str, str, 
             wheels = staging / wgp_name, staging / gguf_name
             github = "https://github.com/deepbeepmeep"
             _fetch_verified(
-                f"{github}/WGPKernels/releases/download/v{WGP_KERNEL_VERSION}/{quote(wgp_name)}",
+                f"{github}/WGPKernels/releases/download/v{wgp_version}/{quote(wgp_name)}",
                 wgp_hash, wheels[0],
             )
             _fetch_verified(
@@ -332,11 +333,13 @@ def prepare(model_id: str, base_cache_dir: str, port: int, *, prefer_mtp: bool =
             "(Torch 2.10.0), or CUDA 12.8 / Python 3.10 (Torch 2.7.1)."
         )
     model_cache = Path(base_cache_dir).resolve()
+    cuda = build[0]
+    wgp_version = WGP_KERNEL_VERSIONS[cuda]
     runtime = model_cache / "bin" / (
-        f"qwen4-wangp-{SOURCE_REVISION[:10]}-{WGP_KERNEL_VERSION}-{GGUF_KERNEL_VERSION}-{build[0]}-{wheel_platform}"
+        f"qwen4-wangp-{SOURCE_REVISION[:10]}-{wgp_version}-{GGUF_KERNEL_VERSION}-{cuda}-{wheel_platform}"
     )
     _install_runtime(runtime, wheel_platform, build)
-    source = runtime / f"WanGP-{SOURCE_REVISION}"
+    source = runtime / SOURCE_DIRNAME
     env = dict(os.environ)
     env.update(
         PYTHONPATH=str(runtime / "packages"),
@@ -349,7 +352,15 @@ def prepare(model_id: str, base_cache_dir: str, port: int, *, prefer_mtp: bool =
     # override exists in the parent shell.
     env.pop("WGP_QWEN4_SET", None)
     capabilities = _probe(source, env, index)
-    if not capabilities["parts"]:
+    legacy_triton = cuda == "cu128"
+    if legacy_triton:
+        # Maestro's Torch 2.7 build ships Triton 3.3. Use WanGP's eager
+        # attention and expert paths on that build. The fused PDL and grouped
+        # expert kernels require newer compiler features.
+        for key, values in (("WGP_LLM_DISABLE", ("triton", "graphs")), ("WGP_FN_DISABLE", ("hc", "qsa"))):
+            existing = filter(None, env.get(key, "").split(","))
+            env[key] = ",".join(dict.fromkeys((*existing, *values)))
+    elif not capabilities["parts"]:
         # The non-parts recurrent kernel's mutable state is rejected by
         # MMGP graph capture. Keep its eager path and the separate fused kernels.
         disabled = env.get("WGP_LLM_DISABLE", "").split(",")
@@ -360,8 +371,8 @@ def prepare(model_id: str, base_cache_dir: str, port: int, *, prefer_mtp: bool =
         ram_gib=psutil.virtual_memory().total / _GIB,
         compute_capability=(gpu.major, gpu.minor),
         lm_parts=capabilities["parts"],
-        dflash2=capabilities["dflash2"],
-        prefer_mtp=prefer_mtp,
+        dflash2=capabilities["dflash2"] and not legacy_triton,
+        prefer_mtp=prefer_mtp and not legacy_triton,
     )
     assets = _ensure_assets(model_cache / CACHE_FOLDER, profile)
     command = [
@@ -371,6 +382,8 @@ def prepare(model_id: str, base_cache_dir: str, port: int, *, prefer_mtp: bool =
         "--context", str(CONTEXT_TOKENS), "--draft", profile.draft,
         "--gpu-index", str(index),
     ]
+    if legacy_triton:
+        command.append("--legacy-triton")
     if profile.fast_cpu_experts:
         command.append("--fast-cpu-experts")
     print(

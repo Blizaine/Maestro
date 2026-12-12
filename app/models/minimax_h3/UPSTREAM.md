@@ -440,3 +440,22 @@ https://github.com/VideoRebirthAI/HyperFlow and https://github.com/Yzmblog/DMAD.
 Viggle Remake, HyperFlow, DMAD and Regenerate 2K IC weights are downloaded
 separately from the pinned DeepBeepMeep/MiniMax-H3 revision
 `4e6c06ff7dd1c781b3265c16fcacc5f8efbf1e51` and retain their model terms.
+
+## CodecOPSD visual-reference pruning
+
+The CodecOPSD encoder, H.264 reader, and mask helpers come from WanGP's
+`shared/codec_pruning` at revision `9dd430f6196ea11a05938323273555d2e48d5d2a`.
+The code retains its copyright headers and
+[WanGP Community License 2.0](LICENSE-WanGP-Community-2.0.txt).
+Maestro compacts canonical Ref2VA visual reference rows while preserving
+rotary coordinates, audio rows, and target rows. The MMGP adapter hook in
+`app/mmgp/offload.py` applies CodecOPSD to the retained visual reference rows.
+
+The dedicated reference adapter is
+`DeepBeepMeep/MiniMax-H3/loras/minimax_h3_ref2va_codecopsd_lora_bf16.safetensors`
+at immutable revision `7386996f6ea73c92db05018cff76fb173c29df55` (1,310,268,488
+bytes, SHA-256
+`0bb3138ac324537860e97f3aeac856235c2d7ca3b5b9e7d430e5e3541f67d09f`). It is
+downloaded on first use of the opt-in Full Ref2VA mode and verified before
+loading. Its weights and MiniMax H3 Community License metadata remain separate
+from the WanGP-licensed codec helper code.
