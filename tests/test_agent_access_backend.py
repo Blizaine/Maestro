@@ -1,8 +1,10 @@
 """Model-backend integration contracts without importing launch.py or models."""
 
 import asyncio
+import os
 from pathlib import Path
 import sys
+import time
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -25,6 +27,9 @@ from services.agent_access.context import principal_context  # noqa: E402
 from services.agent_access.jobs import JournalError, SubmissionJournal  # noqa: E402
 from services.agent_access.state import (  # noqa: E402
     RuntimeState,
+    _backend_process_start_time,
+    _linux_process_start_time,
+    backend_process_alive,
     _windows_liveness_from_probe,
     _windows_pid_presence,
 )
@@ -278,6 +283,35 @@ class AgentAccessBackendTests(unittest.TestCase):
                 self.assertEqual(record["snapshot"]["status"], "running")
                 self.assertEqual(record["principal_id"], "actor-a")
                 self.assertEqual(record["session_id"], "session-live")
+
+    def test_linux_start_time_reads_proc_stat_after_command_name(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proc = Path(temp)
+            (proc / "stat").write_text("cpu  1 2 3\nbtime 1000\nprocesses 9\n", encoding="ascii")
+            (proc / "4242").mkdir()
+            # A command name containing ") " must not shift the fields.
+            fields = ["S"] + ["0"] * 18 + ["250"] + ["0"] * 10
+            (proc / "4242" / "stat").write_text(
+                "4242 (evil) name) " + " ".join(fields) + "\n", encoding="utf-8",
+            )
+            with patch("services.agent_access.state.os.sysconf", return_value=100):
+                self.assertEqual(_linux_process_start_time(4242, proc), 1002.5)
+            self.assertIsNone(_linux_process_start_time(4243, proc))
+            (proc / "stat").write_text("cpu  1 2 3\n", encoding="ascii")
+            self.assertIsNone(_linux_process_start_time(4242, proc))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc")
+    def test_linux_pid_reused_after_reboot_is_not_the_registered_backend(self):
+        pid = os.getpid()
+        started_at = _backend_process_start_time(pid)
+        self.assertIsNotNone(started_at)
+        self.assertEqual(started_at, _backend_process_start_time(pid))
+        # Same process: exact birth time, or a legacy record written after it started.
+        self.assertTrue(backend_process_alive({"pid": pid, "process_started_at": started_at}))
+        self.assertTrue(backend_process_alive({"pid": pid, "updated_at": time.time()}))
+        # Stale registration from a previous boot whose PID now belongs to us.
+        self.assertFalse(backend_process_alive({"pid": pid, "process_started_at": started_at - 3600}))
+        self.assertFalse(backend_process_alive({"pid": pid, "updated_at": started_at - 3600}))
 
     def test_windows_pid_presence_requires_complete_enumeration(self):
         pid = 14148

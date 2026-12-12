@@ -9,6 +9,7 @@ import platform
 import re
 import socket
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -172,8 +173,73 @@ def process_alive(pid: int) -> bool:
     return True
 
 
+def _linux_boot_time(proc_root: Path = Path("/proc")) -> float | None:
+    try:
+        for line in (proc_root / "stat").read_text(encoding="ascii").splitlines():
+            if line.startswith("btime "):
+                value = int(line.split()[1])
+                return float(value) if value > 0 else None
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _linux_process_start_time(pid: int, proc_root: Path = Path("/proc")) -> float | None:
+    """Return a stable Unix creation time from /proc for this boot.
+
+    The value is deterministic for one process (boot time plus its start
+    ticks), so a registration can compare it exactly. ``btime`` is truncated
+    to whole seconds, which only ever moves the result earlier; that keeps the
+    legacy ``updated_at`` comparison on the conservative side.
+    """
+    try:
+        raw = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        # The command name may contain spaces or parentheses; fields resume
+        # after the last ")". starttime is field 22, i.e. index 19 here.
+        fields = raw[raw.rindex(")") + 2:].split()
+        start_ticks = int(fields[19])
+        ticks_per_second = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+    boot_time = _linux_boot_time(proc_root)
+    if boot_time is None or start_ticks < 0 or ticks_per_second <= 0:
+        return None
+    return boot_time + start_ticks / ticks_per_second
+
+
+def _darwin_process_start_time(pid: int) -> float | None:
+    """Return the macOS process creation time (whole seconds) via ps."""
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=2, check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    text = " ".join(result.stdout.split())
+    if result.returncode != 0 or not text:
+        return None
+    try:
+        return time.mktime(time.strptime(text, "%a %b %d %H:%M:%S %Y"))
+    except (ValueError, OverflowError):
+        return None
+
+
 def _backend_process_start_time(pid: int) -> float | None:
-    """Read the Windows process creation time without requiring the model environment."""
+    """Read a process creation time without requiring the model environment.
+
+    ``None`` means the time is unknown; callers then fall back to the
+    conservative PID-only liveness answer.
+    """
+    if type(pid) is not int or pid <= 0:
+        return None
+    if sys.platform.startswith("linux"):
+        return _linux_process_start_time(pid)
+    if sys.platform == "darwin":
+        return _darwin_process_start_time(pid)
     if os.name != "nt":
         return None
 
