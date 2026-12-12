@@ -152,6 +152,13 @@ def _apply_rotary_inplace(x, cos, sin, unsqueeze_dim):
     return x
 
 
+# Kept out of torch.compile: the .item() below breaks the graph, and the
+# resumed frame mutates q in place (copy_ into views of it). When the prefix
+# length differs between samples (cond / uncond), dynamo recompiles that frame
+# with dynamic shapes and inductor crashes in AOT merge_view_inputs with
+# "Expected !size_bytes_is_heap_allocated_". The attention kernels are opaque
+# to inductor anyway, so running this helper eagerly costs nothing.
+@torch.compiler.disable
 def _pay_attention_token_types(qkv_list, token_types, softmax_scale):
     q, k, v = qkv_list
     qkv_list.clear()
