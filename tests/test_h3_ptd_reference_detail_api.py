@@ -17,6 +17,7 @@ APP = ROOT / "app"
 if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 from services.agent_access.context import principal_context
+from models.TTS.ace_music_flash_handler import MODEL_TYPE as ACE_MUSIC_MODEL
 
 
 class HTTPError(Exception):
@@ -43,6 +44,11 @@ def _load_prepare_route():
         if isinstance(item, ast.FunctionDef)
         and item.name == "_pop_editor_submission"
     )
+    ace_terms_helper = next(
+        item for item in module.body
+        if isinstance(item, ast.FunctionDef)
+        and item.name == "_require_ace_music_terms"
+    )
     node.decorator_list = []
     tree = ast.Module(
         body=[
@@ -52,6 +58,7 @@ def _load_prepare_route():
                 level=0,
             ),
             editor_submission_helper,
+            ace_terms_helper,
             node,
         ],
         type_ignores=[],
@@ -70,6 +77,7 @@ def _load_prepare_route():
         "HTTPException": HTTPError,
         "asyncio": asyncio,
         "principal_context": principal_context,
+        "_ACE_MUSIC_MODEL": ACE_MUSIC_MODEL,
         "_stamp_live_generation_settings_version": lambda _body: None,
         "_is_minimax_h3_identity": lambda *_args: False,
         "_recommended_minimax_h3_encoder": (
@@ -81,6 +89,7 @@ def _load_prepare_route():
             get_model_def=make_model_def,
             get_base_model_type=lambda model_type: model_type,
             apply_model_acceleration_profile=lambda _model_type, _body: {},
+            server_config={},
         ),
     }
     exec(

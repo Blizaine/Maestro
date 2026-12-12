@@ -494,7 +494,7 @@ class MiniMaxMusic3Tests(unittest.TestCase):
         )
         self.assertIn("'minimax_music3'", setup)
         self.assertIn("Music model", setup)
-        self.assertIn("maximumDuration = isYue2 ? 600 : isMusic3 ? 300 : 360", setup)
+        self.assertIn("maximumDuration = isYue2 || isAceMusicV1Flash ? 600 : isMusic3 ? 300 : 360", setup)
         self.assertIn("generation_timeout_s", launch)
         self.assertIn("1536 if is_minimax_music3 else 1024", launch)
 

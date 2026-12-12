@@ -232,9 +232,10 @@ class CharacterFilesTests(unittest.TestCase):
         reference = SimpleNamespace(kind="video", refmod_latent=latent, has_audio=False)
         scheduler = SimpleNamespace(scale_noise=mock.Mock(side_effect=lambda values, *_: values))
         model = SimpleNamespace(_interrupt=False, device="cpu", patch_size=(1, 2, 2), scheduler=scheduler)
-        video, audio = namespace["_encode_references"](model, [reference], torch.Generator().manual_seed(1))
+        video, audio, video_keep = namespace["_encode_references"](model, [reference], torch.Generator().manual_seed(1))
         self.assertTrue(torch.equal(video, patchify_video_latents(latent, model.patch_size)))
         self.assertIsNone(audio)
+        self.assertIsNone(video_keep, "Precomputed RefMod latents must retain every visual row")
         self.assertEqual(reference.num_latent_frames, 3)
         scheduler.scale_noise.assert_called_once()
 
