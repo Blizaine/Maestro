@@ -75,7 +75,11 @@ module.exports = async (kernel) => {
         venv: runtime.env,
         venv_python: runtime.python,
         path: "app",
-        message: ["python scripts/install_gguf_kernels.py", "python scripts/install_wgp_kernels.py", "python scripts/install_sagegp.py"]
+        message: ["python scripts/install_gguf_kernels.py", "python scripts/install_wgp_kernels.py", "python scripts/install_sagegp.py"],
+        // These wheels are optional and each script handles its own failure.
+        // Ignore Pinokio's default error matches so a failed download cannot
+        // stop the remaining steps, including the UI build.
+        on: [{ event: "/error:/i", break: false }, { event: "/errno/i", break: false }]
       }
     },
     // Fetch the seed-vc voice-conversion component (GPL-3.0). It lives in
