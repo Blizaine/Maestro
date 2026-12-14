@@ -7,6 +7,22 @@ pipeline's own history lives in [app/docs/CHANGELOG.md](app/docs/CHANGELOG.md).
 
 Public Dev preview. [Full v4.6.0 release notes](docs/RELEASE_NOTES_V4.6.0.md)
 
+### December 14 Dev fixes
+
+- Preview the space a deletion will free and which other models would lose
+  required files. Shared checkpoints require explicit confirmation. Show ACE
+  Music weights in Storage and keep its runtime, settings and songs intact.
+- Repair out-of-range visual timing in Director music videos, respect
+  single-take requests and distinguish repeated story actions from early cuts.
+- Route imported H3 models by architecture in Studio, Director and MCP. Improve
+  speaker attribution and remote structured planning. Send actual images to
+  supported vision writers and explain when a text-only writer cannot use them.
+- Preserve FLUX.2 NVFP4 scales and HiDream O1 compile caches. Handle a gallery
+  reader holding the original video open during Media Flow finishing on Windows.
+- Refresh pinned Linux WGP checksums. Keep optional wheel failures from
+  interrupting the UI build. Improve Windows policy diagnostics and Agent
+  Access startup on Linux and macOS.
+
 ### Music
 
 - Add experimental ACE Music V1 Flash for local vocals and instrumentals in

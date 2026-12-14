@@ -230,7 +230,11 @@ def _assert_supported_platform() -> None:
 
 
 @contextmanager
-def _exclusive_runtime_lock(cancelled: CancellationCallback | None) -> Iterator[None]:
+def _exclusive_runtime_lock(
+    cancelled: CancellationCallback | None,
+    *,
+    wait: bool = True,
+) -> Iterator[None]:
     """Keep other Maestro processes out of the same private runtime directory."""
     paths = _ensure_cache_root()
     lock_path = paths["lock"]
@@ -251,6 +255,10 @@ def _exclusive_runtime_lock(cancelled: CancellationCallback | None) -> Iterator[
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                 break
             except OSError as error:
+                if not wait:
+                    raise AceMusicFlashRuntimeError(
+                        "Another Maestro instance is using ACE Music. Unload it there and retry."
+                    ) from error
                 if time.monotonic() - start > 10 and is_ace_music_flash_installed():
                     raise AceMusicFlashRuntimeError(
                         "Another Maestro instance is using ACE Music. Unload it there and retry."
@@ -681,10 +689,13 @@ def _verify_model_snapshot(models_dir: Path, *, progress: ProgressCallback | Non
 
 
 def _models_complete(models_dir: Path) -> bool:
+    paths = _paths()
+    if os.path.normcase(os.path.abspath(models_dir)) != os.path.normcase(os.path.abspath(paths["models"])):
+        return False
     for item in _MODEL_FILES:
-        path = models_dir.joinpath(*PurePosixPath(item.path).parts)
+        path, reason = _ace_model_file_path(paths, item)
         try:
-            if _is_link_or_reparse(path) or not path.is_file() or path.stat().st_size != item.size:
+            if reason or path is None or path.stat().st_size != item.size:
                 return False
         except OSError:
             return False
@@ -742,6 +753,199 @@ def _installed_status(paths: dict[str, Path]) -> dict[str, object]:
         "models_directory": str(paths["models"]),
         "python": str(python_path) if environment_installed else None,
     }
+
+
+def _ace_model_file_path(paths: dict[str, Path], item: _ModelFile) -> tuple[Path | None, str | None]:
+    """Resolve one pinned snapshot file without following linked paths."""
+    relative = PurePosixPath(item.path)
+    if (
+        relative.is_absolute()
+        or "\\" in item.path
+        or ":" in item.path
+        or not relative.parts
+        or any(part in {"", ".", ".."} for part in relative.parts)
+    ):
+        return None, "invalid manifest path"
+
+    root = paths["root"]
+    models = paths["models"]
+    expected_models = root / "models"
+    if os.path.normcase(os.path.abspath(models)) != os.path.normcase(os.path.abspath(expected_models)):
+        return None, "model directory is outside the ACE cache"
+    if os.path.normcase(os.path.abspath(root)) != os.path.normcase(os.path.realpath(root)):
+        return None, "ACE cache has a linked parent directory"
+    try:
+        root_resolved = root.resolve(strict=False)
+        models_resolved = models.resolve(strict=False)
+        models_resolved.relative_to(root_resolved)
+    except (OSError, ValueError):
+        return None, "model directory is outside the ACE cache"
+
+    candidate = models.joinpath(*relative.parts)
+    # Check every existing parent, including the app/cache boundary. A linked
+    # directory could redirect even a manifest-approved filename elsewhere.
+    parents = [root.parent.parent, root.parent, root, models]
+    parent = models
+    for part in relative.parts[:-1]:
+        parent = parent / part
+        parents.append(parent)
+    try:
+        for parent in parents:
+            if _is_link_or_reparse(parent):
+                return None, "linked or reparse path"
+        if _is_link_or_reparse(candidate):
+            return None, "linked or reparse file"
+    except OSError as error:
+        return None, f"cannot inspect path: {error}"
+    try:
+        candidate.resolve(strict=False).relative_to(models_resolved)
+    except (OSError, ValueError):
+        return None, "file is outside the ACE model directory"
+    try:
+        info = os.lstat(candidate)
+    except FileNotFoundError:
+        return None, None
+    except OSError as error:
+        return None, f"cannot inspect file: {error}"
+    if not stat.S_ISREG(info.st_mode):
+        return None, "not a regular file"
+    return candidate, None
+
+
+def _ace_model_storage_snapshot(paths: dict[str, Path]) -> dict[str, object]:
+    files: list[dict[str, object]] = []
+    blocked: list[dict[str, str]] = []
+    for item in _MODEL_FILES:
+        path, reason = _ace_model_file_path(paths, item)
+        if reason:
+            blocked.append({"path": item.path, "reason": reason})
+            continue
+        if path is None:
+            continue
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            blocked.append({"path": item.path, "reason": f"cannot inspect file: {error}"})
+            continue
+        try:
+            linked = _is_link_or_reparse(path)
+        except OSError as error:
+            blocked.append({"path": item.path, "reason": f"cannot inspect file: {error}"})
+            continue
+        if linked or not stat.S_ISREG(info.st_mode):
+            blocked.append({"path": item.path, "reason": "linked, reparse, or non-regular file"})
+            continue
+        files.append({
+            "path": item.path,
+            "size_bytes": info.st_size,
+            "modified_ns": info.st_mtime_ns,
+            "weight": item.path.lower().endswith(".safetensors"),
+        })
+
+    token_payload = {
+        "model_revision": MODEL_REVISION,
+        "files": files,
+        "blocked": blocked,
+    }
+    preview_token = hashlib.sha256(
+        json.dumps(token_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {
+        "model_bytes": sum(int(entry["size_bytes"]) for entry in files),
+        "weight_bytes": sum(int(entry["size_bytes"]) for entry in files if entry["weight"]),
+        "files": files,
+        "weight_files": [entry["path"] for entry in files if entry["weight"]],
+        "blocked_files": blocked,
+        "can_delete": not blocked,
+        "preview_token": preview_token,
+    }
+
+
+def get_ace_music_flash_storage() -> dict[str, object]:
+    """Report actual bytes in the pinned model snapshot, excluding runtime and user songs."""
+    paths = _paths()
+    try:
+        snapshot = _ace_model_storage_snapshot(paths)
+    except OSError as error:
+        snapshot = {
+            "model_bytes": 0,
+            "weight_bytes": 0,
+            "files": [],
+            "weight_files": [],
+            "blocked_files": [{"path": "models", "reason": f"cannot inspect storage: {error}"}],
+            "can_delete": False,
+            "preview_token": "",
+        }
+    return {
+        **_installed_status(paths),
+        **snapshot,
+        "models_directory": str(paths["models"]),
+    }
+
+
+def delete_ace_music_flash_weights(*, expected_preview_token: str) -> dict[str, object]:
+    """Remove only manifest-pinned safetensors; preserve runtime, settings, and songs."""
+    if not _THREAD_LOCK.acquire(blocking=False):
+        raise AceMusicFlashRuntimeError("ACE Music is busy. Wait for the current song to finish, then retry.")
+    try:
+        resident = _resident
+        if resident is not None and resident.process.poll() is None:
+            raise AceMusicFlashRuntimeError("ACE Music is resident. Unload it before deleting its model weights.")
+        if resident is not None:
+            _close_resident()
+
+        with _exclusive_runtime_lock(None, wait=False):
+            paths = _paths()
+            snapshot = _ace_model_storage_snapshot(paths)
+            if snapshot["blocked_files"]:
+                reasons = ", ".join(
+                    f"{entry['path']} ({entry['reason']})" for entry in snapshot["blocked_files"]
+                )
+                raise AceMusicFlashRuntimeError(f"Refusing ACE Music weight deletion because paths are unsafe: {reasons}")
+            if not expected_preview_token or expected_preview_token != snapshot["preview_token"]:
+                raise AceMusicFlashRuntimeError("ACE Music storage changed after review. Refresh storage and confirm again.")
+
+            weight_items = [item for item in _MODEL_FILES if item.path.lower().endswith(".safetensors")]
+            targets: list[tuple[_ModelFile, Path]] = []
+            for item in weight_items:
+                path, reason = _ace_model_file_path(paths, item)
+                if reason:
+                    raise AceMusicFlashRuntimeError(f"Refusing to delete {item.path}: {reason}.")
+                if path is not None:
+                    targets.append((item, path))
+
+            # Validate the entire target set before removing any file, then
+            # recheck each path immediately before unlinking it.
+            for item, path in targets:
+                checked, reason = _ace_model_file_path(paths, item)
+                if reason or checked != path:
+                    raise AceMusicFlashRuntimeError(f"Refusing to delete {item.path}: {reason or 'path changed'}.")
+
+            deleted: list[str] = []
+            freed_bytes = 0
+            errors: list[str] = []
+            for item, path in targets:
+                checked, reason = _ace_model_file_path(paths, item)
+                if reason or checked != path:
+                    errors.append(f"{item.path}: {reason or 'path changed'}")
+                    continue
+                try:
+                    size = os.lstat(path).st_size
+                    path.unlink()
+                    deleted.append(item.path)
+                    freed_bytes += size
+                except OSError as error:
+                    errors.append(f"{item.path}: {error}")
+            return {
+                "deleted": deleted,
+                "freed_bytes": freed_bytes,
+                "errors": errors,
+                "storage": get_ace_music_flash_storage(),
+            }
+    finally:
+        _THREAD_LOCK.release()
 
 
 def is_ace_music_flash_installed() -> bool:

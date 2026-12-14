@@ -4,7 +4,7 @@ const {
   runtimeProfile,
 } = require("./scripts/pinokio/launcher_profile")
 
-const appControlFailureEvent = "/(?:smart app control|application control|app control|device guard|wdac).*\\b(?:block(?:ed|ing)?|deny|denied|denial|prevent(?:ed|ing)?|restrict(?:ed|ion)?|unsigned|untrusted|reject(?:ed|ion)?|not allowed|not permitted)\\b|\\b(?:block(?:ed|ing)?|deny|denied|denial|prevent(?:ed|ing)?|restrict(?:ed|ion)?|unsigned|untrusted|reject(?:ed|ion)?|not allowed|not permitted)\\b.*(?:smart app control|application control|app control|device guard|wdac)|this app has been blocked by (?:your )?system administrator|blocked by group policy/i"
+const { appControlFailureEvent, startupFailureHelp } = require("./scripts/pinokio/windows_app_control")
 const readyUrlPattern = /^http:\/\/(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d):(?:[1-9]\d{0,3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5])$/
 const hasReadyUrl = `input && input.event && typeof input.event[1] === "string" && ${readyUrlPattern}.test(input.event[1])`
 
@@ -134,11 +134,9 @@ module.exports = async (kernel) => {
             "event": "/Incorrect version of mmgp/i",
             "break": true
           }, {
-            // Windows App Control / Device Guard can block the unsigned
-            // interpreter before the backend starts. Stop on those messages
-            // so the user sees the security failure directly.
+            // End this failed attempt and reach the actionable startup prompt.
             "event": appControlFailureEvent,
-            "break": true
+            "kill": true
           }, {
             "event": "/(http:\/\/[0-9.:]+)/",
             "done": true
@@ -158,7 +156,7 @@ module.exports = async (kernel) => {
         method: "input",
         params: {
           title: "Maestro failed to start",
-          description: "The backend stopped before reporting a valid local Web UI address. Check the Terminal output for the startup error. On Windows, App Control or Device Guard may have blocked the unsigned Python executable."
+          description: startupFailureHelp(kernel),
         },
         next: null
       }

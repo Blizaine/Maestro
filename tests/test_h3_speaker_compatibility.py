@@ -235,6 +235,30 @@ class H3SpeakerCompatibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(H3SpeakerBindingError, "could not determine"):
             ensure_ref2va_prompt_relationships(conflicting_reuse, REFERENCES[:2])
 
+    def test_earlier_speech_recipient_does_not_own_later_utterance(self):
+        source = (
+            "detailed_description: Alex asks Sam a question and then says "
+            "<d>Let's go.</d>"
+        )
+        self.assertEqual(
+            resolve_ref2va_dialogue_owners(
+                source, dialogue_spans(source), ALIASES, {1, 2},
+            ),
+            [(1, "Alex")],
+        )
+
+    def test_repeated_recipient_can_become_the_next_explicit_speaker(self):
+        source = (
+            "detailed_description: Alex asks Sam, then Sam replies "
+            "<d>I'm ready.</d>"
+        )
+        self.assertEqual(
+            resolve_ref2va_dialogue_owners(
+                source, dialogue_spans(source), ALIASES, {1, 2},
+            ),
+            [(2, "Sam")],
+        )
+
     def test_shot_labels_do_not_become_guest_owners(self):
         source = "detailed_description: [Shot 2] (S1) says <d>Salut.</d>"
         match = re.search(r"<d>.*?</d>", source)

@@ -1,6 +1,7 @@
 const {
   runtimeProfile,
 } = require("./scripts/pinokio/launcher_profile")
+const { runtimeEvents } = require("./scripts/pinokio/windows_app_control")
 
 module.exports = async (kernel) => {
   const runtime = runtimeProfile(kernel)
@@ -22,6 +23,8 @@ module.exports = async (kernel) => {
     // UI build.
     method: "shell.run",
     params: {
+      // The next step matches Git's English output; keep it untranslated.
+      env: { LC_ALL: "C" },
       message: "git pull"
     }
   }, {
@@ -53,6 +56,7 @@ module.exports = async (kernel) => {
     method: "shell.run",
     params: {
       venv: runtime.env,
+      ...runtimeEvents(kernel),
       venv_python: runtime.python,
       path: "app",
       message: "uv pip install pywebpush==2.3.0"
@@ -63,6 +67,7 @@ module.exports = async (kernel) => {
     method: "shell.run",
     params: {
       venv: "env-agent",
+      ...runtimeEvents(kernel),
       venv_python: "3.11",
       path: "app",
       message: "uv pip install -r requirements-agent-access.txt"
@@ -98,6 +103,7 @@ module.exports = async (kernel) => {
     method: "shell.run",
     params: {
       venv: runtime.env,
+      ...runtimeEvents(kernel),
       venv_python: runtime.python,
       path: "app",
       message: "uv pip install -r requirements.txt --index-strategy unsafe-best-match"
@@ -108,6 +114,7 @@ module.exports = async (kernel) => {
     method: "shell.run",
     params: {
       venv: "env-agent",
+      ...runtimeEvents(kernel),
       venv_python: "3.11",
       path: "app",
       message: "uv pip install -r requirements-agent-access.txt"
@@ -160,7 +167,8 @@ module.exports = async (kernel) => {
       venv: runtime.env,
       venv_python: runtime.python,
       path: "app",
-      message: ["python scripts/install_gguf_kernels.py", "python scripts/install_wgp_kernels.py", "python scripts/install_sagegp.py"]
+      message: ["python scripts/install_gguf_kernels.py", "python scripts/install_wgp_kernels.py", "python scripts/install_sagegp.py"],
+      ...runtimeEvents(kernel, { optional: true }),
     }
   }, {
     when: "{{exists('ui/package.json')}}",

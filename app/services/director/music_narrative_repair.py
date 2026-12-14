@@ -21,6 +21,13 @@ from .music_narrative import (
     validate_music_narrative_allocation,
 )
 from .physical_continuity import identity_only_description
+from .prompt_timing import (
+    _format_local_timecode,
+    music_video_single_take_issue,
+    music_video_single_take_requested,
+    music_video_visual_timing_issue,
+    normalize_music_video_visual_timecodes,
+)
 
 
 _VISUAL_FIELDS = (
@@ -121,13 +128,35 @@ def repair_music_narrative_visuals(
         contract, allocation, index, index + 1,
     )
     visual_context = {field: row.get(field) for field in _VISUAL_FIELDS}
+    source_text = contract.get("source") if isinstance(contract, dict) else ""
+    single_take_required = music_video_single_take_requested(source_text)
+    timing_issue = music_video_visual_timing_issue(
+        row.get("video_prompt"), duration_seconds,
+    )
+    local_timecode_end = _format_local_timecode(duration_seconds)
     request = {
         "selected_duration_seconds": duration_seconds,
+        "allowed_local_visual_time_range": f"00:00.000–{local_timecode_end}",
+        "invalid_visual_timing_issue": timing_issue,
+        "single_uninterrupted_take_required": single_take_required,
         "stable_subjects": _stable_subjects(row),
         "stable_camera": _stable_camera(row),
         "validation_reason": issue,
         "rejected_visual_fields": visual_context,
     }
+    single_take_rule = (
+        " The original source explicitly requests one uninterrupted take per "
+        "clip: keep one continuous [Shot 1] block and remove every [Shot 2+] "
+        "block or internal cut."
+        if single_take_required else ""
+    )
+    timing_rule = (
+        f" Preserve each valid local visual timecode exactly. Remove or correct "
+        f"only malformed or out-of-range local visual timecodes so they fall "
+        f"within [00:00.000, {local_timecode_end}]. Do not change source-song, "
+        f"lyric, or audio cue offsets, or text inside <d> dialogue tags."
+        + (f" Exact timing issue: {timing_issue}." if timing_issue else "")
+    )
     user_prompt = (
         "Repair the rejected visual fields for this one music-video clip. "
         "Copy each required named actor plus source action clause from the exact "
@@ -137,7 +166,10 @@ def repair_music_narrative_visuals(
         "the old scene goal and draft. Correct conflicting action prose in place; "
         "do not append a contradictory action or claim event IDs as coverage. "
         "Preserve the established cast, stable subjects and camera, other useful "
-        "visible details, and any local timecodes. Fit the selected duration. "
+        "visible details."
+        + timing_rule
+        + single_take_rule
+        + " Fit the selected duration. "
         "Return only the four requested visual fields.\n\n"
         "SOURCE ACTION CONTEXT — completed, assigned, and pending actions:\n"
         + source_context
@@ -148,9 +180,16 @@ def repair_music_narrative_visuals(
         "You are a concise visual continuity editor. Return exactly one JSON "
         "array item matching the supplied schema. Edit only scene_goal, "
         "video_prompt, action_beats, and ending_beat. Preserve unrelated "
-        "visible details, cast identity, and local timecodes while making the "
-        "assigned source action literal, correctly owned, correctly targeted, "
-        "and in source order."
+        "visible details and cast identity. Preserve valid local visual "
+        "timecodes, correct or remove invalid local visual timecodes, and "
+        "preserve source-song cue offsets and dialogue tags verbatim while "
+        "making the assigned source action literal, correctly owned, correctly "
+        "targeted, and in source order."
+        + (
+            " The requested clip is one uninterrupted take: use one [Shot 1] "
+            "block and no [Shot 2+] blocks or internal cuts."
+            if single_take_required else ""
+        )
     )
     response = planner._call_llm_json(
         user_prompt=user_prompt,
@@ -165,6 +204,21 @@ def repair_music_narrative_visuals(
         return None
     patch = response[0]
     if not _valid_visual_patch(patch):
+        return None
+
+    patch = copy.deepcopy(patch)
+    patch["video_prompt"] = normalize_music_video_visual_timecodes(
+        patch["video_prompt"], duration_seconds,
+    )
+    patch["ending_beat"] = normalize_music_video_visual_timecodes(
+        patch["ending_beat"], duration_seconds,
+    )
+    patch["action_beats"] = [
+        normalize_music_video_visual_timecodes(beat, duration_seconds)
+        for beat in patch["action_beats"]
+    ]
+    if (music_video_single_take_issue(patch["video_prompt"], source_text)
+            or music_video_visual_timing_issue(patch["video_prompt"], duration_seconds)):
         return None
 
     merged = copy.deepcopy(row)

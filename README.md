@@ -518,12 +518,16 @@ build and redacted CodeIntegrity event in your report.
 [Pinokio support](https://github.com/pinokiocomputer/pinokio/issues) ·
 [Maestro issue #264](https://github.com/Blizaine/Maestro/issues/264)
 
-### Windows blocks Python before startup
+### Windows blocks Python or a native library before startup
 
 If Windows reports that `python.exe` was blocked by a **Device Guard policy**
 or an **Application Control policy**, Windows has prevented the Python runtime
 from starting. Maestro's current uv-managed runtime has not been validated with
-Smart App Control enforcement enabled; see [issue #164](https://github.com/Blizaine/Maestro/issues/164).
+Smart App Control enforcement enabled. The same policy can block a native
+module such as `soxr_ext.cp311-win_amd64.pyd` or `_sqlite3.pyd` after Python
+starts, including in the Sol environment. See [issue #164](https://github.com/Blizaine/Maestro/issues/164).
+Check the CodeIntegrity log above for a block at the time of the failed launch.
+A missing DLL message alone does not confirm a policy block.
 
 Keep your existing installation and Smart App Control setting while this is
 investigated. Reset recreates a managed Python environment and does not establish

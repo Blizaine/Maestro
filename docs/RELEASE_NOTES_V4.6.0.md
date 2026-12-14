@@ -1,8 +1,43 @@
 # Maestro v4.6.0
 
-**Dev preview · December 11, 2026**
+**Dev preview · Updated December 14, 2026**
 
 On a Dev installation, choose **Update** in Pinokio and start Maestro.
+
+## Review storage before deleting a model
+
+Choose **Delete** in model settings or the Storage dashboard to see what
+would be removed. Maestro lists affected installed models and the space that
+can be reclaimed locally. Cancel to keep the files. If the affected files
+change, review the new list before confirming. Linked installations stay
+read-only.
+
+ACE Music now reports its local model size. Deleting its weights preserves
+the runtime, settings and songs. Unload ACE first if it is still resident.
+
+## Reliability fixes
+
+- Director music videos distinguish clip-local times from song offsets,
+  respect explicit requests for an uninterrupted take and keep repeated
+  actions in the correct clips.
+- Imported H3 checkpoints use the registered model family for prompt
+  enhancement, reference handling and Director planning. H3 recognizes more
+  speech cues and distinguishes a tagged listener from the speaker.
+- H3 planning requests structured output from compatible remote writers and
+  retries without that format when a provider rejects it. Image descriptions
+  require an image-capable writer and use the selected image.
+- FLUX.2 and pi-FLUX.2 retain their packed NVFP4 scales. HiDream O1 retries
+  leave the on-disk compiler cache intact. Media Flow can finish a video
+  while the Windows gallery is reading the original.
+- Linux installers use refreshed WGP wheel checksums. Optional kernel
+  download errors allow the UI build to continue. Agent Access recognizes
+  both npm layouts and checks for reused process IDs on Linux and macOS.
+- The Windows launcher identifies more application-control blocks and
+  provides recovery guidance. Windows still requires trusted binaries.
+  A block in Pinokio's shared Miniforge setup needs an upstream fix.
+
+Thanks to @lordgault, @glenndav, @gezerui888 and @sharp777-code for
+contributing patches and regression cases.
 
 ## Listen while ACE Music generates
 

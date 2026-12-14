@@ -14,6 +14,7 @@ Environment variables:
 """
 
 import gc
+import hashlib
 import sys
 
 # Native Pinokio starts this file as __main__. Director's callbacks import
@@ -1055,6 +1056,259 @@ def _model_weight_groups(model_type: str, owned_only: bool = False) -> list:
     return groups
 
 
+def _model_actual_file(filepath: str, filename: str) -> dict | None:
+    """Count a file symlink's target for usage, but never grant deletion through it."""
+    try:
+        linked_file = os.path.islink(filepath)
+        if not _model_path_is_safe(os.path.dirname(os.path.abspath(filepath)) if linked_file else filepath):
+            return None
+        info = os.stat(filepath) if linked_file else os.lstat(filepath)
+        if getattr(info, "st_file_attributes", 0) & 0x400:
+            return None
+        if not os.path.isfile(filepath):
+            return None
+        realpath = os.path.realpath(filepath)
+        return {
+            "filename": filename,
+            "path": filepath,
+            "key": os.path.normcase(os.path.normpath(realpath)),
+            "size_bytes": info.st_size,
+            "modified_ns": getattr(info, "st_mtime_ns", 0),
+            "linked": linked_file or bool(wgp.fl.is_protected_path(filepath)),
+        }
+    except (OSError, ValueError):
+        return None
+
+
+def _model_path_is_safe(filepath: str) -> bool:
+    """Require a model file to stay under a configured root with no linked parents."""
+    get_roots = getattr(wgp.fl, "get_checkpoints_paths", None)
+    roots = get_roots() if callable(get_roots) else []
+    target = os.path.abspath(filepath)
+    for root in roots:
+        root_abs = os.path.abspath(root)
+        try:
+            if os.path.normcase(os.path.commonpath([target, root_abs])) != os.path.normcase(root_abs):
+                continue
+        except ValueError:
+            continue
+        # This catches a linked ancestor above the configured root while the
+        # component walk catches reparse points between that root and file.
+        if os.path.normcase(os.path.realpath(root_abs)) != os.path.normcase(root_abs):
+            return False
+        current = target
+        while True:
+            try:
+                info = os.lstat(current)
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return False
+            if os.path.islink(current) or getattr(info, "st_file_attributes", 0) & 0x400:
+                return False
+            if os.path.normcase(current) == os.path.normcase(root_abs):
+                return True
+            parent = os.path.dirname(current)
+            if parent == current:
+                return False
+            current = parent
+    return False
+
+
+def _model_owned_actual_files(model_type: str, *, owned_only: bool = False) -> list[dict]:
+    """Resolve actual local files from canonical variant groups or model manifests."""
+    md = wgp.get_model_def(model_type) or {}
+    found = {}
+
+    def include(record):
+        # Two compatible filenames can resolve to one file. Keep the actual
+        # local file as the owner even if its read-only alias was seen first.
+        if record and (record["key"] not in found or not record["linked"]):
+            found[record["key"]] = record
+
+    if md.get("ideogram46"):
+        from models.ideogram46.bundle import bundle_asset_paths, get_bundle_path
+
+        root = get_bundle_path()
+        candidates = bundle_asset_paths(
+            int8=bool(md.get("ideogram46_int8")),
+            owned_only=owned_only,
+        )
+        for candidate in candidates:
+            label = os.path.relpath(str(candidate), str(root)).replace("\\", "/")
+            include(_model_actual_file(str(candidate), label))
+        return list(found.values())
+
+    for group in _model_weight_groups(model_type, owned_only=owned_only):
+        for filename in _variant_group_filenames(group, model_type=model_type):
+            filepath = wgp.fl.locate_file(filename, error_if_none=False)
+            if not filepath:
+                continue
+            include(_model_actual_file(filepath, os.path.basename(str(filename))))
+    return list(found.values())
+
+
+def _model_dependency_groups(model_type: str) -> list[set[str]]:
+    """Resolve all concrete paths satisfying each required model file group."""
+    md = wgp.get_model_def(model_type) or {}
+    if md.get("ideogram46"):
+        from models.ideogram46.bundle import bundle_asset_paths
+
+        # Ideogram's common encoder/VAE files are individually required; its
+        # FP8 and INT8 transformers are different alternatives, not a group.
+        actual_groups: list[set[str]] = []
+        for path in bundle_asset_paths(int8=bool(md.get("ideogram46_int8"))):
+            record = _model_actual_file(str(path), os.path.basename(str(path)))
+            actual_groups.append({record["key"]} if record else set())
+        return actual_groups
+    else:
+        groups = _model_weight_groups(model_type)
+
+    actual_groups: list[set[str]] = []
+    get_roots = getattr(wgp.fl, "get_checkpoints_paths", None)
+    roots = get_roots() if callable(get_roots) else []
+    for group in groups:
+        actual = set()
+        for filename in _variant_group_filenames(group, model_type=model_type):
+            candidates = [filename] if os.path.isabs(str(filename)) else [
+                os.path.join(root, str(filename)) for root in roots
+            ]
+            if not candidates:
+                located = wgp.fl.locate_file(filename, error_if_none=False)
+                candidates = [located] if located else []
+            for candidate in candidates:
+                record = _model_actual_file(str(candidate), os.path.basename(str(filename)))
+                if record:
+                    actual.add(record["key"])
+        actual_groups.append(actual)
+    return actual_groups
+
+
+def _model_delete_preview(model_type: str) -> dict:
+    """Snapshot the files a delete would remove and models that rely on them."""
+    md = wgp.get_model_def(model_type)
+    if md is None:
+        raise HTTPException(status_code=404, detail="Model not found")
+
+    if model_type == _ACE_MUSIC_MODEL:
+        from services.ace_music_flash_runtime import get_ace_music_flash_storage
+
+        storage = get_ace_music_flash_storage()
+        weight_files = [item for item in storage["files"] if item["weight"]]
+        return {
+            "model_type": model_type,
+            "name": md.get("name", model_type),
+            "files": [{"filename": item["path"], "size_bytes": item["size_bytes"]} for item in weight_files],
+            "deletable_bytes": storage["weight_bytes"],
+            "skipped_linked": [],
+            "affected_models": [],
+            "delete_scope": "ACE Music model weights only; private runtime, settings, and generated songs are kept",
+            "preview_token": storage["preview_token"],
+            "can_delete": bool(storage["can_delete"]),
+            "blocked_files": storage["blocked_files"],
+        }
+
+    files = _model_owned_actual_files(model_type, owned_only=True)
+    deletable = [file for file in files if not file["linked"]]
+    target_keys = {file["key"] for file in deletable}
+    target_names = {
+        os.path.normcase(os.path.basename(str(file["path"])))
+        for file in deletable
+    }
+    # The cheap filename filter must retain different names for the same
+    # checkpoint. Dependency groups below verify actual resolved identity.
+    if target_keys:
+        for root in wgp.fl.get_checkpoints_paths():
+            try:
+                with os.scandir(root) as entries:
+                    target_names.update(os.path.normcase(e.name) for e in entries if e.is_symlink())
+            except OSError:
+                continue
+
+    model_types = set(getattr(wgp, "displayed_model_types", []) or []) if target_keys else set()
+    model_defs = getattr(wgp, "models_def", None)
+    if target_keys and isinstance(model_defs, dict):
+        model_types.update(model_defs.keys())
+    affected: dict[str, dict] = {}
+    for other_type in sorted(model_types):
+        if other_type == model_type or not wgp.get_model_def(other_type):
+            continue
+        other_def = wgp.get_model_def(other_type) or {}
+        if other_def.get("ideogram46"):
+            from models.ideogram46.bundle import bundle_asset_paths
+
+            declared_names = {
+                os.path.normcase(os.path.basename(str(path)))
+                for path in bundle_asset_paths(int8=bool(other_def.get("ideogram46_int8")))
+            }
+        else:
+            declared_names = {
+                os.path.normcase(os.path.basename(str(filename).replace("\\", "/")))
+                for group in _model_weight_groups(other_type)
+                for filename in _variant_group_filenames(group, model_type=other_type)
+            }
+        if not declared_names.intersection(target_names):
+            continue
+        dependency_groups = _model_dependency_groups(other_type)
+        if not any(group & target_keys for group in dependency_groups):
+            continue
+        # Only report models currently complete enough to use the shared path.
+        # Partial/imported entries may reference it but are already unavailable.
+        if not _check_model_downloaded(other_type):
+            continue
+        for group in dependency_groups:
+            removed_here = group & target_keys
+            if not removed_here or group - target_keys:
+                continue
+            details = affected.setdefault(other_type, {
+                "model_type": other_type,
+                "name": (wgp.get_model_def(other_type) or {}).get("name", other_type),
+                "shared_bytes": 0,
+                "files": [],
+                "_keys": set(),
+            })
+            for file in deletable:
+                if file["key"] in removed_here and file["key"] not in details["_keys"]:
+                    details["_keys"].add(file["key"])
+                    details["files"].append(file["filename"])
+                    details["shared_bytes"] += file["size_bytes"]
+
+    affected_models = []
+    for entry in affected.values():
+        entry.pop("_keys", None)
+        affected_models.append(entry)
+    affected_models.sort(key=lambda item: item["name"].casefold())
+
+    skipped_linked = [file["filename"] for file in files if file["linked"]]
+    token_payload = {
+        "model_type": model_type,
+        "files": sorted([
+            (file["key"], file["size_bytes"], file["modified_ns"], file["linked"])
+            for file in files
+        ]),
+        "affected_models": [entry["model_type"] for entry in affected_models],
+    }
+    preview_token = hashlib.sha256(
+        json.dumps(token_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {
+        "model_type": model_type,
+        "name": md.get("name", model_type),
+        "files": [{
+            "file_id": hashlib.sha256(file["key"].encode("utf-8")).hexdigest(),
+            "filename": file["filename"],
+            "size_bytes": file["size_bytes"],
+        } for file in deletable],
+        "deletable_bytes": sum(file["size_bytes"] for file in deletable),
+        "skipped_linked": skipped_linked,
+        "affected_models": affected_models,
+        "delete_scope": "model checkpoint files",
+        "preview_token": preview_token,
+        "can_delete": True,
+        "blocked_files": [],
+    }
+
+
 def _check_model_downloaded(model_type: str) -> bool:
     """Check if a model's checkpoint files are downloaded.
 
@@ -1699,46 +1953,98 @@ def debug_model(model_type: str):
     }
 
 
+@api.get("/api/v1/models/{model_type}/delete-preview")
+def preview_model_delete(model_type: str):
+    """Show exact owned files, space, and reverse model dependencies before deletion."""
+    return _model_delete_preview(model_type)
+
+
 @api.delete("/api/v1/models/{model_type}")
-def delete_model(model_type: str):
-    """Delete a model's checkpoint files from disk."""
+async def delete_model(model_type: str, request: Request):
+    """Delete owned model files after previewing and acknowledging shared dependents."""
     md = wgp.get_model_def(model_type)
     if not md:
         return JSONResponse({"error": "Model not found"}, status_code=404)
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = {}
 
-    # Same group resolution as _check_model_downloaded, restricted to files
-    # this entry owns — a finetune's delete removes its modules but leaves a
-    # shared base transformer for the base model's own delete button.
-    filenames = []
-    if md.get("ideogram46"):
-        from models.ideogram46.bundle import bundle_asset_paths
+    expected = body.get("expected_affected_models", [])
+    if not isinstance(expected, list) or not all(isinstance(value, str) for value in expected):
+        raise HTTPException(status_code=400, detail="Expected a list of affected model IDs.")
+    preview = _model_delete_preview(model_type)
+    expected_models = sorted(set(expected))
+    actual_models = sorted(item["model_type"] for item in preview["affected_models"])
+    acknowledged = body.get("acknowledge_shared") is True
+    preview_token = body.get("preview_token")
 
-        filenames = [str(path) for path in bundle_asset_paths(int8=bool(md.get("ideogram46_int8")), owned_only=True)]
-    else:
-        for group in _model_weight_groups(model_type, owned_only=True):
-            filenames.extend(_variant_group_filenames(group, model_type=model_type))
+    if model_type == _ACE_MUSIC_MODEL:
+        if not preview["can_delete"]:
+            raise HTTPException(status_code=409, detail="ACE Music model paths are unsafe; no weights were deleted.")
+        from services.ace_music_flash_runtime import (
+            AceMusicFlashRuntimeError,
+            delete_ace_music_flash_weights,
+        )
+
+        try:
+            result = delete_ace_music_flash_weights(expected_preview_token=str(preview_token or ""))
+        except AceMusicFlashRuntimeError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        if result.get("errors"):
+            return JSONResponse({**result, "model_type": model_type, "skipped_linked": []}, status_code=207)
+        return {**result, "model_type": model_type, "skipped_linked": []}
+
+    if actual_models:
+        if not acknowledged or expected_models != actual_models or preview_token != preview["preview_token"]:
+            return JSONResponse({
+                "error": "Shared model files require a current preview and explicit confirmation.",
+                "preview": preview,
+            }, status_code=409)
+    elif preview_token and preview_token != preview["preview_token"]:
+        return JSONResponse({
+            "error": "Model storage changed after review. Refresh the preview and confirm again.",
+            "preview": preview,
+        }, status_code=409)
+
+    current_files = _model_owned_actual_files(model_type, owned_only=True)
+    deletable = {file["key"]: file for file in current_files if not file["linked"]}
     deleted = []
-    skipped_linked = []
     errors = []
-    for filename in filenames:
-        filepath = wgp.fl.locate_file(filename, error_if_none=False)
-        if filepath and os.path.isfile(filepath):
-            # locate_file also finds checkpoints in linked (read-only) model
-            # folders — deleting those would break the OTHER install. Skip
-            # them and tell the UI why the model still shows as available.
-            if wgp.fl.is_protected_path(filepath):
-                skipped_linked.append(filename)
-                print(f"[Models] Skipped delete of linked checkpoint: {filepath}")
-                continue
-            try:
-                os.remove(filepath)
-                deleted.append(filename)
-                print(f"[Models] Deleted checkpoint: {filepath}")
-            except Exception as e:
-                errors.append(f"{filename}: {e}")
+    for item in preview["files"]:
+        filename = item["filename"]
+        match = next((
+            file for file in deletable.values()
+            if hashlib.sha256(file["key"].encode("utf-8")).hexdigest() == item["file_id"]
+        ), None)
+        if match is None:
+            continue
+        # Recheck immediately before unlinking so a replaced symlink or linked
+        # install path is never followed after the preview was computed.
+        safe_file = _model_actual_file(match["path"], filename)
+        if safe_file is None or safe_file["key"] != match["key"] or safe_file["linked"]:
+            continue
+        try:
+            os.remove(safe_file["path"])
+            deleted.append(filename)
+            print(f"[Models] Deleted checkpoint: {safe_file['path']}")
+        except OSError as error:
+            errors.append(f"{filename}: {error}")
     if errors:
-        return JSONResponse({"deleted": deleted, "skipped_linked": skipped_linked, "errors": errors}, status_code=207)
-    return {"deleted": deleted, "skipped_linked": skipped_linked, "model_type": model_type}
+        return JSONResponse({
+            "deleted": deleted,
+            "skipped_linked": preview["skipped_linked"],
+            "errors": errors,
+            "model_type": model_type,
+        }, status_code=207)
+    return {
+        "deleted": deleted,
+        "skipped_linked": preview["skipped_linked"],
+        "model_type": model_type,
+        "affected_models": actual_models,
+    }
 
 
 # ── Model pre-download ──────────────────────────────────────────────────
@@ -9260,36 +9566,36 @@ def storage_usage():
             continue
         total = 0
         primary_bytes = 0
-        seen_paths = set()
         try:
-            for group in _model_weight_groups(mt):
-                for fname in _variant_group_filenames(group, model_type=mt):
-                    p = wgp.fl.locate_file(fname, error_if_none=False)
-                    if not p:
-                        continue
-                    key = os.path.normcase(os.path.abspath(p))
+            if mt == _ACE_MUSIC_MODEL:
+                from services.ace_music_flash_runtime import get_ace_music_flash_storage
+
+                ace_storage = get_ace_music_flash_storage()
+                total = int(ace_storage["model_bytes"])
+                primary_bytes = int(ace_storage["weight_bytes"]) if ace_storage["can_delete"] else 0
+                for entry in ace_storage["files"]:
+                    key = f"ace-music:{entry['path']}"
+                    size = int(entry["size_bytes"])
+                    if key not in global_seen:
+                        global_seen.add(key)
+                        models_total_bytes += size
+            else:
+                seen_paths = set()
+                for file in _model_owned_actual_files(mt):
+                    key = file["key"]
                     if key in seen_paths:
                         continue
                     seen_paths.add(key)
-                    try:
-                        size = os.path.getsize(p)
-                    except OSError:
-                        continue
+                    size = int(file["size_bytes"])
                     total += size
                     if key not in global_seen:
                         global_seen.add(key)
                         models_total_bytes += size
-            # What the row's Delete actually frees: DELETE /models/{mt}
-            # removes owned files only (a finetune's alias never deletes
-            # the shared base) — mirror that here or the button lies.
-            for group in _model_weight_groups(mt, owned_only=True):
-                for fname in _variant_group_filenames(group, model_type=mt):
-                    p = wgp.fl.locate_file(fname, error_if_none=False)
-                    if p and not wgp.fl.is_protected_path(p):
-                        try:
-                            primary_bytes += os.path.getsize(p)
-                        except OSError:
-                            pass
+                # What this row's Delete action can remove: only files owned
+                # by the selected entry and stored outside linked installs.
+                for file in _model_owned_actual_files(mt, owned_only=True):
+                    if not file["linked"]:
+                        primary_bytes += int(file["size_bytes"])
         except Exception:
             pass
         usage = model_usage.get(mt, {})
@@ -9306,6 +9612,10 @@ def storage_usage():
             "model_type": mt, "name": md.get("name", mt),
             "size_bytes": total, "primary_bytes": primary_bytes,
             "alias_of": _alias_of,
+            "deletion_scope": (
+                "ACE Music model weights only; runtime, settings, and generated songs are kept"
+                if mt == _ACE_MUSIC_MODEL else None
+            ),
             "use_count": usage.get("count", 0),
             "last_used": usage.get("last_used") or None,
         })
@@ -9536,6 +9846,36 @@ def _guard_interactive_llm_against_generation() -> None:
         )
 
 
+def _llm_image_paths(paths) -> list[str]:
+    """Only attach images already available to the Studio media picker."""
+    if paths is None:
+        return []
+    if not isinstance(paths, list) or len(paths) > 16:
+        raise HTTPException(status_code=400, detail="Expected a list of up to 16 images.")
+    roots = [os.path.join(_app_dir, "uploads"), wgp.server_config.get("save_path") or "outputs"]
+    images = []
+    for path in paths:
+        if not isinstance(path, str) or not path or "\0" in path:
+            raise HTTPException(status_code=400, detail="Invalid image path.")
+        if os.path.splitext(path)[1].lower() not in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".avif"}:
+            raise HTTPException(status_code=400, detail="An image file is required.")
+        # Reject unrelated paths before attempting any filesystem lookup.
+        absolute = os.path.abspath(path)
+        resolved = None
+        for root in roots:
+            prefix = os.path.normcase(os.path.abspath(root)).rstrip(os.sep) + os.sep
+            if os.path.normcase(absolute).startswith(prefix):
+                resolved = _safe_join(root, absolute)
+                if resolved:
+                    break
+        if not resolved:
+            raise HTTPException(status_code=400, detail="Choose an image from uploads or gallery outputs.")
+        if not os.path.isfile(resolved):
+            raise HTTPException(status_code=400, detail="Image not found.")
+        images.append(resolved)
+    return images
+
+
 @api.post("/api/v1/llm/generate")
 async def llm_generate(request: Request):
     """Generate text with the local LLM."""
@@ -9546,7 +9886,20 @@ async def llm_generate(request: Request):
     if not prompt:
         raise HTTPException(status_code=400, detail="prompt is required")
 
+    image_paths = _llm_image_paths(body.get("image_paths"))
+
     _ensure_llm_loaded()
+
+    # A text-only model drops the images and describes one it never saw,
+    # which reads exactly like a real answer. Say so rather than invent.
+    if image_paths and not llm_service.get_status().get("vision"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The loaded model cannot accept images. Load a vision-capable "
+                "model to send one."
+            ),
+        )
 
     try:
         result = llm_service.generate(
@@ -9556,6 +9909,7 @@ async def llm_generate(request: Request):
             temperature=body.get("temperature", 0.7),
             top_p=body.get("top_p", 0.9),
             seed=body.get("seed"),
+            image_paths=image_paths or None,
         )
         return {"text": result}
     except Exception as e:
@@ -10374,8 +10728,12 @@ async def _llm_enhance_prompt_payload(body: dict):
 
     model_type = str(body.get("model_type", "") or "")
     generation_mode = str(body.get("mode", "video") or "video")
+    # Route on the model's architecture: imported checkpoints such as
+    # civitai_h3_... do not carry their family in the ID.
+    from services.enhance_guides import model_architecture
+    architecture = model_architecture(model_type).lower()
     needs_h3_context_ir = (
-        model_type.lower().startswith("minimax_h3")
+        architecture.startswith("minimax_h3")
         and generation_mode in ("video", "avatar")
     )
     if needs_h3_context_ir and "minimax_h3_references" in body:
@@ -10391,7 +10749,7 @@ async def _llm_enhance_prompt_payload(body: dict):
             body = {**body, **native_inputs}
             prompt = body["prompt"]
     needs_flux3_image_guide = (
-        model_type.lower().startswith("flux3") and generation_mode == "image"
+        architecture.startswith("flux3") and generation_mode == "image"
     )
     from services.enhance_guides import (
         is_ideogram46_image_model,
@@ -10419,7 +10777,7 @@ async def _llm_enhance_prompt_payload(body: dict):
     except (TypeError, ValueError):
         requested_window_count = 1
     needs_ltx_window_plan = (
-        model_type.lower().startswith("ltx")
+        architecture.startswith("ltx")
         and generation_mode in ("video", "avatar")
         and requested_window_count > 1
     )
@@ -10711,7 +11069,10 @@ async def llm_describe_image(request: Request):
     if not image_path:
         raise HTTPException(status_code=400, detail="image_path is required")
 
+    image_path = _llm_image_paths([image_path])[0]
     _ensure_llm_loaded()
+    if not llm_service.get_status().get("vision"):
+        raise HTTPException(status_code=400, detail="Load a vision-capable model to describe images.")
 
     try:
         result = llm_service.describe_image(
@@ -28007,7 +28368,9 @@ def _apply_deferred_prompt_enhancement(job: dict, raw_params: dict) -> None:
         if isinstance(job_params, dict):
             job_params["prompt"] = enhanced
 
-        model_type = str(raw_params.get("model_type") or "").lower()
+        from services.enhance_guides import model_architecture
+
+        model_type = model_architecture(str(raw_params.get("model_type") or "")).lower()
         if model_type.startswith("minimax_h3"):
             # Deferred enhancement happens after /generate has already applied
             # its single-pass multiline guard. H3's enhancer returns one

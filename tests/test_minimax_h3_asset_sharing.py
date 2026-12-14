@@ -337,10 +337,15 @@ class TestMiniMaxH3AssetSharing(unittest.TestCase):
             "_variant_group_filenames(group, model_type=model_type)",
             launch_source,
         )
-        self.assertGreaterEqual(
-            launch_source.count("_variant_group_filenames(group, model_type=mt)"),
-            2,
-        )
+        # Both totals now pass through the same alias-aware file resolver.
+        storage = next(node for node in ast.parse(launch_source).body
+                       if isinstance(node, ast.FunctionDef) and node.name == "storage_usage")
+        scopes = {
+            next((ast.literal_eval(kw.value) for kw in call.keywords if kw.arg == "owned_only"), False)
+            for call in ast.walk(storage) if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name) and call.func.id == "_model_owned_actual_files"
+        }
+        self.assertEqual(scopes, {False, True})
         self.assertIn(
             "wgp.get_compatible_local_model_filename(\n"
             "                text_encoder_filename,",

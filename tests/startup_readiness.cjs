@@ -138,14 +138,21 @@ async function checkLauncher(script, runningScript, openLabel) {
   assert.equal(match[1], "http://127.0.0.1:7860");
 
   const failurePattern = server.params.on.find(
-    (event) => event.break === true && /smart app control/i.test(event.event),
+    (event) => event.kill === true && /smart app control/i.test(event.event),
   );
-  assert.ok(failurePattern, "Expected App Control / Device Guard break handling");
+  assert.ok(failurePattern, "Expected App Control failures to reach the recovery prompt");
+  assert.match(startupSteps(config).failed.params.description, /CodeIntegrity.*3077/);
   const failureMatcher = compilePinokioEvent(failurePattern.event);
+  assert.doesNotMatch("soxr_ext: The specified module could not be found", failureMatcher);
+  assert.doesNotMatch("Smart App Control is enabled", failureMatcher);
+  assert.doesNotMatch("Download failed [WinError 5]", failureMatcher);
   for (const message of [
     "Windows Defender Application Control has blocked this app.",
     "Device Guard prevented this unsigned Python executable from starting.",
     "Smart App Control blocked an untrusted app.",
+    "DLL load failed while importing soxr_ext: An Application Control policy has blocked this file.",
+    "ImportError: [WinError 4551] _sqlite3.pyd",
+    "VerifiedAndReputableDesktop 0xC0E90002",
     "This app has been blocked by your system administrator.",
     "'C:\\pinokio\\api\\Maestro.git\\app\\env-rtx50\\Scripts\\python.exe' was blocked by your organization's Device Guard policy.",
   ]) {

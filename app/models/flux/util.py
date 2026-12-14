@@ -59,51 +59,9 @@ def prompt_for_hf_auth():
         return False
 
 
-def get_checkpoint_path(repo_id: str, filename: str, env_var: str) -> Path:
-    """Get the local path for a checkpoint file, downloading if necessary."""
-    # if os.environ.get(env_var) is not None:
-    #     local_path = os.environ[env_var]
-    #     if os.path.exists(local_path):
-    #         return Path(local_path)
-
-    #     print(
-    #         f"Trying to load model {repo_id}, {filename} from environment "
-    #         f"variable {env_var}. But file {local_path} does not exist. "
-    #         "Falling back to default location."
-    #     )
-
-    # # Create a safe directory name from repo_id
-    # safe_repo_name = repo_id.replace("/", "_")
-    # checkpoint_dir = CHECKPOINTS_DIR / safe_repo_name
-    # checkpoint_dir.mkdir(exist_ok=True)
-
-    # local_path = checkpoint_dir / filename
-
-    local_path = filename
-    from mmgp import offload
-
-    if False:
-        print(f"Downloading {filename} from {repo_id} to {local_path}")
-        try:
-            ensure_hf_auth()
-            hf_hub_download(repo_id=repo_id, filename=filename, local_dir=checkpoint_dir)
-        except Exception as e:
-            if "gated repo" in str(e).lower() or "restricted" in str(e).lower():
-                print(f"\nError: Cannot access {repo_id} -- this is a gated repository.")
-
-                # Try one more time to authenticate
-                if prompt_for_hf_auth():
-                    # Retry the download after authentication
-                    print("Retrying download...")
-                    hf_hub_download(repo_id=repo_id, filename=filename, local_dir=checkpoint_dir)
-                else:
-                    print("Authentication failed or cancelled.")
-                    print("You can also run 'huggingface-cli login' or set HF_TOKEN environment variable")
-                    raise RuntimeError(f"Authentication required for {repo_id}")
-            else:
-                raise e
-
-    return local_path
+def get_checkpoint_path(repo_id: str, filename: str, env_var: str) -> str:
+    """Maestro resolves the local file through files_locator before calling FLUX."""
+    return filename
 
 
 def download_onnx_models_for_trt(model_name: str, trt_transformer_precision: str = "bf16") -> str | None:
@@ -1012,9 +970,19 @@ def preprocess_flux_state_dict(state_dict: dict) -> dict:
     # Widen any fp8 tensors to bf16 before the model is built/split — bf16 covers
     # the fp8 value range so this is lossless, the QKV split then works, and the
     # model can still be re-quantized to int8 at load time (auto_quantize).
+    # Packed 4-bit layers (NVFP4: uint8 weight + fp8 block scales) are left
+    # alone: their fp8 scales are how the NVFP4 handler recognises them, and
+    # widening them makes those layers load as plain bf16 (size mismatch).
     if _FP8_DTYPES:
+        packed_fp4_layers = {
+            k.rpartition(".")[0]
+            for k, v in sd.items()
+            if k.endswith(".weight") and torch.is_tensor(v) and v.dtype == torch.uint8
+        }
         for k, v in sd.items():
             if torch.is_tensor(v) and v.dtype in _FP8_DTYPES:
+                if k.rpartition(".")[0] in packed_fp4_layers:
+                    continue
                 sd[k] = v.to(torch.bfloat16)
     return sd
 

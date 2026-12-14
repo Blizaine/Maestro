@@ -154,7 +154,26 @@ jobs:
           python -m pytest -q
           tests/test_ace_music_flash_generation.py
           tests/test_ace_music_flash_residency.py
+          tests/test_ace_music_flash_storage.py
+          tests/test_model_delete_safety.py
+          tests/test_minimax_h3_asset_sharing.py
           tests/test_minimax_h3_reference_compression.py
+      - name: Checkpoint loading, prompt routing and Windows file handling
+        run: >-
+          python -m pytest -q
+          tests/test_flux_hidream_compilation.py
+          tests/test_imported_model_enhance_routing.py
+          tests/test_enhancement_provider_routing.py
+          tests/test_llm_vision.py
+          tests/test_h3_remote_schema.py
+          tests/test_h3_camera_card_sound_effects.py
+          tests/test_h3_speaker_compatibility.py
+          tests/test_h3_speech_attribution.py
+          tests/test_h3_reference_handoff.py
+          tests/test_win_safe_replace.py
+          tests/test_install_wgp_kernels.py
+          tests/test_install_gguf_kernels.py
+          tests/test_testbench_launcher.py
       - name: Ideogram 4.6 and Studio image selection regressions
         run: >-
           python -m pytest -q
@@ -173,6 +192,8 @@ jobs:
           tests/test_director_singer_count.py
           tests/test_director_music_timeline.py
           tests/test_director_music_narrative.py
+          tests/test_director_music_narrative_repair.py
+          tests/test_director_music_prompt_timing.py
 
   agent-access:
     name: Isolated Agent Access protocols and security
@@ -225,7 +246,10 @@ jobs:
       - name: v4 theme introduction and preference recovery
         run: node tests/ui/theme_migration.cjs
       - name: UI source and deployment safety regressions
-        run: node tests/ui/ui_build_safety.cjs
+        run: |
+          node tests/ui/ui_build_safety.cjs
+          node tests/ui/model_delete_confirmation.cjs
+          node tests/startup_readiness.cjs
       - name: Editable graphic layouts and timeline history
         run: node --test ui/src/editor/editorGraphics.test.mjs
       - name: Reference enhancement request manifest regressions

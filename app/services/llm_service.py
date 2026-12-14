@@ -884,6 +884,8 @@ def provider_api_key(provider: str, services: dict) -> str:
     return str(services.get(setting, "") or "")
 
 
+_REPORTED_DROPPED_FIELDS: set[tuple[str, tuple[str, ...]]] = set()
+
 _OPENAI_CHAT_FIELDS = frozenset({
     "messages",
     "model",
@@ -983,10 +985,16 @@ def _finalize_payload(payload: dict) -> dict:
         if key in _OPENAI_CHAT_FIELDS and key not in provider_unsupported_fields
     }
     dropped = sorted(set(payload) - set(prepared))
-    if dropped:
+    # Every request is built for local llama-server first, so the same
+    # fields are removed on every hosted call. Report each set once per
+    # session; repeating it on every call reads like a recurring failure.
+    report_key = (_provider, tuple(dropped))
+    if dropped and report_key not in _REPORTED_DROPPED_FIELDS:
+        _REPORTED_DROPPED_FIELDS.add(report_key)
         print(
             f"[LLM] Dropped {len(dropped)} request field(s) not accepted "
-            f"by provider={_provider}: {', '.join(dropped)}"
+            f"by provider={_provider}: {', '.join(dropped)} "
+            "(expected; shown once per session)"
         )
     prepared["model"] = _model_id
     return record_payload(prepared, model_id=_model_id)
@@ -1429,6 +1437,7 @@ def get_status() -> dict:
         "device": _device if loaded else None,
         "provider": _provider,
         "mtp_acceleration": bool(loaded and _mtp_acceleration),
+        "vision": bool(loaded and _vision_available),
         **(_runtime_details if loaded and _provider == "local" else {}),
     }
 
@@ -3515,7 +3524,9 @@ def _generate_streaming_anthropic(messages: list, max_tokens: int, temperature: 
 
 def _enhance_dialogue_budget_instruction(prompt, budget, model_type="", window_count=1) -> str:
     """Keep an automatic writing target from competing with an authored script."""
-    if not str(model_type or "").lower().startswith("minimax_h3"):
+    from services.enhance_guides import model_architecture
+
+    if not model_architecture(model_type).lower().startswith("minimax_h3"):
         return budget.instruction()
     lines = _extract_h3_quoted_dialogue(prompt)
     if not lines:
@@ -3642,10 +3653,12 @@ def _build_enhance_user_prompt(
                     "new plot events, outcomes, or dialogue. Never repeat, recap, preview, "
                     "or complete a later window's beat early.]"
                 )
+        from services.enhance_guides import model_architecture
+
         if (
             window_count
             and window_count > 1
-            and str(model_type or "").lower().startswith("ltx")
+            and model_architecture(model_type).lower().startswith("ltx")
         ):
             context += (
                 "\n[LTX STANDALONE-WINDOW CONTRACT: Each paragraph is sent "
@@ -3720,14 +3733,18 @@ def enhance_prompt(
     reference_context = repair_text(reference_context) if reference_context else reference_context
     lora_system_hint = repair_text(lora_system_hint)
     from services.adaptive_enhancement import normalize_writing_style
+    from services.enhance_guides import model_architecture
     planning_style = normalize_writing_style(planning_style)
+    # Imported checkpoints (civitai_h3_...) keep their family only in the
+    # model definition, so the output contracts follow its architecture.
+    architecture = model_architecture(model_type).lower()
     is_h3_ref2va = (
         mode in ("video", "avatar")
-        and (model_type or "").lower().startswith("minimax_h3_ref2va")
+        and architecture.startswith("minimax_h3_ref2va")
     )
     is_h3_context_ir = (
         mode in ("video", "avatar")
-        and (model_type or "").lower().startswith("minimax_h3")
+        and architecture.startswith("minimax_h3")
         and not is_h3_ref2va
     )
     is_h3_structured = is_h3_context_ir or is_h3_ref2va
@@ -3736,7 +3753,7 @@ def enhance_prompt(
         # Keep offsets, admission, immutable dialogue and fallback compilation
         # on the same normalized copy; the user's stored source stays intact.
         prompt = normalize_h3_dialogue_tags(prompt)
-    is_flux3_image = mode == "image" and (model_type or "").lower().startswith("flux3")
+    is_flux3_image = mode == "image" and architecture.startswith("flux3")
     from services.enhance_guides import (
         is_ideogram46_image_model,
         is_ideogram4_image_model,
@@ -9468,14 +9485,26 @@ def describe_image(
     prompt: str = "Describe this image in detail for use as a video generation prompt.",
     max_new_tokens: int = 256,
 ) -> str:
-    """Describe an image. Vision support requires multimodal GGUF (future)."""
+    """Describe an image by sending the image itself to a vision model.
+
+    This used to pass only the file's *name* to a text model, which duly
+    returned a confident description of a picture it had never seen. A
+    text-only model is refused instead: an invented description is worse
+    than an error, because nothing downstream can tell the two apart.
+    """
     if not os.path.isfile(image_path):
         raise FileNotFoundError(f"Image not found: {image_path}")
 
-    basename = os.path.basename(image_path)
+    if is_loaded() and not _vision_available:
+        raise RuntimeError(
+            f"The loaded model ({_model_id or 'unknown'}) cannot accept images. "
+            "Load a vision-capable model to describe one."
+        )
+
     return generate(
-        prompt=f"The user has an image file named '{basename}'. {prompt}",
+        prompt=prompt,
         system_prompt="You are a helpful assistant that generates creative, detailed video prompts.",
+        image_paths=[image_path],
         max_new_tokens=max_new_tokens,
         temperature=0.4,
     )

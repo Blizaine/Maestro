@@ -95,6 +95,51 @@ class Ref2VAReferenceHandoffTests(unittest.TestCase):
         self.assertEqual(speaker["subject"], "Subject 2")
         self.assertEqual(speaker["voice_reference_id"], "bob-voice")
 
+    def test_handoff_binds_declared_name_after_subject_speaker_marker(self):
+        references = _character("Alice", "alice") + _character("Bob", "bob")
+        for declaration in ("<Subject 1> (S1)", "<Subject 1>(S1)"):
+            with self.subTest(declaration=declaration):
+                result = compile_ref2va_prompt_handoff(
+                    f"subject_definitions: {declaration} is Bob: Alice's friend.\n"
+                    "detailed_description: <Subject 1> Bob says <d>Hello.</d>",
+                    references,
+                    duration_seconds=5,
+                )
+
+                self.assertEqual(result["alignment_remap"]["Subject"], {"1": 2})
+                speaker = result["trace"]["speaker_bindings"][0]
+                self.assertEqual(speaker["subject"], "Subject 2")
+                self.assertEqual(speaker["voice_reference_id"], "bob-voice")
+
+    def test_dialogue_recipient_does_not_select_their_voice_reference(self):
+        references = _character("Alice", "alice") + _character("Bob", "bob")
+        result = compile_ref2va_prompt_handoff(
+            "Alice asks Bob a question and then says <d>Let's go.</d>",
+            references,
+            duration_seconds=5,
+        )
+
+        binding = result["trace"]["dialogue_bindings"][0]
+        self.assertEqual(binding["subject"], "Subject 1")
+        self.assertEqual(binding["voice_reference_id"], "alice-voice")
+
+    def test_speaker_diagnostics_group_cue_variants_for_same_subject(self):
+        references = _character("Mira", "mira") + _character("Rae", "rae")
+        result = compile_ref2va_prompt_handoff(
+            "subject_definitions: <Subject 1> is Mira. <Subject 2> is Rae.\n"
+            "detailed_description: Mira says <d>First.</d> "
+            "<Subject 1> answers <d>Second.</d>",
+            references,
+            duration_seconds=5,
+        )
+
+        self.assertEqual(len(result["trace"]["dialogue_bindings"]), 2)
+        speakers = result["trace"]["speaker_bindings"]
+        self.assertEqual(len(speakers), 1)
+        self.assertEqual(speakers[0]["local_speaker"], "S1")
+        self.assertEqual(speakers[0]["subject"], "Subject 1")
+        self.assertEqual(speakers[0]["voice_reference_id"], "mira-voice")
+
 
     def test_named_dialogue_keeps_subject_and_first_speaker_ordinals_distinct(self):
         references = _character("Mira", "mira") + _character("Rae", "rae")
