@@ -20,6 +20,7 @@ from services.director.planners.music_video import (  # noqa: E402
 )
 from services.director.prompt_timing import (  # noqa: E402
     music_video_visual_timing_issue,
+    music_video_single_take_issue,
     normalize_music_video_visual_timecodes,
 )
 from services.director.h3_dialogue import (  # noqa: E402
@@ -131,10 +132,17 @@ class MusicVideoPromptTimingTests(unittest.TestCase):
         )
         self.assertIn("malformed", invalid_seconds or "")
 
+        negative = music_video_visual_timing_issue(
+            "At -00:01.000: the performer turns toward the stage.", 10.0
+        )
+        self.assertIn("malformed", negative or "")
+        self.assertIn("00:00.000–00:10.000", negative or "")
+
         out_of_range = music_video_visual_timing_issue(
             "At 00:11.000: the performer turns toward the stage.", 10.125
         )
         self.assertIn("exceeds local clip duration 00:10.125", out_of_range or "")
+        self.assertIn("allowed local range 00:00.000–00:10.125", out_of_range or "")
 
     def test_redundant_zero_fraction_is_canonicalized_without_changing_time(self):
         raw = "[Shot 1] At 00:06.21.000: Ari turns toward the stage."
@@ -206,6 +214,81 @@ class MusicVideoPromptTimingTests(unittest.TestCase):
             row["action_beats"],
             ["At 00:06.210: Ari turns toward the stage."],
         )
+
+    def test_h3_row_removes_only_leading_out_of_range_visual_times(self):
+        row = _row(
+            prompt=(
+                "Source-song lyric cue at 00:35.000; "
+                "[Shot 1] At 00:35.000: Ari turns toward the stage. "
+                "Ari says <d>[English] At 00:35.000</d>."
+            )
+        )
+        original_dialogue = "<d>[English] At 00:35.000</d>"
+
+        issue = MusicVideoPlanner._music_video_row_issue(
+            0,
+            row,
+            [],
+            scene_description="Ari performs on a rooftop",
+            include_image_fields=False,
+            duration_seconds=5.0,
+            validate_visual_timing=True,
+        )
+
+        self.assertIsNone(issue)
+        self.assertIn("Source-song lyric cue at 00:35.000", row["video_prompt"])
+        self.assertIn("[Shot 1] Ari turns toward the stage.", row["video_prompt"])
+        self.assertIn(original_dialogue, row["video_prompt"])
+        self.assertNotIn("[Shot 1] At 00:35.000", row["video_prompt"])
+
+    def test_ambiguous_out_of_range_time_is_left_for_repair_feedback(self):
+        prompt = "A slow crane begins at 00:05.250 as Ari turns toward the stage."
+        self.assertEqual(
+            normalize_music_video_visual_timecodes(prompt, 5.0), prompt,
+        )
+        issue = music_video_visual_timing_issue(prompt, 5.0)
+        self.assertIn("allowed local range 00:00.000–00:05.000", issue or "")
+        row_issue = MusicVideoPlanner._music_video_row_issue(
+            0,
+            _row(prompt=prompt),
+            [],
+            scene_description="Ari performs on a rooftop",
+            include_image_fields=False,
+            duration_seconds=5.0,
+            validate_visual_timing=True,
+        )
+        self.assertIn("clip 1 video_prompt", row_issue or "")
+        self.assertIn("00:05.250", row_issue or "")
+        self.assertIn("00:00.000–00:05.000", row_issue or "")
+
+    def test_single_take_constraint_rejects_internal_shots_only_when_requested(self):
+        prompt = (
+            "[Shot 1] Ari lowers the rope. "
+            "[Shot 2] At 00:02.000: Ari helps the teammate over the obstacle."
+        )
+        source = "Use one uninterrupted take per clip."
+
+        issue = music_video_single_take_issue(prompt, source)
+
+        self.assertIn("single uninterrupted take", issue or "")
+        self.assertIsNone(music_video_single_take_issue(prompt, "Cinematic montage."))
+        self.assertIsNone(music_video_single_take_issue(prompt, "One shot of Ari, then another of the team."))
+        self.assertIsNone(music_video_single_take_issue(prompt, "<d>Let's try one take.</d>"))
+        self.assertIsNone(music_video_single_take_issue("[Shot 1] Ari says <d>[Shot 2]</d>", source))
+        self.assertIsNone(
+            music_video_single_take_issue("[Shot 1] Ari lowers the rope.", source)
+        )
+
+        row_issue = MusicVideoPlanner._music_video_row_issue(
+            0,
+            _row(prompt=prompt),
+            [],
+            scene_description=source,
+            include_image_fields=False,
+            duration_seconds=5.0,
+            validate_visual_timing=True,
+        )
+        self.assertIn("single uninterrupted take", row_issue or "")
 
     def test_plain_at_markers_accept_seconds_and_fractional_clock_forms(self):
         self.assertIsNone(music_video_visual_timing_issue(
@@ -351,8 +434,8 @@ class MusicVideoPromptTimingTests(unittest.TestCase):
                 )])
             return json.dumps([_row(
                 prompt=(
-                    "[Shot 1] Ari stands under amber lights. "
-                    "[Shot 2] At 00:11.000: Ari turns toward the camera."
+                    "[Shot 1] Ari stands under amber lights and begins her turn "
+                    "at 00:11.000 toward the camera."
                 )
             )])
 

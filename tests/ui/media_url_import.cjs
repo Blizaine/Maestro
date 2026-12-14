@@ -205,7 +205,29 @@ function makeSyntheticPreview() {
       });
     };
 
-    await mount('frames', {modelOptions: {audio_prompt_type_sources: {selection: ['A', 'K']}}, params: {audio_guide: undefined, video_guide: undefined}});
+    await mount('frames', {modelOptions: {supports_end_frame: true, audio_prompt_type_sources: {selection: ['A', 'K']}}, params: {audio_guide: undefined, video_guide: undefined}});
+    const frameButton = page.getByRole('button', {name: 'Start / end frame', exact: true});
+    const framesGrid = page.locator('.studio-media-grid');
+    for (const [viewportWidth, gridWidth] of [[1280, 360], [320, 264]]) {
+      await page.setViewportSize({width: viewportWidth, height: 820});
+      await framesGrid.evaluate((grid, width) => { grid.style.width = width + 'px'; }, gridWidth);
+      const frame = await frameButton.boundingBox();
+      for (const label of ['Soundtrack', 'Control video']) {
+        const upload = page.getByRole('button', {name: label, exact: true});
+        const tile = await upload.boundingBox();
+        const icon = await upload.locator('svg').boundingBox();
+        const link = await page.getByRole('button', {name: 'Import ' + label.toLowerCase() + ' from URL', exact: true}).boundingBox();
+        assert.ok(Math.abs(tile.width - frame.width) < 1 && Math.abs(tile.height - frame.height) < 1,
+          label + ' uses the same grid cell size as the frame tile.');
+        assert.ok(link.x > tile.x && link.x + link.width < tile.x + tile.width
+          && link.y > tile.y && link.y + link.height < tile.y + tile.height,
+          label + ' keeps the URL action inside the tile.');
+        assert.ok(link.x >= icon.x + icon.width || link.y + link.height <= icon.y,
+          label + ' keeps the upload icon clear of the URL action.');
+      }
+    }
+    await framesGrid.evaluate(grid => grid.style.removeProperty('width'));
+    await page.setViewportSize({width: 420, height: 820});
     sourceHasAudio = false;
     let dialog = await open('Import soundtrack from URL');
     await dialog.getByRole('alert').getByText('This source has no audio track.').waitFor();

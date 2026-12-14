@@ -14,6 +14,7 @@ Environment variables:
 """
 
 import gc
+import hashlib
 import sys
 
 # Native Pinokio starts this file as __main__. Director's callbacks import
@@ -340,7 +341,7 @@ sys.argv = _original_argv
 # --- FastAPI setup ---
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from services.access_log_filter import install_quiet_access_filter
 from services.http_runtime import configure_http_runtime
@@ -426,10 +427,18 @@ from services.studio_enhancement import (
     new_enhancement, prepare_enhanced_job, public_enhancement,
 )
 from services.generation_preview import (
-    GenerationPreviewCache, PREVIEW_MODES, configured_preview_mode, preview_response,
+    GenerationPreviewCache, LiveAudioPreviewCache, PREVIEW_MODES, configured_preview_mode, preview_response,
+)
+from models.TTS.ace_music_flash_handler import (
+    LICENSE_URL as _ACE_MUSIC_LICENSE_URL,
+    MODEL_TYPE as _ACE_MUSIC_MODEL,
+    TERMS_KEY as _ACE_MUSIC_TERMS_KEY,
+    TERMS_REQUIRED as _ACE_MUSIC_TERMS_REQUIRED,
+    TERMS_VERSION as _ACE_MUSIC_TERMS_VERSION,
 )
 
 _generation_previews = GenerationPreviewCache()
+_live_audio_previews = LiveAudioPreviewCache()
 
 
 def _consume_generation_preview(job_id: str, payload: dict, model_type: str) -> None:
@@ -671,6 +680,7 @@ api.include_router(_create_agent_access_router(
 
 register_terminal_listener(_studio_job_archive.save)
 register_terminal_listener(lambda job, status: _generation_previews.clear(str(job.get("id") or "")))
+register_terminal_listener(lambda job, status: _live_audio_previews.clear(str(job.get("id") or "")))
 
 
 def _persist_agent_terminal_job(job: dict, _status: str) -> None:
@@ -1046,6 +1056,259 @@ def _model_weight_groups(model_type: str, owned_only: bool = False) -> list:
     return groups
 
 
+def _model_actual_file(filepath: str, filename: str) -> dict | None:
+    """Count a file symlink's target for usage, but never grant deletion through it."""
+    try:
+        linked_file = os.path.islink(filepath)
+        if not _model_path_is_safe(os.path.dirname(os.path.abspath(filepath)) if linked_file else filepath):
+            return None
+        info = os.stat(filepath) if linked_file else os.lstat(filepath)
+        if getattr(info, "st_file_attributes", 0) & 0x400:
+            return None
+        if not os.path.isfile(filepath):
+            return None
+        realpath = os.path.realpath(filepath)
+        return {
+            "filename": filename,
+            "path": filepath,
+            "key": os.path.normcase(os.path.normpath(realpath)),
+            "size_bytes": info.st_size,
+            "modified_ns": getattr(info, "st_mtime_ns", 0),
+            "linked": linked_file or bool(wgp.fl.is_protected_path(filepath)),
+        }
+    except (OSError, ValueError):
+        return None
+
+
+def _model_path_is_safe(filepath: str) -> bool:
+    """Require a model file to stay under a configured root with no linked parents."""
+    get_roots = getattr(wgp.fl, "get_checkpoints_paths", None)
+    roots = get_roots() if callable(get_roots) else []
+    target = os.path.abspath(filepath)
+    for root in roots:
+        root_abs = os.path.abspath(root)
+        try:
+            if os.path.normcase(os.path.commonpath([target, root_abs])) != os.path.normcase(root_abs):
+                continue
+        except ValueError:
+            continue
+        # This catches a linked ancestor above the configured root while the
+        # component walk catches reparse points between that root and file.
+        if os.path.normcase(os.path.realpath(root_abs)) != os.path.normcase(root_abs):
+            return False
+        current = target
+        while True:
+            try:
+                info = os.lstat(current)
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return False
+            if os.path.islink(current) or getattr(info, "st_file_attributes", 0) & 0x400:
+                return False
+            if os.path.normcase(current) == os.path.normcase(root_abs):
+                return True
+            parent = os.path.dirname(current)
+            if parent == current:
+                return False
+            current = parent
+    return False
+
+
+def _model_owned_actual_files(model_type: str, *, owned_only: bool = False) -> list[dict]:
+    """Resolve actual local files from canonical variant groups or model manifests."""
+    md = wgp.get_model_def(model_type) or {}
+    found = {}
+
+    def include(record):
+        # Two compatible filenames can resolve to one file. Keep the actual
+        # local file as the owner even if its read-only alias was seen first.
+        if record and (record["key"] not in found or not record["linked"]):
+            found[record["key"]] = record
+
+    if md.get("ideogram46"):
+        from models.ideogram46.bundle import bundle_asset_paths, get_bundle_path
+
+        root = get_bundle_path()
+        candidates = bundle_asset_paths(
+            int8=bool(md.get("ideogram46_int8")),
+            owned_only=owned_only,
+        )
+        for candidate in candidates:
+            label = os.path.relpath(str(candidate), str(root)).replace("\\", "/")
+            include(_model_actual_file(str(candidate), label))
+        return list(found.values())
+
+    for group in _model_weight_groups(model_type, owned_only=owned_only):
+        for filename in _variant_group_filenames(group, model_type=model_type):
+            filepath = wgp.fl.locate_file(filename, error_if_none=False)
+            if not filepath:
+                continue
+            include(_model_actual_file(filepath, os.path.basename(str(filename))))
+    return list(found.values())
+
+
+def _model_dependency_groups(model_type: str) -> list[set[str]]:
+    """Resolve all concrete paths satisfying each required model file group."""
+    md = wgp.get_model_def(model_type) or {}
+    if md.get("ideogram46"):
+        from models.ideogram46.bundle import bundle_asset_paths
+
+        # Ideogram's common encoder/VAE files are individually required; its
+        # FP8 and INT8 transformers are different alternatives, not a group.
+        actual_groups: list[set[str]] = []
+        for path in bundle_asset_paths(int8=bool(md.get("ideogram46_int8"))):
+            record = _model_actual_file(str(path), os.path.basename(str(path)))
+            actual_groups.append({record["key"]} if record else set())
+        return actual_groups
+    else:
+        groups = _model_weight_groups(model_type)
+
+    actual_groups: list[set[str]] = []
+    get_roots = getattr(wgp.fl, "get_checkpoints_paths", None)
+    roots = get_roots() if callable(get_roots) else []
+    for group in groups:
+        actual = set()
+        for filename in _variant_group_filenames(group, model_type=model_type):
+            candidates = [filename] if os.path.isabs(str(filename)) else [
+                os.path.join(root, str(filename)) for root in roots
+            ]
+            if not candidates:
+                located = wgp.fl.locate_file(filename, error_if_none=False)
+                candidates = [located] if located else []
+            for candidate in candidates:
+                record = _model_actual_file(str(candidate), os.path.basename(str(filename)))
+                if record:
+                    actual.add(record["key"])
+        actual_groups.append(actual)
+    return actual_groups
+
+
+def _model_delete_preview(model_type: str) -> dict:
+    """Snapshot the files a delete would remove and models that rely on them."""
+    md = wgp.get_model_def(model_type)
+    if md is None:
+        raise HTTPException(status_code=404, detail="Model not found")
+
+    if model_type == _ACE_MUSIC_MODEL:
+        from services.ace_music_flash_runtime import get_ace_music_flash_storage
+
+        storage = get_ace_music_flash_storage()
+        weight_files = [item for item in storage["files"] if item["weight"]]
+        return {
+            "model_type": model_type,
+            "name": md.get("name", model_type),
+            "files": [{"filename": item["path"], "size_bytes": item["size_bytes"]} for item in weight_files],
+            "deletable_bytes": storage["weight_bytes"],
+            "skipped_linked": [],
+            "affected_models": [],
+            "delete_scope": "ACE Music model weights only; private runtime, settings, and generated songs are kept",
+            "preview_token": storage["preview_token"],
+            "can_delete": bool(storage["can_delete"]),
+            "blocked_files": storage["blocked_files"],
+        }
+
+    files = _model_owned_actual_files(model_type, owned_only=True)
+    deletable = [file for file in files if not file["linked"]]
+    target_keys = {file["key"] for file in deletable}
+    target_names = {
+        os.path.normcase(os.path.basename(str(file["path"])))
+        for file in deletable
+    }
+    # The cheap filename filter must retain different names for the same
+    # checkpoint. Dependency groups below verify actual resolved identity.
+    if target_keys:
+        for root in wgp.fl.get_checkpoints_paths():
+            try:
+                with os.scandir(root) as entries:
+                    target_names.update(os.path.normcase(e.name) for e in entries if e.is_symlink())
+            except OSError:
+                continue
+
+    model_types = set(getattr(wgp, "displayed_model_types", []) or []) if target_keys else set()
+    model_defs = getattr(wgp, "models_def", None)
+    if target_keys and isinstance(model_defs, dict):
+        model_types.update(model_defs.keys())
+    affected: dict[str, dict] = {}
+    for other_type in sorted(model_types):
+        if other_type == model_type or not wgp.get_model_def(other_type):
+            continue
+        other_def = wgp.get_model_def(other_type) or {}
+        if other_def.get("ideogram46"):
+            from models.ideogram46.bundle import bundle_asset_paths
+
+            declared_names = {
+                os.path.normcase(os.path.basename(str(path)))
+                for path in bundle_asset_paths(int8=bool(other_def.get("ideogram46_int8")))
+            }
+        else:
+            declared_names = {
+                os.path.normcase(os.path.basename(str(filename).replace("\\", "/")))
+                for group in _model_weight_groups(other_type)
+                for filename in _variant_group_filenames(group, model_type=other_type)
+            }
+        if not declared_names.intersection(target_names):
+            continue
+        dependency_groups = _model_dependency_groups(other_type)
+        if not any(group & target_keys for group in dependency_groups):
+            continue
+        # Only report models currently complete enough to use the shared path.
+        # Partial/imported entries may reference it but are already unavailable.
+        if not _check_model_downloaded(other_type):
+            continue
+        for group in dependency_groups:
+            removed_here = group & target_keys
+            if not removed_here or group - target_keys:
+                continue
+            details = affected.setdefault(other_type, {
+                "model_type": other_type,
+                "name": (wgp.get_model_def(other_type) or {}).get("name", other_type),
+                "shared_bytes": 0,
+                "files": [],
+                "_keys": set(),
+            })
+            for file in deletable:
+                if file["key"] in removed_here and file["key"] not in details["_keys"]:
+                    details["_keys"].add(file["key"])
+                    details["files"].append(file["filename"])
+                    details["shared_bytes"] += file["size_bytes"]
+
+    affected_models = []
+    for entry in affected.values():
+        entry.pop("_keys", None)
+        affected_models.append(entry)
+    affected_models.sort(key=lambda item: item["name"].casefold())
+
+    skipped_linked = [file["filename"] for file in files if file["linked"]]
+    token_payload = {
+        "model_type": model_type,
+        "files": sorted([
+            (file["key"], file["size_bytes"], file["modified_ns"], file["linked"])
+            for file in files
+        ]),
+        "affected_models": [entry["model_type"] for entry in affected_models],
+    }
+    preview_token = hashlib.sha256(
+        json.dumps(token_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {
+        "model_type": model_type,
+        "name": md.get("name", model_type),
+        "files": [{
+            "file_id": hashlib.sha256(file["key"].encode("utf-8")).hexdigest(),
+            "filename": file["filename"],
+            "size_bytes": file["size_bytes"],
+        } for file in deletable],
+        "deletable_bytes": sum(file["size_bytes"] for file in deletable),
+        "skipped_linked": skipped_linked,
+        "affected_models": affected_models,
+        "delete_scope": "model checkpoint files",
+        "preview_token": preview_token,
+        "can_delete": True,
+        "blocked_files": [],
+    }
+
+
 def _check_model_downloaded(model_type: str) -> bool:
     """Check if a model's checkpoint files are downloaded.
 
@@ -1057,10 +1320,14 @@ def _check_model_downloaded(model_type: str) -> bool:
         model_def = wgp.get_model_def(model_type)
         if model_def is None:
             return False
+        if model_type == _ACE_MUSIC_MODEL:
+            from services.ace_music_flash_runtime import is_ace_music_flash_installed
+
+            return is_ace_music_flash_installed()
         if model_def.get("ideogram46"):
             from models.ideogram46.bundle import is_bundle_ready
 
-            return is_bundle_ready()
+            return is_bundle_ready(int8=bool(model_def.get("ideogram46_int8")))
         groups = _model_weight_groups(model_type)
         if not groups:
             return False
@@ -1686,46 +1953,98 @@ def debug_model(model_type: str):
     }
 
 
+@api.get("/api/v1/models/{model_type}/delete-preview")
+def preview_model_delete(model_type: str):
+    """Show exact owned files, space, and reverse model dependencies before deletion."""
+    return _model_delete_preview(model_type)
+
+
 @api.delete("/api/v1/models/{model_type}")
-def delete_model(model_type: str):
-    """Delete a model's checkpoint files from disk."""
+async def delete_model(model_type: str, request: Request):
+    """Delete owned model files after previewing and acknowledging shared dependents."""
     md = wgp.get_model_def(model_type)
     if not md:
         return JSONResponse({"error": "Model not found"}, status_code=404)
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = {}
 
-    # Same group resolution as _check_model_downloaded, restricted to files
-    # this entry owns — a finetune's delete removes its modules but leaves a
-    # shared base transformer for the base model's own delete button.
-    filenames = []
-    if md.get("ideogram46"):
-        from models.ideogram46.bundle import bundle_asset_paths
+    expected = body.get("expected_affected_models", [])
+    if not isinstance(expected, list) or not all(isinstance(value, str) for value in expected):
+        raise HTTPException(status_code=400, detail="Expected a list of affected model IDs.")
+    preview = _model_delete_preview(model_type)
+    expected_models = sorted(set(expected))
+    actual_models = sorted(item["model_type"] for item in preview["affected_models"])
+    acknowledged = body.get("acknowledge_shared") is True
+    preview_token = body.get("preview_token")
 
-        filenames = [str(path) for path in bundle_asset_paths()]
-    else:
-        for group in _model_weight_groups(model_type, owned_only=True):
-            filenames.extend(_variant_group_filenames(group, model_type=model_type))
+    if model_type == _ACE_MUSIC_MODEL:
+        if not preview["can_delete"]:
+            raise HTTPException(status_code=409, detail="ACE Music model paths are unsafe; no weights were deleted.")
+        from services.ace_music_flash_runtime import (
+            AceMusicFlashRuntimeError,
+            delete_ace_music_flash_weights,
+        )
+
+        try:
+            result = delete_ace_music_flash_weights(expected_preview_token=str(preview_token or ""))
+        except AceMusicFlashRuntimeError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        if result.get("errors"):
+            return JSONResponse({**result, "model_type": model_type, "skipped_linked": []}, status_code=207)
+        return {**result, "model_type": model_type, "skipped_linked": []}
+
+    if actual_models:
+        if not acknowledged or expected_models != actual_models or preview_token != preview["preview_token"]:
+            return JSONResponse({
+                "error": "Shared model files require a current preview and explicit confirmation.",
+                "preview": preview,
+            }, status_code=409)
+    elif preview_token and preview_token != preview["preview_token"]:
+        return JSONResponse({
+            "error": "Model storage changed after review. Refresh the preview and confirm again.",
+            "preview": preview,
+        }, status_code=409)
+
+    current_files = _model_owned_actual_files(model_type, owned_only=True)
+    deletable = {file["key"]: file for file in current_files if not file["linked"]}
     deleted = []
-    skipped_linked = []
     errors = []
-    for filename in filenames:
-        filepath = wgp.fl.locate_file(filename, error_if_none=False)
-        if filepath and os.path.isfile(filepath):
-            # locate_file also finds checkpoints in linked (read-only) model
-            # folders — deleting those would break the OTHER install. Skip
-            # them and tell the UI why the model still shows as available.
-            if wgp.fl.is_protected_path(filepath):
-                skipped_linked.append(filename)
-                print(f"[Models] Skipped delete of linked checkpoint: {filepath}")
-                continue
-            try:
-                os.remove(filepath)
-                deleted.append(filename)
-                print(f"[Models] Deleted checkpoint: {filepath}")
-            except Exception as e:
-                errors.append(f"{filename}: {e}")
+    for item in preview["files"]:
+        filename = item["filename"]
+        match = next((
+            file for file in deletable.values()
+            if hashlib.sha256(file["key"].encode("utf-8")).hexdigest() == item["file_id"]
+        ), None)
+        if match is None:
+            continue
+        # Recheck immediately before unlinking so a replaced symlink or linked
+        # install path is never followed after the preview was computed.
+        safe_file = _model_actual_file(match["path"], filename)
+        if safe_file is None or safe_file["key"] != match["key"] or safe_file["linked"]:
+            continue
+        try:
+            os.remove(safe_file["path"])
+            deleted.append(filename)
+            print(f"[Models] Deleted checkpoint: {safe_file['path']}")
+        except OSError as error:
+            errors.append(f"{filename}: {error}")
     if errors:
-        return JSONResponse({"deleted": deleted, "skipped_linked": skipped_linked, "errors": errors}, status_code=207)
-    return {"deleted": deleted, "skipped_linked": skipped_linked, "model_type": model_type}
+        return JSONResponse({
+            "deleted": deleted,
+            "skipped_linked": preview["skipped_linked"],
+            "errors": errors,
+            "model_type": model_type,
+        }, status_code=207)
+    return {
+        "deleted": deleted,
+        "skipped_linked": preview["skipped_linked"],
+        "model_type": model_type,
+        "affected_models": actual_models,
+    }
 
 
 # ── Model pre-download ──────────────────────────────────────────────────
@@ -1745,10 +2064,20 @@ def _download_model_files(model_type: str):
     (wgp.py:4041-4143) — keep the two in sync.
     """
     model_def = wgp.get_model_def(model_type)
+    if model_type == _ACE_MUSIC_MODEL:
+        from services.ace_music_flash_runtime import prepare_ace_music_flash
+        from services.download_control import current_download_control
+
+        control = current_download_control()
+        prepare_ace_music_flash(
+            progress=lambda message: print(f"[ACE Music] {message}", flush=True),
+            cancelled=lambda: bool(control and control.cancel_requested),
+        )
+        return
     if model_def.get("ideogram46"):
         from models.ideogram46.bundle import download_bundle
 
-        download_bundle()
+        download_bundle(int8=bool(model_def.get("ideogram46_int8")))
         return
     quantization = wgp.transformer_quantization
     dtype_policy = wgp.transformer_dtype_policy
@@ -1817,6 +2146,7 @@ def download_model(model_type: str):
     md = wgp.get_model_def(model_type)
     if not md:
         return JSONResponse({"error": "Model not found"}, status_code=404)
+    _require_ace_music_terms(model_type)
     with _model_downloads_lock:
         entry = _model_downloads.get(model_type)
         if entry and entry["status"] in {"downloading", "cancelling"}:
@@ -1845,6 +2175,42 @@ def download_model(model_type: str):
 
     threading.Thread(target=_worker, daemon=True, name=f"model-dl-{model_type}").start()
     return {"status": "downloading", "model_type": model_type}
+
+
+def _require_ace_music_terms(model_type: str | None) -> None:
+    if model_type == _ACE_MUSIC_MODEL and wgp.server_config.get(_ACE_MUSIC_TERMS_KEY) != _ACE_MUSIC_TERMS_VERSION:
+        raise HTTPException(status_code=409, detail=_ACE_MUSIC_TERMS_REQUIRED)
+
+
+@api.get("/api/v1/models/ace_music_v1_flash/terms")
+def ace_music_terms():
+    return {
+        "accepted": wgp.server_config.get(_ACE_MUSIC_TERMS_KEY) == _ACE_MUSIC_TERMS_VERSION,
+        "version": _ACE_MUSIC_TERMS_VERSION,
+        "url": _ACE_MUSIC_LICENSE_URL,
+    }
+
+
+@api.post("/api/v1/models/ace_music_v1_flash/terms")
+async def accept_ace_music_terms(request: Request):
+    principal = principal_context.get()
+    if principal is not None and not getattr(principal, "owner", False):
+        raise HTTPException(status_code=403, detail="The workstation owner must accept the ACE Music terms.")
+    body = await request.json()
+    if not isinstance(body, dict) or body.get("accepted") is not True or body.get("version") != _ACE_MUSIC_TERMS_VERSION:
+        raise HTTPException(status_code=400, detail="Confirm the current ACE Music terms to continue.")
+    with _MODEL_VISIBILITY_WRITE_LOCK:
+        previous = wgp.server_config.get(_ACE_MUSIC_TERMS_KEY)
+        wgp.server_config[_ACE_MUSIC_TERMS_KEY] = _ACE_MUSIC_TERMS_VERSION
+        try:
+            _persist_server_config()
+        except OSError:
+            if previous is None:
+                wgp.server_config.pop(_ACE_MUSIC_TERMS_KEY, None)
+            else:
+                wgp.server_config[_ACE_MUSIC_TERMS_KEY] = previous
+            raise
+    return ace_music_terms()
 
 
 @api.get("/api/v1/models/downloads/status")
@@ -2812,6 +3178,20 @@ def _validate_h3_lora_selection(model_def: dict, params: dict) -> None:
         )
     else:
         validate_minimax_h3_loras(paths, model_def)
+
+
+def _minimax_h3_reference_compression_option(model_type: str, model_def: dict) -> dict | None:
+    if not model_def.get("minimax_h3_full_checkpoint"):
+        return None
+    from models.minimax_h3.reference_compression import (
+        H3_REFERENCE_COMPRESSION_BLOCKED_ATTENTION,
+        h3_reference_compression_capability,
+    )
+
+    supported, _ = h3_reference_compression_capability(model_type, model_def)
+    if not supported:
+        return None
+    return {"blocked_attention": sorted(H3_REFERENCE_COMPRESSION_BLOCKED_ATTENTION)}
 
 
 def _minimax_h3_turbo_option(model_def: dict) -> dict | None:
@@ -7204,6 +7584,7 @@ def get_model_options(model_type: str):
         "minimax_h3_text_encoder_default": _h3_encoder_default,
         "minimax_h3_video_vae_choices": md.get("minimax_h3_video_vae_choices"),
         "minimax_h3_video_vae_default": "auto",
+        "minimax_h3_reference_compression": _minimax_h3_reference_compression_option(model_type, md),
         "flux3_prompt_helper": md.get("flux3_prompt_helper", False),
         "moss_image_prompt_helper": md.get("moss_image_prompt_helper", False),
         "ltx25_video_vae_choices": md.get("ltx25_video_vae_choices"),
@@ -8201,6 +8582,9 @@ def get_system_stats_live():
     try:
         model_type = getattr(wgp, "transformer_type", None)
         model_loaded = getattr(wgp, "wan_model", None) is not None
+        if model_loaded and model_type == _ACE_MUSIC_MODEL:
+            from services.ace_music_flash_runtime import is_ace_music_flash_loaded
+            model_loaded = is_ace_music_flash_loaded()
         if model_type:
             try:
                 md = wgp.get_model_def(model_type) or {}
@@ -9182,36 +9566,36 @@ def storage_usage():
             continue
         total = 0
         primary_bytes = 0
-        seen_paths = set()
         try:
-            for group in _model_weight_groups(mt):
-                for fname in _variant_group_filenames(group, model_type=mt):
-                    p = wgp.fl.locate_file(fname, error_if_none=False)
-                    if not p:
-                        continue
-                    key = os.path.normcase(os.path.abspath(p))
+            if mt == _ACE_MUSIC_MODEL:
+                from services.ace_music_flash_runtime import get_ace_music_flash_storage
+
+                ace_storage = get_ace_music_flash_storage()
+                total = int(ace_storage["model_bytes"])
+                primary_bytes = int(ace_storage["weight_bytes"]) if ace_storage["can_delete"] else 0
+                for entry in ace_storage["files"]:
+                    key = f"ace-music:{entry['path']}"
+                    size = int(entry["size_bytes"])
+                    if key not in global_seen:
+                        global_seen.add(key)
+                        models_total_bytes += size
+            else:
+                seen_paths = set()
+                for file in _model_owned_actual_files(mt):
+                    key = file["key"]
                     if key in seen_paths:
                         continue
                     seen_paths.add(key)
-                    try:
-                        size = os.path.getsize(p)
-                    except OSError:
-                        continue
+                    size = int(file["size_bytes"])
                     total += size
                     if key not in global_seen:
                         global_seen.add(key)
                         models_total_bytes += size
-            # What the row's Delete actually frees: DELETE /models/{mt}
-            # removes owned files only (a finetune's alias never deletes
-            # the shared base) — mirror that here or the button lies.
-            for group in _model_weight_groups(mt, owned_only=True):
-                for fname in _variant_group_filenames(group, model_type=mt):
-                    p = wgp.fl.locate_file(fname, error_if_none=False)
-                    if p and not wgp.fl.is_protected_path(p):
-                        try:
-                            primary_bytes += os.path.getsize(p)
-                        except OSError:
-                            pass
+                # What this row's Delete action can remove: only files owned
+                # by the selected entry and stored outside linked installs.
+                for file in _model_owned_actual_files(mt, owned_only=True):
+                    if not file["linked"]:
+                        primary_bytes += int(file["size_bytes"])
         except Exception:
             pass
         usage = model_usage.get(mt, {})
@@ -9228,6 +9612,10 @@ def storage_usage():
             "model_type": mt, "name": md.get("name", mt),
             "size_bytes": total, "primary_bytes": primary_bytes,
             "alias_of": _alias_of,
+            "deletion_scope": (
+                "ACE Music model weights only; runtime, settings, and generated songs are kept"
+                if mt == _ACE_MUSIC_MODEL else None
+            ),
             "use_count": usage.get("count", 0),
             "last_used": usage.get("last_used") or None,
         })
@@ -9458,6 +9846,36 @@ def _guard_interactive_llm_against_generation() -> None:
         )
 
 
+def _llm_image_paths(paths) -> list[str]:
+    """Only attach images already available to the Studio media picker."""
+    if paths is None:
+        return []
+    if not isinstance(paths, list) or len(paths) > 16:
+        raise HTTPException(status_code=400, detail="Expected a list of up to 16 images.")
+    roots = [os.path.join(_app_dir, "uploads"), wgp.server_config.get("save_path") or "outputs"]
+    images = []
+    for path in paths:
+        if not isinstance(path, str) or not path or "\0" in path:
+            raise HTTPException(status_code=400, detail="Invalid image path.")
+        if os.path.splitext(path)[1].lower() not in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".avif"}:
+            raise HTTPException(status_code=400, detail="An image file is required.")
+        # Reject unrelated paths before attempting any filesystem lookup.
+        absolute = os.path.abspath(path)
+        resolved = None
+        for root in roots:
+            prefix = os.path.normcase(os.path.abspath(root)).rstrip(os.sep) + os.sep
+            if os.path.normcase(absolute).startswith(prefix):
+                resolved = _safe_join(root, absolute)
+                if resolved:
+                    break
+        if not resolved:
+            raise HTTPException(status_code=400, detail="Choose an image from uploads or gallery outputs.")
+        if not os.path.isfile(resolved):
+            raise HTTPException(status_code=400, detail="Image not found.")
+        images.append(resolved)
+    return images
+
+
 @api.post("/api/v1/llm/generate")
 async def llm_generate(request: Request):
     """Generate text with the local LLM."""
@@ -9468,7 +9886,20 @@ async def llm_generate(request: Request):
     if not prompt:
         raise HTTPException(status_code=400, detail="prompt is required")
 
+    image_paths = _llm_image_paths(body.get("image_paths"))
+
     _ensure_llm_loaded()
+
+    # A text-only model drops the images and describes one it never saw,
+    # which reads exactly like a real answer. Say so rather than invent.
+    if image_paths and not llm_service.get_status().get("vision"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The loaded model cannot accept images. Load a vision-capable "
+                "model to send one."
+            ),
+        )
 
     try:
         result = llm_service.generate(
@@ -9478,6 +9909,7 @@ async def llm_generate(request: Request):
             temperature=body.get("temperature", 0.7),
             top_p=body.get("top_p", 0.9),
             seed=body.get("seed"),
+            image_paths=image_paths or None,
         )
         return {"text": result}
     except Exception as e:
@@ -9551,6 +9983,21 @@ def _music3_writer_duration_instruction(duration_seconds) -> str:
     )
 
 
+def _ace_music_writer_guide(instrumental, duration_seconds):
+    from models.TTS.ace_music_flash_handler import DEFAULT_DURATION, MAX_DURATION, MIN_DURATION
+    from services.guide_loader import load_guide
+
+    name = "song_writer_ace_music_v1_flash_instrumental" if instrumental else "song_writer_ace_music_v1_flash"
+    try:
+        duration = float(duration_seconds or DEFAULT_DURATION)
+    except (TypeError, ValueError):
+        duration = DEFAULT_DURATION
+    if not math.isfinite(duration):
+        duration = DEFAULT_DURATION
+    duration = min(MAX_DURATION, max(MIN_DURATION, duration))
+    return f"{load_guide('music', name)}\n\nWrite for about {duration:g} seconds. Fit the arrangement and words to that runtime."
+
+
 def _parse_song_output(raw, instrumental, *, music3=False):
     """Split the song-writer LLM output into (style, lyrics)."""
     import re as _re
@@ -9607,7 +10054,9 @@ async def llm_write_song(request: Request):
 
     _ensure_llm_loaded()
     from services.guide_loader import load_guide
-    if selected_architecture == "yue2":
+    if selected_architecture == _ACE_MUSIC_MODEL:
+        system_prompt = _ace_music_writer_guide(instrumental, body.get("duration_seconds"))
+    elif selected_architecture == "yue2":
         from models.TTS.yue2.prompting import writer_duration_instruction
         system_prompt = load_guide("music", "song_writer_yue2_instrumental" if instrumental else "song_writer_yue2")
         system_prompt += "\n\n" + writer_duration_instruction(body.get("duration_seconds"))
@@ -9715,6 +10164,7 @@ async def director_generate_music(request: Request):
     selected_model = wgp.get_model_def(model_type)
     if selected_model is None:
         raise HTTPException(status_code=400, detail=f"Unknown model: {model_type}")
+    _require_ace_music_terms(model_type)
     selected_architecture = str(selected_model.get("architecture") or model_type)
     is_minimax_music3 = selected_architecture == "minimax_music3"
 
@@ -9731,7 +10181,9 @@ async def director_generate_music(request: Request):
         from services import llm_service
         from services.guide_loader import load_guide
         _ensure_llm_loaded()
-        if selected_architecture == "yue2":
+        if selected_architecture == _ACE_MUSIC_MODEL:
+            system_prompt = _ace_music_writer_guide(instrumental, duration_seconds)
+        elif selected_architecture == "yue2":
             from models.TTS.yue2.prompting import writer_duration_instruction
             system_prompt = load_guide("music", "song_writer_yue2_instrumental" if instrumental else "song_writer_yue2")
             system_prompt += "\n\n" + writer_duration_instruction(duration_seconds)
@@ -9781,6 +10233,13 @@ async def director_generate_music(request: Request):
         raise HTTPException(status_code=400, detail="Provide a description, or style + lyrics")
 
     gen_params = _build_music_gen_params(model_type, lyrics, style, duration_seconds, seed)
+    if selected_architecture == _ACE_MUSIC_MODEL:
+        from models.TTS.ace_music_flash_handler import song_options
+
+        try:
+            song_options(style, lyrics, gen_params.get("duration_seconds"), gen_params["seed"])
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
     if selected_architecture == "yue2" and instrumental:
         gen_params.update(model_mode=0, _music_instrumental=True,
                           custom_settings={**(gen_params.get('custom_settings') or {}), 'instrumental': True, 'abc': ''})
@@ -10269,8 +10728,12 @@ async def _llm_enhance_prompt_payload(body: dict):
 
     model_type = str(body.get("model_type", "") or "")
     generation_mode = str(body.get("mode", "video") or "video")
+    # Route on the model's architecture: imported checkpoints such as
+    # civitai_h3_... do not carry their family in the ID.
+    from services.enhance_guides import model_architecture
+    architecture = model_architecture(model_type).lower()
     needs_h3_context_ir = (
-        model_type.lower().startswith("minimax_h3")
+        architecture.startswith("minimax_h3")
         and generation_mode in ("video", "avatar")
     )
     if needs_h3_context_ir and "minimax_h3_references" in body:
@@ -10286,7 +10749,7 @@ async def _llm_enhance_prompt_payload(body: dict):
             body = {**body, **native_inputs}
             prompt = body["prompt"]
     needs_flux3_image_guide = (
-        model_type.lower().startswith("flux3") and generation_mode == "image"
+        architecture.startswith("flux3") and generation_mode == "image"
     )
     from services.enhance_guides import (
         is_ideogram46_image_model,
@@ -10314,7 +10777,7 @@ async def _llm_enhance_prompt_payload(body: dict):
     except (TypeError, ValueError):
         requested_window_count = 1
     needs_ltx_window_plan = (
-        model_type.lower().startswith("ltx")
+        architecture.startswith("ltx")
         and generation_mode in ("video", "avatar")
         and requested_window_count > 1
     )
@@ -10606,7 +11069,10 @@ async def llm_describe_image(request: Request):
     if not image_path:
         raise HTTPException(status_code=400, detail="image_path is required")
 
+    image_path = _llm_image_paths([image_path])[0]
     _ensure_llm_loaded()
+    if not llm_service.get_status().get("vision"):
+        raise HTTPException(status_code=400, detail="Load a vision-capable model to describe images.")
 
     try:
         result = llm_service.describe_image(
@@ -12461,6 +12927,13 @@ async def _prepare_generation_submission(
     """Normalize/plan a request, then submit it or return prepared params."""
 
     body = dict(body)
+    _require_ace_music_terms(body.get("model_type"))
+    if body.get("model_type") == _ACE_MUSIC_MODEL:
+        # Tagged lyrics are one song. Preserve their line breaks even when
+        # callers omit the single-prompt flag or supply an instrumental caption.
+        body["multi_prompts_gen_type"] = 2
+        if not str(body.get("prompt") or "").strip():
+            body["prompt"] = "[Instrumental]"
     # This path is created only from a validated H3 reference below. Never
     # trust a caller-supplied internal output-audio path.
     body.pop("_h3_output_audio_path", None)
@@ -12773,6 +13246,16 @@ async def _prepare_generation_submission(
             normalize_audio_settings(body)
         except (TypeError, ValueError) as error:
             raise HTTPException(400, str(error)) from error
+    compression_settings = body.get("custom_settings")
+    if isinstance(compression_settings, dict) and "h3_reference_compression" in compression_settings:
+        from models.minimax_h3.reference_compression import validate_h3_reference_compression_request
+
+        try:
+            compression_settings["h3_reference_compression"] = validate_h3_reference_compression_request(
+                body, _generation_model_def, model_type=body["model_type"]
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
     if str(_generation_model_def.get("architecture") or "").startswith("minimax_h3") and not _generation_model_def.get("audio_only"):
         try:
             if _generation_model_def.get("minimax_h3_fused_turbo", False):
@@ -20716,6 +21199,8 @@ async def repaint_endpoint(request: Request):
                             "Repaint region mapping was cancelled",
                         )
 
+                from services.ace_music_flash_runtime import release_ace_music_flash
+                release_ace_music_flash()
                 conditioning = _build_repaint_semantic_conditioning(
                     video_path,
                     prepared_target_path,
@@ -21637,6 +22122,8 @@ async def recast_endpoint(request: Request):
                 ):
                     return
                 from shared import magic_mask
+                from services.ace_music_flash_runtime import release_ace_music_flash
+                release_ace_music_flash()
                 mapped_tracking = None
                 mapping_anchors = None
                 native_reference_frame_index = 0
@@ -26652,6 +27139,9 @@ def _run_tool_upscale(job_id: str):
 
             method = params.get("method") or "flashvsr2"
             media_type = "image" if params.get("media_type") == "image" else "video"
+            if not str(method).startswith("lanczos"):
+                from services.ace_music_flash_runtime import release_ace_music_flash
+                release_ace_music_flash()
             media_source = _resolve_tool_clip_path(
                 params.get("media_path") or params.get("video_path"), workspace
             )
@@ -27153,6 +27643,8 @@ def _run_tool_revoice(job_id: str):
                 return False
 
             from postprocessing.voice_clone import apply_voice_clone_to_file
+            from services.ace_music_flash_runtime import release_ace_music_flash
+            release_ace_music_flash()
             ok = apply_voice_clone_to_file(
                 video_source if singing else final_path, voice_refs, mode=mode,
                 diffusion_steps=int(params.get("diffusion_steps", 25)),
@@ -27876,7 +28368,9 @@ def _apply_deferred_prompt_enhancement(job: dict, raw_params: dict) -> None:
         if isinstance(job_params, dict):
             job_params["prompt"] = enhanced
 
-        model_type = str(raw_params.get("model_type") or "").lower()
+        from services.enhance_guides import model_architecture
+
+        model_type = model_architecture(str(raw_params.get("model_type") or "")).lower()
         if model_type.startswith("minimax_h3"):
             # Deferred enhancement happens after /generate has already applied
             # its single-pass multiline guard. H3's enhancer returns one
@@ -28168,6 +28662,7 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
             if abort_state is not None:
                 unregister_abort_state(job_id, _active_gen_states, abort_state)
             _generation_previews.clear(job_id)
+            _live_audio_previews.clear(job_id)
             _finish_per_job_performance(job, performance_monitor, performance_completed)
             # Restore the runtime memory plan before yielding to the next job.
             _restore_base_coefficient()
@@ -28187,9 +28682,21 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
             elif not try_start(job, message="Preparing..."):
                 return False
 
+            try:
+                _require_ace_music_terms(job["params"].get("model_type"))
+            except HTTPException as error:
+                finish_job(job, "failed", error=error.detail, message=error.detail)
+                return False
+
             if job["params"].get("model_type") == "comfyui_workflow":
                 return _comfy_adapter.execute(job, finalize=finalize)
             _comfy_adapter.service.assert_native_idle()
+            # Auxiliary GPU preparation and VRAM budgeting can run well before
+            # WGP's normal model switch. Return ACE's memory before either.
+            if (getattr(wgp, "transformer_type", None) == _ACE_MUSIC_MODEL
+                    and job["params"].get("model_type") != _ACE_MUSIC_MODEL
+                    and getattr(wgp, "wan_model", None) is not None):
+                wgp.release_model()
             if (job.get("generation_engine_snapshot") or {}).get("engine") != "comfyui":
                 shortfalls = _model_hardware_shortfalls(wgp.get_model_def(job["params"].get("model_type", "")))
                 if shortfalls:
@@ -29785,6 +30292,14 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                         _generation_previews.set_notice(job_id, data)
                     elif cmd == "preview":
                         _consume_generation_preview(job_id, data, params.get("model_type"))
+                    elif cmd == "audio_preview_reset":
+                        _live_audio_previews.clear(job_id)
+                    elif cmd == "audio_preview":
+                        try:
+                            _live_audio_previews.append(job_id, *data)
+                        except OSError as error:
+                            print(f"[ACE Music] Could not buffer live audio: {error}")
+                            _live_audio_previews.clear(job_id)
                     elif cmd == "generation_warning":
                         if isinstance(data, str) and data.strip():
                             finishing_warnings = list(job.get("finishing_warnings") or [])
@@ -31925,6 +32440,7 @@ def get_status(job_id: str):
         "ltx_window_plan": j.get("ltx_window_plan"),
         **_director_job_response_fields(j),
         **_generation_previews.fields(j),
+        **_live_audio_previews.fields(j),
         **_job_eta_response_fields(j),
     }
 
@@ -31939,6 +32455,34 @@ def get_generation_preview(job_id: str, revision: int, request: Request):
     if media is None:
         raise HTTPException(status_code=404, detail="Preview is no longer available")
     return preview_response(media, request.headers.get("range"), request.headers.get("if-none-match"))
+
+
+@api.get("/api/v1/jobs/{job_id}/preview-audio")
+def get_live_audio_preview(job_id: str, revision: int, start: int, end: int):
+    _agent_require_job_access(job_id)
+    job = _jobs.get(job_id)
+    if not job or job.get("status") != "running" or is_cancel_requested(job):
+        raise HTTPException(status_code=404, detail="Live audio is no longer available")
+    data = _live_audio_previews.read(job_id, revision, start, end)
+    if data is None:
+        raise HTTPException(status_code=404, detail="This live audio range is unavailable")
+    return Response(data, media_type="application/octet-stream", headers={
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+@api.post("/api/v1/jobs/{job_id}/keep-audio-preview")
+def keep_live_audio_take(job_id: str):
+    _agent_require_job_access(job_id)
+    job = _jobs.get(job_id)
+    state = _active_gen_states.get(job_id)
+    if not job or (job.get("params") or {}).get("model_type") != _ACE_MUSIC_MODEL:
+        raise HTTPException(status_code=404, detail="Music job not found")
+    if not state or not _live_audio_previews.fields(job)["audio_preview"]:
+        raise HTTPException(status_code=409, detail="There is no unfinished audio ready to save")
+    state["keep_audio_take"] = True
+    return {"status": "saving"}
 
 
 @api.get("/api/v1/jobs/{job_id}/enhancement")
@@ -32258,6 +32802,7 @@ def list_jobs():
                 "created_at": j.get("created_at", 0),
                 **_director_job_response_fields(j),
                 **_generation_previews.fields(j),
+                **_live_audio_previews.fields(j),
                 **_job_eta_response_fields(j),
                 # Lets a refreshed browser restore the exact H3 prompts that
                 # are already driving an in-flight sliding-window job. This is
@@ -33655,6 +34200,9 @@ def _run_editor_export(job_id: str) -> bool:
                     return False
 
                 if spatial_upsampling:
+                    if not str(spatial_upsampling).startswith("lanczos"):
+                        from services.ace_music_flash_runtime import release_ace_music_flash
+                        release_ace_music_flash()
                     upscale_end = 92 if film_grain_intensity > 0 else 99
 
                     def _upscale_progress(phase, current_step=None, total_steps=None):

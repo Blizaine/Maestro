@@ -119,7 +119,8 @@ class MossEditCatalogTests(unittest.TestCase):
     def test_partial_install_is_not_reported_ready(self):
         tree = ast.parse((ROOT / "app/launch.py").read_text(encoding="utf-8"))
         node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_check_model_downloaded")
-        namespace = {"wgp": None, "os": __import__("os"), "_model_weight_groups": lambda _: [["transformer"]], "_variant_group_downloaded": lambda *a, **k: True}
+        namespace = {"wgp": None, "os": __import__("os"), "_ACE_MUSIC_MODEL": "ace_music_v1_flash",
+                     "_model_weight_groups": lambda _: [["transformer"]], "_variant_group_downloaded": lambda *a, **k: True}
         exec(compile(ast.Module(body=[node], type_ignores=[]), "<readiness>", "exec"), namespace)
         md = family_handler.query_model_def("moss_image", {"moss_edit": True})
         # Every main weight and bundled adapter exists; only companion files
@@ -145,7 +146,8 @@ class MossEditCatalogTests(unittest.TestCase):
     def test_hq_without_any_vision_companion_is_not_reported_downloaded(self):
         tree = ast.parse((ROOT / "app/launch.py").read_text(encoding="utf-8"))
         node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_check_model_downloaded")
-        namespace = {"wgp": None, "os": os, "_model_weight_groups": lambda _: [["transformer"]],
+        namespace = {"wgp": None, "os": os, "_ACE_MUSIC_MODEL": "ace_music_v1_flash",
+                     "_model_weight_groups": lambda _: [["transformer"]],
                      "_variant_group_downloaded": lambda *a, **k: True}
         exec(compile(ast.Module(body=[node], type_ignores=[]), "<readiness>", "exec"), namespace)
         md = family_handler.query_model_def("moss_image", catalog("moss_image_edit_hq")["model"])

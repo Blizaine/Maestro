@@ -290,18 +290,20 @@ function _adaptiveEtaJobFields(status: api.ApiJobStatus): Partial<GenerationJob>
 
 function _previewJobFields(status: api.ApiJobStatus): Partial<GenerationJob> {
   if (status.status === 'completed' || status.status === 'failed' || status.status === 'cancelled') {
-    return { preview: null, previewNotice: null }
+    return { preview: null, previewNotice: null, audioPreview: null }
   }
+  const audio = status.audio_preview !== undefined ? { audioPreview: status.audio_preview } : {}
   if (status.preview !== undefined) {
     return {
       preview: status.preview,
       previewNotice: status.preview_notice ?? null,
+      ...audio,
     }
   }
-  if (status.preview_notice !== undefined) return { previewNotice: status.preview_notice }
+  if (status.preview_notice !== undefined) return { previewNotice: status.preview_notice, ...audio }
   // An older backend omits preview fields. Keep any current preview while
   // it is running, and let terminal state clear it even without the field.
-  return {}
+  return audio
 }
 
 function _directorJobFields(status: api.ApiJobStatus): Partial<GenerationJob> {
@@ -1316,7 +1318,7 @@ const audioSubFamilies: ModelFamily[] = [
 // them. Keep the explicit set for one-off ids that don't share a
 // prefix with their line.
 const musicModelTypes = new Set<string>([])
-const musicModelPrefixes = ['ace_step', 'heartmula', 'minimax_music3', 'yue2']
+const musicModelPrefixes = ['ace_step', 'ace_music_v1_flash', 'heartmula', 'minimax_music3', 'yue2']
 
 function isMusicModelType(modelType: string): boolean {
   if (musicModelTypes.has(modelType)) return true
@@ -1345,6 +1347,7 @@ const DEFAULT_ENABLED_MODELS = new Set([
   'flux3_klein',
   'h3_image',
   'ideogram46_dev_fp8',
+  'ideogram46_dev_int8',
   'moss_image_sft',
   'moss_image_edit',
   'moss_image_edit_hq',
@@ -1396,6 +1399,7 @@ const DEFAULT_ENABLED_MODELS = new Set([
   'ace_step_v1_5_xl_sft',
   'ace_step_v1_5_xl_sft_lm_4b',
   'minimax_music3',
+  'ace_music_v1_flash',
   'yue2',
   // Audio — SFX
   'mmaudio_v2',
@@ -1410,7 +1414,7 @@ const DEFAULT_ENABLED_MODELS = new Set([
  * a user who then disables them stays disabled forever. (This is
  * deliberately narrower than auto-enabling every unknown model — only
  * the curated list's own additions are pushed.) */
-const DEFAULTS_VERSION = 29
+const DEFAULTS_VERSION = 31
 const DEFAULTS_ADDED_IN: Record<number, string[]> = {
   // v1.2.0: the ACE-Step XL SFT pair; LM_4B becomes the music default.
   2: ['ace_step_v1_5_xl_sft', 'ace_step_v1_5_xl_sft_lm_4b'],
@@ -1462,6 +1466,8 @@ const DEFAULTS_ADDED_IN: Record<number, string[]> = {
   27: ['viggle_remake_swap', 'viggle_remake_edit'],
   28: ['h3_image'],
   29: ['ideogram46_dev_fp8'],
+  30: ['ideogram46_dev_int8'],
+  31: ['ace_music_v1_flash'],
 }
 const SCOPED_DEFAULTS_ADDED_IN: Record<number, Partial<Record<ModelVisibilityScope, readonly string[]>>> = {
   26: {
@@ -2566,6 +2572,7 @@ interface AppState {
    *  the sidebar loading spinner. Falls back to a default like
    *  "Analyzing audio..." in the UI when null. */
   directorLoadingMessage: string | null
+  directorAudioPreview: import('../types').LiveAudioPreview | null
   directorError: string | null
   directorReferenceImage: File | null
   directorReferenceImagePath: string | null
@@ -11392,6 +11399,9 @@ export const useStore = create<AppState>((set, get) => ({
       const rememberedSteps = _rememberedModelSteps(activeState, modelType, options)
       if (rememberedSteps != null) paramUpdates.num_inference_steps = rememberedSteps
       const modelCustomSettings = _kreaCustomSettingsForModel(activeState.params.custom_settings, modelType, activeState.kreaIdentitySettingsPerModel)
+      if (!options.minimax_h3_reference_compression && modelCustomSettings) {
+        delete modelCustomSettings.h3_reference_compression
+      }
       paramUpdates.custom_settings = modelCustomSettings
       if (options.default_guidance_scale != null) {
         paramUpdates.guidance_scale = options.default_guidance_scale
@@ -12411,6 +12421,7 @@ export const useStore = create<AppState>((set, get) => ({
   directorSceneDescription: '',
   directorLoading: false,
   directorLoadingMessage: null,
+  directorAudioPreview: null,
   directorError: null,
   directorReferenceImage: null,
   directorReferenceImagePath: null,
@@ -13046,6 +13057,7 @@ export const useStore = create<AppState>((set, get) => ({
       directorTrackGenerating: true,
       directorError: null,
       directorLoading: true,
+      directorAudioPreview: null,
       directorLoadingMessage: (!style || !lyrics) && description
         ? 'Writing song…'
         : 'Preparing music generation…',
@@ -13056,9 +13068,11 @@ export const useStore = create<AppState>((set, get) => ({
       : `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`
     const musicProgressId = `music_${randomPart.slice(0, 32)}`
     let musicProgressPoll: ReturnType<typeof setInterval> | null = null
+    let musicProgressActive = true
     const pollMusicProgress = async () => {
       try {
         const status = await api.fetchJobStatus(musicProgressId)
+        if (!musicProgressActive || !get().directorTrackGenerating) return
         const phase = (status.phase || status.message || '').trim()
         if (status.status === 'queued') {
           set({ directorLoadingMessage: 'Music generation queued…' })
@@ -13071,7 +13085,10 @@ export const useStore = create<AppState>((set, get) => ({
           const counter = status.total_steps > 0
             ? ` · ${status.step}/${status.total_steps} (${percent}%)`
             : status.progress > 0 ? ` · ${percent}%` : ''
-          set({ directorLoadingMessage: `${phase || 'Generating music…'}${counter}` })
+          set({
+            directorLoadingMessage: `${phase || 'Generating music…'}${counter}`,
+            directorAudioPreview: status.audio_preview ?? null,
+          })
         }
       } catch {
         // The render job is registered after optional LLM song writing. A
@@ -13106,6 +13123,7 @@ export const useStore = create<AppState>((set, get) => ({
         directorSongStyle: r.style || style,
         directorSongLyrics: instrumental ? '[Instrumental]' : (r.lyrics || lyrics),
         directorTrackGenerating: false,
+        directorAudioPreview: null,
       })
       // Pre-fill the scene description from the song brief so the visual
       // planner has context. The 'style' step shows it (editable); Auto mode
@@ -13149,7 +13167,9 @@ export const useStore = create<AppState>((set, get) => ({
         directorStep: 'upload',
       })
     } finally {
+      musicProgressActive = false
       if (musicProgressPoll !== null) clearInterval(musicProgressPoll)
+      set({ directorAudioPreview: null })
     }
   },
 
@@ -15364,9 +15384,13 @@ export const useStore = create<AppState>((set, get) => ({
         .filter(key => restoredCustomSettings[key] === true)
         .map(key => [key, true]),
     )
-    newParams.custom_settings = Object.keys(
-      restoredH3LongSequenceSettings,
-    ).length > 0 ? restoredH3LongSequenceSettings : undefined
+    const restoredH3Settings = {
+      ...restoredH3LongSequenceSettings,
+      ...(restoredModelOptions?.minimax_h3_reference_compression && restoredCustomSettings.h3_reference_compression === 'on'
+        ? { h3_reference_compression: 'on' }
+        : {}),
+    }
+    newParams.custom_settings = Object.keys(restoredH3Settings).length > 0 ? restoredH3Settings : undefined
     if (isKreaIdentityEdit(modelType)) {
       // Older outputs used the neutral defaults. Their recipe must not borrow
       // a newer preference that would silently change a reroll.

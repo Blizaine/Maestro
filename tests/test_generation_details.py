@@ -13,6 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 from services.generation_details import is_terminal_studio_failure, public_generation_details
+from services.generation_preview import LiveAudioPreviewCache
 from services.job_lifecycle import snapshot_job
 from services.studio_enhancement import StudioJobArchive
 
@@ -131,7 +132,8 @@ class GenerationDetailsTests(unittest.TestCase):
                      "public_enhancement": lambda record, **_kwargs: record,
                      "_director_job_response_fields": lambda _job: {},
                      "_job_eta_response_fields": lambda _job: {},
-                     "_generation_previews": SimpleNamespace(fields=lambda _job: {})}
+                     "_generation_previews": SimpleNamespace(fields=lambda _job: {}),
+                     "_live_audio_previews": LiveAudioPreviewCache()}
         tree = ast.parse((ROOT / "app/launch.py").read_text(encoding="utf-8"))
         for name in ("get_status", "list_jobs"):
             function = deepcopy(next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name))

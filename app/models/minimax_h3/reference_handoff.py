@@ -359,7 +359,11 @@ def _speaker_diagnostics(
         }
         dialogue_bindings.append(dialogue_row)
 
-        group_key = (speaker_id, subject, clean_owner)
+        group_key = (
+            speaker_id,
+            subject,
+            "" if subject is not None else (clean_owner or "").casefold(),
+        )
         speaker_bindings.setdefault(group_key, {
             "local_speaker": f"S{speaker_id}" if speaker_id is not None else None,
             "subject": f"Subject {subject}" if subject is not None else None,

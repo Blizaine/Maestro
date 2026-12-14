@@ -2,6 +2,8 @@
 
 A one-click local AI **creative studio, director, and video editor** for creators. Maestro combines a modern interface with powerful image, video, and audio generation, an LLM-directed production workflow, and a non-destructive multi-track editor. Optimized for LTX-2.5, MiniMax H3, and the latest local creative models and LoRAs.
 
+**Local installation requires Windows or Linux with an NVIDIA GPU.** On a Mac, [connect to Maestro remotely](docs/TAILSCALE_REMOTE_ACCESS.md) from your browser or [use an MCP agent](docs/Agent-Access.md).
+
 ![Maestro Studio in References mode with the media gallery](docs/images/maestro-studio.jpg)
 
 [Features](#what-it-does) · [Install](#install) · [Updates](#updates) · [Guides](docs/README.md) · [Full update history](docs/UPDATE_HISTORY.md)
@@ -36,6 +38,25 @@ The version you are running is shown next to the Maestro title in the UI. To upd
 Runtime upgrades are explicit menu actions. A missing performance-runtime marker
 does not automatically run Update when you open the launcher. If offered,
 **Start with Compatibility Runtime** keeps the existing runtime available.
+
+### v4.6.0 (2026-12-14)
+
+- **Listen while you create.** Generate vocals or instrumentals locally with
+  ACE Music V1 Flash in Studio or Director. Preview the track as it renders,
+  save a partial take in Studio and start the next song with ACE still loaded.
+  MCP agents can write and submit songs too. ACE is experimental and
+  requires Windows x64 with an NVIDIA GPU.
+- **Ideogram 4.6 Dev INT8** adds an experimental 12-step option for image
+  generation, multi-reference edits and masked changes.
+- **H3 Full References** gains optional CodecOPSD compression for visual
+  references. Frames now keeps URL buttons inside equal-sized input tiles.
+- **Qwen4** uses the updated WanGP runtime for long prompts and follow-up turns.
+- **Storage** shows how much space deleting a model would free and warns you
+  if other installed models need the same files.
+- **Director and H3** improve music-video timing, speaker attribution and
+  prompt enhancement for imported checkpoints.
+
+[Full v4.6.0 release notes](docs/RELEASE_NOTES_V4.6.0.md) · [Detailed changes](CHANGELOG.md#460--2026-12-14)
 
 ### v4.5.1 (2026-12-09)
 
@@ -324,7 +345,7 @@ the workload and hardware. The 8-GB laptop results cover selected workflows with
 
 The first video is always the slow one: install is ~10–20 min, then the first generation on each model downloads its weights (the default video model is ~18 GB). After that, weights are cached and only generation time applies. Maestro's auto-tune sizes the settings to your card on first launch so you don't have to.
 
-> ⚠ **AMD GPUs and macOS are not currently supported.** The pipeline depends on CUDA and several NVIDIA-only kernels. MacOS support is in development.  
+> ⚠ **Maestro v4.6.0 does not support local installation on macOS or generation on AMD GPUs.** Its generation pipeline requires NVIDIA CUDA.
 
 > ⚠ **Model downloads are large.** A typical install pulls **50–100 GB** of model weights on first launch. The full collection can exceed **300 GB**. Make sure you have headroom on the drive where Pinokio is installed. However, only models requested during generation will be downloaded. 
 
@@ -500,12 +521,16 @@ build and redacted CodeIntegrity event in your report.
 [Pinokio support](https://github.com/pinokiocomputer/pinokio/issues) ·
 [Maestro issue #264](https://github.com/Blizaine/Maestro/issues/264)
 
-### Windows blocks Python before startup
+### Windows blocks Python or a native library before startup
 
 If Windows reports that `python.exe` was blocked by a **Device Guard policy**
 or an **Application Control policy**, Windows has prevented the Python runtime
 from starting. Maestro's current uv-managed runtime has not been validated with
-Smart App Control enforcement enabled; see [issue #164](https://github.com/Blizaine/Maestro/issues/164).
+Smart App Control enforcement enabled. The same policy can block a native
+module such as `soxr_ext.cp311-win_amd64.pyd` or `_sqlite3.pyd` after Python
+starts, including in the Sol environment. See [issue #164](https://github.com/Blizaine/Maestro/issues/164).
+Check the CodeIntegrity log above for a block at the time of the failed launch.
+A missing DLL message alone does not confirm a policy block.
 
 Keep your existing installation and Smart App Control setting while this is
 investigated. Reset recreates a managed Python environment and does not establish

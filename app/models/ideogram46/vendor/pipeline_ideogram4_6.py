@@ -916,10 +916,23 @@ class Ideogram4_6Pipeline:
     num_image_tokens = inputs["num_image_tokens"]
     grid_h, grid_w = inputs["grid_h"], inputs["grid_w"]
     cond_len = inputs["cond_len"]
-    latent_dim = self.conditional_transformer.config.in_channels
+    transformer_config = self.conditional_transformer.config
+    latent_dim = transformer_config.in_channels
+    # A single prompt has no conditioning padding. The INT8 runtime can use
+    # full attention directly, avoiding a quadratic all-true mask at 4K.
+    full_attention = batch_size == 1 and getattr(transformer_config, "split_qkv", False)
+    segment_ids = None if full_attention else inputs["segment_ids"]
 
+    # Text tokens lead an unpadded sample. The language model can skip image
+    # and reference slots because they do not contribute to text conditioning.
+    text_slice = slice(None)
+    if full_attention:
+      text_length = int((inputs["indicator"][0] == LLM_TOKEN_INDICATOR).sum().item())
+      text_slice = slice(text_length)
     llm_features = self._encode_text(
-      inputs["token_ids"], inputs["text_position_ids"], inputs["indicator"]
+      inputs["token_ids"][:, text_slice],
+      inputs["text_position_ids"][:, text_slice],
+      inputs["indicator"][:, text_slice],
     )
     if llm_features is None or self._interrupt:
       return None
@@ -960,7 +973,7 @@ class Ideogram4_6Pipeline:
         ref_latents=inputs["ref_latents"],
         t=t,
         position_ids=inputs["position_ids"],
-        segment_ids=inputs["segment_ids"],
+        segment_ids=segment_ids,
         indicator=inputs["indicator"],
       )
       v = out[:, cond_len:]

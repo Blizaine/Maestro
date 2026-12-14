@@ -3,10 +3,11 @@ import { X, HardDrive, Loader2, Trash2, RefreshCw, Copy, Boxes, FolderOpen, Film
 import { useStore } from '../../stores/useStore'
 import {
   fetchStorageUsage, fetchStorageDuplicates, reclaimDuplicate, removeLinkedDuplicate,
-  deleteModel, deleteLoraFile, deleteWorkspace as apiDeleteWorkspace,
+  fetchModelDeletePreview, deleteModel, deleteLoraFile, deleteWorkspace as apiDeleteWorkspace,
   type StorageUsage, type StorageDuplicate,
 } from '../../api/client'
 import { formatBytes } from '../../lib/format'
+import { modelDeleteConfirmationMessage } from '../../lib/modelDelete'
 
 /** Full-screen storage manager: usage analytics backfilled from every
  *  generation sidecar, plus a linked-install duplicate finder. Every row
@@ -71,6 +72,35 @@ export function StorageDashboard() {
       setBusyKey(null)
     }
   }, [confirmKey])
+
+  const deleteModelWithReview = async (key: string, modelType: string) => {
+    setBusyKey(key)
+    setError(null)
+    try {
+      const preview = await fetchModelDeletePreview(modelType)
+      if (!preview.can_delete) {
+        const blocked = preview.blocked_files.map(file => `${file.path}: ${file.reason}`).join('\n')
+        throw new Error(blocked || 'The model files are unsafe to delete.')
+      }
+      if (preview.deletable_bytes <= 0) {
+        throw new Error('No local model files can be deleted from this installation.')
+      }
+      if (!window.confirm(modelDeleteConfirmationMessage(preview))) return
+      const result = await deleteModel(modelType, {
+        preview_token: preview.preview_token,
+        acknowledge_shared: true,
+        expected_affected_models: preview.affected_models.map(model => model.model_type),
+      })
+      await loadUsage()
+      if (result.errors?.length) {
+        throw new Error(`Partially deleted ${result.deleted.length} file(s). ${result.errors.join('; ')}`)
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusyKey(null)
+    }
+  }
 
   if (!open) return null
 
@@ -207,13 +237,20 @@ export function StorageDashboard() {
                   <span className={`shrink-0 ${m.use_count === 0 ? 'text-indicator-warning' : 'text-text-muted'}`}>
                     {m.use_count === 0 ? 'never used' : `${m.use_count} uses, last ${fmtWhen(m.last_used)}`}
                   </span>
-                  <span className="text-text-secondary tabular-nums shrink-0" title={m.primary_bytes < m.size_bytes ? `${formatBytes(m.primary_bytes)} deletable here; the rest lives in linked installs or belongs to a base model` : undefined}>
+                  <span className="text-text-secondary tabular-nums shrink-0" title={m.deletion_scope || (m.primary_bytes < m.size_bytes ? `${formatBytes(m.primary_bytes)} deletable here; the rest lives in linked installs or belongs to a base model` : undefined)}>
                     {formatBytes(m.size_bytes)}
                   </span>
-                  {m.primary_bytes > 0 ? rowBtn(`model:${m.model_type}`, 'Delete', async () => {
-                    await deleteModel(m.model_type)
-                    loadUsage()
-                  }) : m.alias_of ? (
+                  {m.primary_bytes > 0 ? (
+                    <button
+                      onClick={() => deleteModelWithReview(`model:${m.model_type}`, m.model_type)}
+                      disabled={busyKey === `model:${m.model_type}`}
+                      title={`Review affected models and space before deleting ${m.name}`}
+                      className="flex items-center gap-1 px-1.5 py-0.5 text-[10px] rounded border border-border text-text-muted hover:text-red-400 hover:border-red-500/40 transition-colors shrink-0 disabled:opacity-50"
+                    >
+                      {busyKey === `model:${m.model_type}` ? <Loader2 size={9} className="animate-spin" /> : <Trash2 size={9} />}
+                      Delete
+                    </button>
+                  ) : m.alias_of ? (
                     <span
                       className="text-[9px] px-1.5 py-0.5 rounded bg-bg-tertiary text-text-muted shrink-0"
                       title={`This entry runs on ${m.alias_of}'s weights — delete that row to free the space. Its own extras (like a bundled accelerator LoRA) are tiny.`}

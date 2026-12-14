@@ -78,3 +78,13 @@ The upstream modifications in app/models/minimax_h3/dwd.py and
 app/models/minimax_h3/sol_decoder.py come from DeepBeepMeep/WanGP revision
 994642c87b02ef0abbdc1bc73dd14f6b5e4497e8. The matching WanGP Community
 License 2.0 is included at app/models/minimax_h3/LICENSE-WanGP-Community-2.0.txt.
+
+WanGP 21.10 reference compression
+---------------------------------
+
+The codec pruning code in app/shared/codec_pruning comes from
+DeepBeepMeep/WanGP revision 9dd430f6196ea11a05938323273555d2e48d5d2a.
+Its upstream notices and WanGP Community License 2.0 terms are retained.
+The license is included at app/models/minimax_h3/LICENSE-WanGP-Community-2.0.txt.
+The optional CodecOPSD weights are distributed separately under the
+MiniMax H3 Community License Agreement.

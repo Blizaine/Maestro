@@ -2,13 +2,14 @@ import { outputIdentity } from '../../lib/galleryIdentity'
 import { isDirectorRenderChild } from '../../lib/directorJobs'
 import { useRef, useCallback, useState, useEffect, useLayoutEffect, useMemo, type JSX } from 'react'
 import { flushSync } from 'react-dom'
-import { Film, Play, Square, FolderOpen, Plus, Check, Loader2, X, BookMarked, Upload, Trash2, ChevronDown, ChevronUp, Maximize2, PanelRightOpen, PanelRightClose } from 'lucide-react'
+import { AudioLines, Film, Play, Square, FolderOpen, Plus, Check, Loader2, X, BookMarked, Upload, Trash2, ChevronDown, ChevronUp, Maximize2, PanelRightOpen, PanelRightClose } from 'lucide-react'
 import { TabFilter } from './TabFilter'
 import { ThumbnailGallery } from './ThumbnailGallery'
 import { MediaFeedItem } from './MediaFeedItem'
 import { ImageEditWorkspace } from './ImageEditWorkspace'
 import { GalleryViewer, type GalleryImageChoice } from './GalleryViewer'
 import { GenerationPreview } from './GenerationPreview'
+import { AudioGenerationPreview } from './AudioGenerationPreview'
 import { JobSettingsDetails } from './JobSettingsDetails'
 import { GlobalQueuePopover } from '../GlobalQueuePopover'
 import { ComfyUIWorkflowDialogHost } from '../Sidebar/ComfyUIWorkflowDialog'
@@ -301,6 +302,8 @@ export function JobPlaceholder({ job, onStop, onDismiss }: { job: GenerationJob;
   const phase = stripTimeSuffix(job.phase || job.message)
   const isFailed = job.status === 'failed' || job.status === 'cancelled'
   const preview = isFailed ? null : job.preview ?? null
+  const liveMusic = !!job.audioPreview || job.generationDetails?.params.model_type === 'ace_music_v1_flash'
+  const PlaceholderIcon = liveMusic ? AudioLines : Film
   const [previewPausedByUser, setPreviewPausedByUser] = useState(false)
   const [previewInfoVisible, setPreviewInfoVisible] = useState(true)
   const isPromptPlanning = job.kind === 'prompt_enhancement'
@@ -319,7 +322,7 @@ export function JobPlaceholder({ job, onStop, onDismiss }: { job: GenerationJob;
     <div data-generation-job-id={job.id} className={`rounded-xl border overflow-hidden ${
       isFailed ? 'border-red-500/30 bg-bg-tertiary' : 'border-accent-blue/30 bg-bg-tertiary'
     }`}>
-      <div className="w-full aspect-video flex items-center justify-center relative">
+      <div className={`w-full flex items-center justify-center relative ${liveMusic ? 'min-h-36 py-4' : 'aspect-video'}`}>
         {preview && <GenerationPreview
           preview={preview}
           infoVisible={previewInfoVisible}
@@ -340,7 +343,7 @@ export function JobPlaceholder({ job, onStop, onDismiss }: { job: GenerationJob;
         <div hidden={!!preview && !previewInfoVisible} className={`flex flex-col items-center gap-3 w-full max-w-md px-4 text-text-muted ${preview
           ? 'pointer-events-none absolute inset-x-0 bottom-0 z-10 max-w-none bg-gradient-to-t from-black/95 via-black/75 to-transparent px-3 pb-2 pt-9 text-white'
           : ''} ${preview && !previewInfoVisible ? 'hidden' : ''}`}>
-          {!preview && <Film size={40} className={isFailed ? 'text-red-400' : 'animate-pulse'} />}
+          {!preview && <PlaceholderIcon size={liveMusic ? 27 : 40} className={isFailed ? 'text-red-400' : 'animate-pulse'} />}
 
           <div className="text-center w-full">
             <p className={`text-sm font-medium ${isFailed ? 'text-red-400' : preview ? 'text-white' : 'text-text-secondary'}`}>
@@ -421,6 +424,11 @@ export function JobPlaceholder({ job, onStop, onDismiss }: { job: GenerationJob;
         </div>
       </div>
 
+      {job.audioPreview && !isFailed && (
+        <div className="px-3 pb-2">
+          <AudioGenerationPreview preview={job.audioPreview} jobId={job.id} />
+        </div>
+      )}
       <H3PromptDisclosure job={job} />
 
       {/* Bottom bar */}

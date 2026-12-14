@@ -4,11 +4,13 @@ import { Music } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
 import { DurationPresetControl } from './DurationPresetControl'
 import { formatDuration } from '../../lib/durationPlanning'
+import { AceMusicTerms } from '../shared/AceMusicTerms'
 
 const DIRECTOR_MUSIC_MODEL_ORDER = [
   'ace_step_v1_5_xl_sft_lm_4b',
   'minimax_music3',
   'yue2',
+  'ace_music_v1_flash',
 ]
 
 // Director Music Video — "Generate a track" up-front options. The description
@@ -39,7 +41,9 @@ export function DirectorSongSetup() {
   const selectedModel = musicModels.find(model => model.model_type === effectiveModel)
   const isMusic3 = selectedModel?.architecture === 'minimax_music3'
   const isYue2 = selectedModel?.architecture === 'yue2'
-  const maximumDuration = isYue2 ? 600 : isMusic3 ? 300 : 360
+  const isAceMusicV1Flash = selectedModel?.model_type === 'ace_music_v1_flash'
+    || selectedModel?.architecture === 'ace_music_v1_flash'
+  const maximumDuration = isYue2 || isAceMusicV1Flash ? 600 : isMusic3 ? 300 : 360
 
   useEffect(() => {
     if (effectiveModel && effectiveModel !== musicModel) {
@@ -77,7 +81,11 @@ export function DirectorSongSetup() {
           <>
             <select
               value={effectiveModel}
-              onChange={e => setMusicModel(e.target.value)}
+              onChange={e => {
+                const modelType = e.target.value
+                setMusicModel(modelType)
+                if (modelType === 'ace_music_v1_flash') setDuration(60)
+              }}
               className="w-full bg-bg-tertiary border border-border rounded-lg px-3 py-2 text-xs text-text-primary focus:outline-none focus:border-accent-blue"
             >
               {musicModels.map(model => (
@@ -98,6 +106,8 @@ export function DirectorSongSetup() {
         )}
       </div>
 
+      {isAceMusicV1Flash && <AceMusicTerms />}
+
       <DurationPresetControl
         label={isYue2 ? 'Maximum song length' : 'Song length'}
         value={duration}
@@ -107,7 +117,9 @@ export function DirectorSongSetup() {
         showSingleWindow={false}
         quantizeToWindows={false}
         durationIsMaximum={isYue2}
-        modelLimitLabel={isYue2 ? 'The song can finish earlier. The resulting recording determines the video length.' : `${isMusic3 ? 'MiniMax-Music3' : 'ACE-Step'} can generate up to ${formatDuration(maximumDuration)} per song.`}
+        modelLimitLabel={isYue2
+          ? 'The song can finish earlier. The resulting recording determines the video length.'
+          : `${isAceMusicV1Flash ? 'ACE Music V1 Flash' : isMusic3 ? 'MiniMax-Music3' : 'ACE-Step'} can generate up to ${formatDuration(maximumDuration)} per song.`}
       />
 
       <p className="text-[10px] text-text-muted leading-snug">

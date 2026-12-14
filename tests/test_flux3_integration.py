@@ -179,6 +179,7 @@ class Flux3IntegrationTests(unittest.TestCase):
         existing = set(model["required_model_assets"])
         text_encoder_variants = model["required_model_asset_groups"][0]
         ready = production_function("app/launch.py", "_check_model_downloaded", {
+            "_ACE_MUSIC_MODEL": "ace_music_v1_flash",
             "_model_weight_groups": lambda _: [model["URLs"]],
             "_variant_group_downloaded": lambda *a, **kw: True,
             "os": os,

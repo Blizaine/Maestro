@@ -64,6 +64,33 @@ def test_install_and_both_update_paths_install_pinned_cpu_requirements():
     assert "torch" not in requirements.lower()
 
 
+@pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
+def test_helper_finds_only_complete_local_pterm_packages(tmp_path, platform):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is not on PATH in this test environment")
+    npm = tmp_path / "bin" / "npm"
+    native = npm / "node_modules" / "pterm"
+    unix = npm / "lib" / "node_modules" / "pterm"
+    preferred, fallback = (native, unix) if platform == "win32" else (unix, native)
+    for folder in (preferred, fallback):
+        folder.mkdir(parents=True)
+        (folder / "endpoint.js").touch()
+
+    def find():
+        return subprocess.run([
+            node, "-e", "const {findPtermPackage} = require('./scripts/pinokio/agent_access_rpc');"
+            "console.log(findPtermPackage(process.argv[1], process.argv[2]));",
+            str(tmp_path), platform,
+        ], cwd=_ROOT, capture_output=True, text=True, timeout=10)
+
+    assert find().returncode != 0
+    (fallback / "rpc.js").touch()
+    assert find().stdout.strip() == str(fallback)
+    (preferred / "rpc.js").touch()
+    assert find().stdout.strip() == str(preferred)
+
+
 def test_helper_uses_fixed_local_pterm_rpc_without_cli_exit_hooks():
     helper = _read("scripts/pinokio/agent_access_rpc.js")
     lifecycle = _read("app/services/agent_access/lifecycle.py")

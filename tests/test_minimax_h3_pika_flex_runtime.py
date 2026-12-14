@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from functools import wraps
 import math
 from pathlib import Path
 import sys
@@ -26,6 +27,7 @@ class PikaFlexRuntimeTests(unittest.TestCase):
             raise unittest.SkipTest("Pika H3 Flex runtime tests require PyTorch") from error
 
         cls.torch = torch
+        from models.minimax_h3.reference_compression import validate_h3_reference_compression_request
         from models.minimax_h3.pi_h3 import (
             pi_h3_adapter_steps,
             pi_h3_dwd_adapter_steps,
@@ -34,6 +36,7 @@ class PikaFlexRuntimeTests(unittest.TestCase):
         main_path = APP / "models" / "minimax_h3" / "minimax_h3_main.py"
         tree = ast.parse(main_path.read_text(encoding="utf-8"))
         names = {
+            "_release_reference_adapter_after_generate",
             "_h3_video_scheduler_step",
             "_pika_flex_generated_audio_local_indices",
             "_pika_flex_update_generated_audio_rows",
@@ -50,13 +53,15 @@ class PikaFlexRuntimeTests(unittest.TestCase):
                     item.name: item
                     for item in node.body
                     if isinstance(item, ast.FunctionDef)
-                    and item.name in {"validate_loras", "generate"}
+                    and item.name in {"validate_loras", "generate", "_release_h3_reference_lora"}
                 }
 
         runtime_namespace = {
             "__name__": "models.minimax_h3.pika_flex_runtime_test",
             "__package__": "models.minimax_h3",
             "torch": torch,
+            "wraps": wraps,
+            "validate_h3_reference_compression_request": validate_h3_reference_compression_request,
             "MINIMAX_H3_FPS": 24,
             "MINIMAX_H3_AUDIO_CHANNELS": 2,
             "pi_h3_adapter_steps": pi_h3_adapter_steps,
@@ -72,6 +77,7 @@ class PikaFlexRuntimeTests(unittest.TestCase):
                 self._pdd_controller = None
 
             validate_loras = runtime_namespace["validate_loras"]
+            _release_h3_reference_lora = runtime_namespace["_release_h3_reference_lora"]
             generate = runtime_namespace["generate"]
 
         class CpuScheduler:
@@ -109,6 +115,7 @@ class PikaFlexRuntimeTests(unittest.TestCase):
 
     def _flex_model(self, *, reference=False):
         model = self.MiniMaxH3Model.__new__(self.MiniMaxH3Model)
+        model.transformer = SimpleNamespace(cache=None)
         model.pika_flex = True
         model.omni_reference = reference
         model.dwd_steps = None

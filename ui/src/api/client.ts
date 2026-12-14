@@ -111,6 +111,7 @@ export interface ApiJobStatus {
   /** Small job-specific preview; absent on older backends. */
   preview?: GenerationPreview | null
   preview_notice?: string | null
+  audio_preview?: import('../types').LiveAudioPreview | null
   /** Trusted LingBot scene outputs, exposed after its archive is validated. */
   reconstruction_report?: {
     preview_url: string
@@ -185,9 +186,63 @@ export async function reloadModels(): Promise<{ status: string; model_count: num
   return res.json()
 }
 
-export async function deleteModel(modelType: string): Promise<{ deleted: string[]; model_type: string }> {
-  const res = await fetch(`${BASE}/api/v1/models/${encodeURIComponent(modelType)}`, { method: 'DELETE' })
-  if (!res.ok) throw new Error('Failed to delete model')
+export interface ModelDeleteAffectedModel {
+  model_type: string
+  name: string
+  shared_bytes: number
+  files: string[]
+}
+
+export interface ModelDeletePreview {
+  model_type: string
+  name: string
+  files: { file_id?: string; filename: string; size_bytes: number }[]
+  deletable_bytes: number
+  skipped_linked: string[]
+  affected_models: ModelDeleteAffectedModel[]
+  delete_scope: string
+  preview_token: string
+  can_delete: boolean
+  blocked_files: { path: string; reason: string }[]
+}
+
+export interface ModelDeleteConfirmation {
+  preview_token: string
+  acknowledge_shared: true
+  expected_affected_models: string[]
+}
+
+export interface ModelDeleteResult {
+  deleted: string[]
+  model_type: string
+  freed_bytes?: number
+  skipped_linked?: string[]
+  /** Present with HTTP 207 when some files could not be removed. */
+  errors?: string[]
+}
+
+export async function fetchModelDeletePreview(modelType: string): Promise<ModelDeletePreview> {
+  const res = await fetch(`${BASE}/api/v1/models/${encodeURIComponent(modelType)}/delete-preview`)
+  if (!res.ok) {
+    const error = await res.json().catch(() => ({})) as { detail?: string; error?: string }
+    throw new Error(error.detail || error.error || `Failed to preview model deletion (${res.status})`)
+  }
+  return res.json()
+}
+
+export async function deleteModel(
+  modelType: string,
+  confirmation: ModelDeleteConfirmation,
+): Promise<ModelDeleteResult> {
+  const res = await fetch(`${BASE}/api/v1/models/${encodeURIComponent(modelType)}`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(confirmation),
+  })
+  if (!res.ok) {
+    const error = await res.json().catch(() => ({})) as { detail?: string; error?: string }
+    throw new Error(error.detail || error.error || `Failed to delete model (${res.status})`)
+  }
   return res.json()
 }
 
@@ -829,6 +884,14 @@ export async function exportEditorProject(
 export async function cancelJob(jobId: string): Promise<void> {
   const res = await fetch(`${BASE}/api/v1/cancel/${encodeURIComponent(jobId)}`, { method: 'POST' })
   if (!res.ok) throw new Error('Failed to cancel job')
+}
+
+export async function keepLiveAudioTake(jobId: string): Promise<void> {
+  const response = await fetch(`${BASE}/api/v1/jobs/${encodeURIComponent(jobId)}/keep-audio-preview`, { method: 'POST' })
+  if (!response.ok) {
+    const error = await response.json().catch(() => null)
+    throw new Error(error?.detail || 'Could not save the unfinished take.')
+  }
 }
 
 export async function dismissJob(jobId: string): Promise<void> {
@@ -3177,6 +3240,8 @@ export interface StorageUsageModel {
   size_bytes: number
   /** Bytes living in the primary (deletable) roots — what deleting frees. */
   primary_bytes: number
+  /** Optional explanation when Delete removes only a bounded subset. */
+  deletion_scope?: string | null
   /** Display name of the base model whose weights this entry aliases
    *  (finetunes with "URLs": "<base>") — deleting this row frees nothing. */
   alias_of?: string | null

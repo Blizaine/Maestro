@@ -41,7 +41,8 @@ def helpers(model_def, recommend="gguf_q2_k"):
     wanted = {"_download_model_files", "_recommended_minimax_h3_encoder"}
     tree = ast.parse((ROOT / "app/launch.py").read_text(encoding="utf-8"))
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
-    namespace = {"wgp": wgp, "_get_cached_hardware": lambda: hardware,
+    namespace = {"wgp": wgp, "_ACE_MUSIC_MODEL": "ace_music_v1_flash",
+                 "_get_cached_hardware": lambda: hardware,
                  "check_download_cancelled": lambda: None, "_check_model_downloaded": lambda _: True}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "launch_helpers", "exec"), namespace)
     return namespace["_download_model_files"], calls, selectors

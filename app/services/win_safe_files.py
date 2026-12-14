@@ -39,6 +39,7 @@ import os
 import sys
 import time
 import threading
+import uuid
 from typing import Optional
 
 from starlette.responses import FileResponse, Response, StreamingResponse
@@ -525,6 +526,73 @@ def safe_delete(path: str, *, retries: int = 3, retry_delay: float = 0.2) -> dic
         # success to the UI and try again later).
         print(f"[safe_delete] Failed: {os.path.basename(path)} (remove: {last_err}, rename: {rename_err})")
         return {"deleted": False, "reason": "locked"}
+
+
+def safe_replace(source: str, target: str, *, timeout: float = 30.0,
+                 retry_delay: float = 0.25, check_cancel=None) -> dict:
+    """Move ``source`` over ``target`` even while ``target`` is being read.
+
+    Windows refuses to replace a file that any process holds open, and that
+    includes readers which passed FILE_SHARE_DELETE, such as the gallery
+    streaming a freshly generated video to the browser. Those readers do
+    allow the open file to be renamed. So the old file is moved to a hidden
+    backup sibling first, the new file is moved into place, and the old
+    copy is deleted, or queued for deletion until its last reader closes.
+    Readers that did not pass share-delete (ffprobe, thumbnail decoders,
+    antivirus scans) block even the rename. Those holds are brief, so the
+    swap is retried until ``timeout``. If the new file cannot be moved in
+    after the old one was moved aside, the original is put back.
+
+    Returns ``{"replaced": True, "deferred_cleanup": bool}``. Raises the last
+    OSError on timeout. Check cancellation between attempts, never mid-swap.
+    """
+    source, target = os.fspath(source), os.fspath(target)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        if check_cancel:
+            check_cancel()
+        try:
+            os.replace(source, target)
+            return {"replaced": True, "deferred_cleanup": False}
+        except PermissionError as error:
+            if not _IS_WINDOWS:
+                raise
+            last_error: OSError = error
+
+        if os.path.isfile(target):
+            directory = os.path.dirname(target) or "."
+            # A failed restore or a crash between renames must never leave
+            # the only original eligible for the automatic .trash_* sweep.
+            trash = os.path.join(directory, f".maestro-backup-{uuid.uuid4().hex}")
+            try:
+                os.rename(target, trash)
+            except OSError as error:
+                last_error = error  # held without share-delete; retry below
+            else:
+                try:
+                    os.replace(source, target)
+                except OSError as error:
+                    last_error = error
+                    try:
+                        os.rename(trash, target)
+                    except OSError as restore_error:
+                        raise OSError(
+                            f"Could not move {os.path.basename(source)} into place and "
+                            f"could not restore the original from {trash}: {restore_error}"
+                        ) from error
+                else:
+                    try:
+                        os.remove(trash)
+                        return {"replaced": True, "deferred_cleanup": False}
+                    except OSError:
+                        with _DEFERRED_LOCK:
+                            _DEFERRED_DELETE_QUEUE.append((trash, time.time()))
+                        _ensure_deferred_thread()
+                        return {"replaced": True, "deferred_cleanup": True}
+
+        if time.monotonic() >= deadline:
+            raise last_error
+        time.sleep(retry_delay)
 
 
 def is_trash_name(name: str) -> bool:

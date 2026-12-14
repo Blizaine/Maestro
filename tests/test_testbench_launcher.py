@@ -163,6 +163,44 @@ require('./update.js')({gpu:'nvidia',gpu_target:'sm_89',gpu_driver:'610.88',plat
         ))
 
 
+    def test_update_reads_untranslated_git_output(self):
+        update = self.evaluate("""
+require('./update.js')({gpu:'nvidia',gpu_target:'sm_89',gpu_driver:'610.88',platform:'linux'})
+  .then(value => process.stdout.write(JSON.stringify(value)));
+""")
+        self.assertEqual(update["run"][0]["params"]["env"], {"LC_ALL": "C"})
+
+    def test_optional_kernel_failures_do_not_stop_install_or_update(self):
+        launchers = self.evaluate("""
+const kernel = {gpu:'nvidia',gpu_target:'sm_89',gpu_driver:'610.88',platform:'linux'};
+Promise.all(['./install.js', './update.js'].map(file => require(file)(kernel)))
+  .then(value => process.stdout.write(JSON.stringify(value)));
+""")
+        for launcher in launchers:
+            step = next(
+                step for step in launcher["run"]
+                if "python scripts/install_wgp_kernels.py" in step.get("params", {}).get("message", [])
+            )
+            self.assertEqual(step["params"]["on"], [
+                {"event": "/error:/i", "break": False},
+                {"event": "/errno/i", "break": False},
+            ])
+
+    def test_windows_policy_denials_stop_even_optional_installers(self):
+        launchers = self.evaluate("""
+const kernel = {gpu:'nvidia',gpu_target:'sm_89',gpu_driver:'610.88',platform:'win32'};
+Promise.all(['./install.js','./update.js','./torch.js','./sol_install.js'].map(file => require(file)(kernel)))
+  .then(value => process.stdout.write(JSON.stringify(value)));
+""")
+        for launcher in launchers:
+            steps = [step for step in launcher["run"]
+                     if step.get("method") == "shell.run" and step["params"].get("venv")]
+            self.assertTrue(steps)
+            for step in steps:
+                guard = step["params"]["on"][0]
+                self.assertTrue(guard["break"])
+                self.assertIn("smart app control", guard["event"])
+
     def test_legacy_update_retries_after_the_fix_was_already_pulled(self):
         result = self.evaluate("""
 const vm = require('node:vm');

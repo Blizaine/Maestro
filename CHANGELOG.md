@@ -3,6 +3,50 @@
 All notable changes to Maestro are documented here. The upstream WanGP
 pipeline's own history lives in [app/docs/CHANGELOG.md](app/docs/CHANGELOG.md).
 
+## [4.6.0] — 2026-12-14
+
+[Full v4.6.0 release notes](docs/RELEASE_NOTES_V4.6.0.md)
+
+### Storage and reliability
+
+- Preview the space a deletion will free and which other models would lose
+  required files. Shared checkpoints require explicit confirmation. Show ACE
+  Music weights in Storage and keep its runtime, settings and songs intact.
+- Repair out-of-range visual timing in Director music videos, respect
+  single-take requests and distinguish repeated story actions from early cuts.
+- Route imported H3 models by architecture in Studio, Director and MCP. Improve
+  speaker attribution and remote structured planning. Send actual images to
+  supported vision writers and explain when a text-only writer cannot use them.
+- Preserve FLUX.2 NVFP4 scales and HiDream O1 compile caches. Handle a gallery
+  reader holding the original video open during Media Flow finishing on Windows.
+- Refresh pinned Linux WGP checksums. Keep optional wheel failures from
+  interrupting the UI build. Improve Windows policy diagnostics and Agent
+  Access startup on Linux.
+
+### Music
+
+- Add experimental ACE Music V1 Flash for local vocals and instrumentals in
+  Studio and Director on Windows x64 with an NVIDIA GPU. Include first-use
+  setup and dedicated songwriting guides.
+- Stream playable audio during generation. Studio's Keep take saves the
+  portion already rendered.
+- Reuse a healthy ACE worker between songs. Release it on a GPU model switch
+  or manual unload and discard per-song scratch files after saving.
+- Give MCP agents ACE-specific authoring guidance and validate captions,
+  lyrics, instrumental requests and duration before submission.
+
+### Images, video and writing
+
+- Add experimental Ideogram 4.6 Dev INT8 for generation, multiple reference
+  images and masked edits. Preserve text conditioning with unpadded prompts
+  and reduce peak memory during large image decoding.
+- Add opt-in CodecOPSD compression to H3 Full References. Preserve audio
+  conditioning and restore compatible compression settings from saved clips.
+- Update the WanGP Qwen4 worker and CUDA-specific kernels for long-context
+  processing. Use a compatible execution path on older Triton builds.
+- Match the Soundtrack and Control video tiles to Start / end frame in
+  Frames. Keep each URL import button inside its tile on narrow screens.
+
 ## [4.5.1] — 2026-12-09
 
 Public Main and Dev release. [Full v4.5.1 release notes](docs/RELEASE_NOTES_V4.5.1.md)

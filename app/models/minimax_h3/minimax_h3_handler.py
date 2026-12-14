@@ -2613,6 +2613,10 @@ class family_handler:
             "skip_steps_multiplier_label": "First Block Cache Threshold",
             "runtime_custom_settings": list(
                 _H3_LONG_SEQUENCE_RUNTIME_SETTINGS
+            ) + (
+                ["h3_reference_compression"]
+                if base_model_type == _REF2VA_FULL_MODEL_TYPE
+                else []
             ),
             "resolutions": _RESOLUTIONS,
             "resolution_presets": _H3_RESOLUTION_PRESETS,
@@ -3565,6 +3569,9 @@ class family_handler:
         from .video_vae import video_vae_offload_models
 
         resolved_model_def = dict(model_def or {})
+        resolved_model_def["minimax_h3_selected_model_type"] = str(
+            model_type or base_model_type or ""
+        )
         if resolved_model_def.get("minimax_h3_ptd_refasymopd") is True:
             from models.minimax_h3.ptd import PTD_FOLDER, PTD_HEAD_FILE
 

@@ -4,6 +4,7 @@ const {
   needsCuda13DriverUpdate,
   solRuntimeProfile,
 } = require("./scripts/pinokio/launcher_profile")
+const { runtimeEvents } = require("./scripts/pinokio/windows_app_control")
 
 module.exports = async (kernel) => {
   if (!isSolCapable(kernel)) {
@@ -31,6 +32,7 @@ module.exports = async (kernel) => {
       method: "shell.run",
       params: {
         venv: runtime.env,
+        ...runtimeEvents(kernel),
         venv_python: runtime.python,
         path: "app",
         message: [
@@ -52,6 +54,7 @@ module.exports = async (kernel) => {
       method: "shell.run",
       params: {
         venv: runtime.env,
+        ...runtimeEvents(kernel),
         venv_python: runtime.python,
         path: "app",
         message: "python scripts/install_gguf_kernels.py",

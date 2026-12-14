@@ -11,6 +11,7 @@ from unittest.mock import Mock
 APP = Path(__file__).resolve().parents[1] / "app"
 sys.path.insert(0, str(APP))
 from services.agent_access.context import principal_context
+from models.TTS.ace_music_flash_handler import MODEL_TYPE as ACE_MUSIC_MODEL
 INCOMPLETE = (
     'Alex says, "Welcome." Sam replies, "Look at me!" '
     'Casey says in a frustrated voice "Thanks a lot. You son of a '
@@ -45,6 +46,7 @@ def load_routes():
         "_is_minimax_h3_identity", "_validate_h3_source_quote_boundaries",
         "llm_plan_h3_windows", "llm_plan_h3_sequence",
         "_prepare_generation_submission", "_pop_editor_submission",
+        "_require_ace_music_terms",
     }
     nodes = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)]
     for node in ast.parse(path.read_text(encoding="utf-8")).body:
@@ -54,11 +56,13 @@ def load_routes():
     namespace = {
         "HTTPException": HTTPError,
         "principal_context": principal_context,
+        "_ACE_MUSIC_MODEL": ACE_MUSIC_MODEL,
         "_stamp_live_generation_settings_version": Mock(),
         "wgp": SimpleNamespace(
             get_model_def=Mock(return_value={"architecture": "minimax_h3_ref2va"}),
             get_base_model_type=Mock(return_value="minimax_h3_ref2va"),
             apply_model_acceleration_profile=Mock(return_value={}),
+            server_config={},
         ),
     }
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(path), "exec"), namespace)

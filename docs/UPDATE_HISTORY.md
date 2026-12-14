@@ -4,6 +4,19 @@ Every public release announcement from Maestro's first public release onward, ne
 
 [Back to the README](../README.md#updates) · [Detailed changelog](../CHANGELOG.md)
 
+### v4.6.0 (2026-12-14)
+
+On Windows x64 with an NVIDIA GPU, generate songs with ACE Music V1 Flash
+in Studio, Director or through MCP. Listen during generation, keep a partial
+take in Studio and reuse the loaded model for the next song.
+
+This release also adds Ideogram 4.6 Dev INT8, optional H3 Full reference
+compression, an updated WanGP Qwen4 runtime and more consistent Frames input
+tiles. Storage now warns before removing shared weights. Director and H3
+improve music-video timing, speaker attribution and prompt enhancement.
+
+[Full v4.6.0 release notes](RELEASE_NOTES_V4.6.0.md) · [Detailed changes](../CHANGELOG.md#460--2026-12-14)
+
 ### v4.5.1 (2026-12-09)
 
 Available on **Main and Dev**. Import and trim video or audio from supported
