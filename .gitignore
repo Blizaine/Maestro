@@ -129,7 +129,6 @@ ui/.maestro-build-backups-*/
 /.claude/
 /.aws/
 /.ssh/
-/AGENTS.md
 docs/private/
 /.env
 /.env.*
