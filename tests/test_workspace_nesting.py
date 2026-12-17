@@ -179,7 +179,11 @@ class WorkspaceRebaseTests(unittest.TestCase):
         self.assertEqual(rebased["other_workspace"], "A/Shooting")
         self.assertEqual(rebased["path"], str(self.new / "clip.mp4"))
         self.assertEqual(rebased["relative"], "outputs/Archive/Shoot-2/img.png")
-        self.assertEqual(rebased["windows_relative"], os.path.join("outputs", "Archive", "Shoot-2", "img.png"))
+        if os.sep == "\\":
+            self.assertEqual(rebased["windows_relative"], os.path.join("outputs", "Archive", "Shoot-2", "img.png"))
+        else:
+            # Backslashes separate folders only on Windows; elsewhere they are filename characters.
+            self.assertEqual(rebased["windows_relative"], data["windows_relative"])
         self.assertEqual(rebased["sibling"], data["sibling"])
         self.assertEqual(rebased["url"], "/api/v1/file/clip%201.mp4?workspace=Archive%2FShoot-2&size=480")
         self.assertEqual(rebased["prompt"], data["prompt"])
