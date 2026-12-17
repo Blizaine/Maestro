@@ -108,8 +108,22 @@ async function pinokioEndpoints(pinokioPackage) {
   };
 }
 
+function findPtermPackage(pinokioHome, platform = process.platform) {
+  // npm puts global packages in <prefix>/lib/node_modules on Linux/macOS and
+  // in <prefix>/node_modules on Windows.
+  const candidates = [
+    path.join(pinokioHome, "bin", "npm", "lib", "node_modules", "pterm"),
+    path.join(pinokioHome, "bin", "npm", "node_modules", "pterm"),
+  ];
+  if (platform === "win32") candidates.reverse();
+  const ptermPackage = candidates.find(dir =>
+    ["endpoint.js", "rpc.js"].every(name => fs.existsSync(path.join(dir, name))));
+  if (!ptermPackage) throw new Error(`Pinokio pterm package not found in: ${candidates.join(", ")}`);
+  return ptermPackage;
+}
+
 async function getPinokioStatus(pinokioHome, projectRoot) {
-  const ptermPackage = path.join(pinokioHome, "bin", "npm", "node_modules", "pterm");
+  const ptermPackage = findPtermPackage(pinokioHome);
   const endpoints = await pinokioEndpoints(ptermPackage);
   const status = await getStatus(endpoints.http, path.basename(projectRoot));
   if (!status || typeof status.path !== "string" || canonical(status.path) !== canonical(projectRoot)) {
@@ -266,4 +280,5 @@ async function main() {
   }
 }
 
-main();
+if (require.main === module) main();
+module.exports = { findPtermPackage };

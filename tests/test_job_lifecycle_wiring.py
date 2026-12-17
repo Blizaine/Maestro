@@ -92,6 +92,7 @@ class TestJobLifecycleWiring(unittest.TestCase):
                      "public_enhancement": lambda record, **_kwargs: record,
                      "_director_job_response_fields": lambda _job: {},
                      "_job_eta_response_fields": lambda _job: {},
+                     "_live_audio_previews": SimpleNamespace(fields=lambda _job: {"audio_preview": None}),
                      "_generation_previews": SimpleNamespace(fields=lambda _job: {})}
         helper = _function(_parse("app/launch.py"), "_agent_require_job_access")
         exec(compile(ast.fix_missing_locations(ast.Module(body=[helper], type_ignores=[])),

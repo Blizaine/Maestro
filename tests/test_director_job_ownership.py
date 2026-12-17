@@ -17,6 +17,7 @@ from services.agent_access.auth import Principal
 from services.agent_access.backend import AgentAccessBackend, is_restricted_agent
 from services.agent_access.context import principal_context
 from services.generation_details import is_terminal_studio_failure, public_generation_details
+from services.generation_preview import LiveAudioPreviewCache
 from services.job_lifecycle import snapshot_job
 
 
@@ -66,6 +67,7 @@ def load_routes(jobs):
         "_generation_previews": SimpleNamespace(
             fields=lambda job: {"preview": job.get("preview")}
         ),
+        "_live_audio_previews": LiveAudioPreviewCache(),
         "_job_eta_response_fields": lambda job: {
             "current_clip": job.get("current_clip"),
             "total_clips": job.get("total_clips"),

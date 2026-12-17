@@ -1,0 +1,18 @@
+{
+  "model": {
+    "name": "Ideogram 4.6 Dev INT8 (Experimental)",
+    "architecture": "ideogram46_dev_fp8",
+    "ideogram46_int8": true,
+    "description": "Local 12-step Ideogram 4.6 Dev generation and multi-reference editing with the INT8 ConvRot transformer. The official text encoder and VAE are shared with the FP8 model and require Hugging Face access.",
+    "URLs": [
+      "ideogram46/ideogram46_dev_fp8/Ideogram4_6_Transformer_int8_convrot.safetensors"
+    ]
+  },
+  "prompt": "An art print of a small observatory above a snowy ridge, with the title NIGHT WATCH in pale ivory lettering.",
+  "image_mode": 1,
+  "resolution": "1024x1024",
+  "num_inference_steps": 12,
+  "guidance_phases": 0,
+  "batch_size": 1,
+  "multi_prompts_gen_type": 2
+}

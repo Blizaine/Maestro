@@ -19,6 +19,7 @@ def service(tmp_path, *, clock=lambda: 0, session=lambda: "session-1"):
         {"model_type": "minimax_h3_ref2va_pika_flex", "name": "Pika References", "architecture": "minimax_h3_ref2va", "is_t2v": True, "supports_ref_images": True, "fps": 24, "is_downloaded": True},
         {"model_type": "flux2_klein_9b", "name": "Flux", "family": "flux2", "is_downloaded": True},
         {"model_type": "yue2", "name": "YuE2", "family": "tts", "is_downloaded": True},
+        {"model_type": "ace_music_v1_flash", "name": "ACE Music V1 Flash (Experimental)", "family": "tts", "is_downloaded": True},
         {"model_type": "fish_drama3_int4", "name": "Fish", "family": "tts", "is_downloaded": True},
         {"model_type": "missing_image", "name": "Uninstalled", "family": "flux2", "is_downloaded": False},
     ]
@@ -71,6 +72,22 @@ def test_speech_auto_and_song_cap_are_distinct(tmp_path):
     assert song["params"]["duration_seconds"] == 120
     creator.save_defaults({"audio.speech": {"duration_seconds": 600}})
     assert creator.create_context({"workflow": "audio.speech"}, "a")["params"]["duration_seconds"] == 600
+
+
+def test_ace_music_flash_is_an_explicit_music_model_with_a_bounded_default_length(tmp_path):
+    creator = service(tmp_path)
+    context = creator.create_context({"workflow": "audio.music", "model_type": "ace_music_v1_flash", "brief": "A bright song"}, "a")
+    assert context["selection_source"] == "requested"
+    assert context["model_type"] == context["params"]["model_type"] == "ace_music_v1_flash"
+    assert context["params"]["duration_seconds"] == 60
+    assert context["timeline"]["plan_schema"]["required_fields"] == ["context_id", "prompt", "style"]
+    assert context["timeline"]["plan_schema"]["combined_style_lyrics_max_characters"] == 4096
+    assert compatible_workflows({"model_type": "ace_music_v1_flash", "family": "tts"}, {}) == ["audio.music"]
+    assert creator.create_context({"workflow": "audio.music", "model_type": "ace_music_v1_flash", "duration_seconds": 5}, "a")["params"]["duration_seconds"] == 5
+    assert creator.create_context({"workflow": "audio.music", "model_type": "ace_music_v1_flash", "duration_seconds": 600}, "a")["params"]["duration_seconds"] == 600
+    for duration in (4, 601):
+        with pytest.raises(CreativeError, match="between 5 and 600"):
+            creator.create_context({"workflow": "audio.music", "model_type": "ace_music_v1_flash", "duration_seconds": duration}, "a")
 
 
 def test_context_and_prepared_revisions_are_owned_bounded_and_expire(tmp_path):

@@ -506,6 +506,7 @@ class Qwen3VLTextAttention(nn.Module):
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = config.attention_dropout
         self.is_causal = True
+        self.force_attention = getattr(config, "force_attention", None)
 
         self.q_proj = nn.Linear(
             config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
@@ -588,7 +589,14 @@ class Qwen3VLTextAttention(nn.Module):
         else:
             causal = attention_mask is None
             attention_mask = _attention_mask_for_pay_attention(attention_mask, input_shape[-1], self.config.num_attention_heads)
-            attn_output = pay_attention(qkv_list, attention_mask=attention_mask, softmax_scale=self.scaling, causal=causal, recycle_q=True)
+            attn_output = pay_attention(
+                qkv_list,
+                attention_mask=attention_mask,
+                softmax_scale=self.scaling,
+                causal=causal,
+                force_attention=self.force_attention,
+                recycle_q=True,
+            )
 
         attn_weights = None
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()

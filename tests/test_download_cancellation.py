@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "app"))
 from services import safe_download
 from services import download_control as dc
 from shared.checkpoint_downloads import download_named_checkpoint
+from models.TTS.ace_music_flash_handler import MODEL_TYPE as ACE_MUSIC_MODEL
 
 
 def checkpoint_bytes(size=2 * 1024 * 1024):
@@ -428,7 +429,7 @@ def launch_helpers():
     tree = ast.parse((ROOT / "app" / "launch.py").read_text(encoding="utf-8"))
     names = {"download_model", "model_downloads_status", "cancel_model_download",
              "cancel_download", "_start_import_download_worker", "_update_download_record",
-             "_fail_download_record"}
+             "_fail_download_record", "_require_ace_music_terms"}
     selected = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
@@ -444,6 +445,7 @@ def launch_helpers():
                  "re": __import__("re"), "_model_downloads": {},
                  "_model_downloads_lock": threading.Lock(), "_civitai_downloads": {},
                  "_civitai_download_lock": threading.Lock(), "wgp": SimpleNamespace(get_model_def=lambda _: {"name": "test"}),
+                 "_ACE_MUSIC_MODEL": ACE_MUSIC_MODEL,
                  "create_download_control": dc.create_download_control,
                  "find_download_control": dc.find_download_control, "download_scope": dc.download_scope}
     module = ast.fix_missing_locations(ast.Module(body=selected, type_ignores=[]))

@@ -6,6 +6,7 @@ import { ComfyUISettingsPanel } from './ComfyUISettingsPanel'
 import { useStore, getModelGroupsForVisibilityScope } from '../../stores/useStore'
 import { MODEL_VISIBILITY_GROUPS, isModelEnabledInScope, type ModelVisibilityScope } from '../../lib/modelVisibility'
 import { modelNameForContext } from '../../lib/modelDisplay'
+import { modelDeleteConfirmationMessage } from '../../lib/modelDelete'
 import * as api from '../../api/client'
 import type { ModelDef, GenerationPreviewMode, GenerationPreviewSupport } from '../../types'
 import { FAMILIES, resolveVariant, onOsThemeChange, type FamilyId, type ThemeMode } from '../../lib/theme'
@@ -91,7 +92,6 @@ function ModelVisibilitySection() {
   const [open, setOpen] = useState(true)
   const [expandedMedia, setExpandedMedia] = useState<Set<ModelMedia>>(new Set())
   const [expandedModes, setExpandedModes] = useState<Set<ModelVisibilityScope>>(new Set())
-  const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<string | null>(null)
   // Model pre-downloads in flight (click on the download icon). Byte-level
   // progress shows in the global DownloadStatusBanner; this set only drives
@@ -267,23 +267,38 @@ function ModelVisibilitySection() {
   }
 
   const handleDelete = useCallback(async (modelType: string) => {
-    if (confirmDelete !== modelType) {
-      setConfirmDelete(modelType)
-      setTimeout(() => setConfirmDelete(null), 3000)
-      return
-    }
-    setConfirmDelete(null)
     setDeleting(modelType)
     try {
-      await api.deleteModel(modelType)
+      const preview = await api.fetchModelDeletePreview(modelType)
+      if (!preview.can_delete) {
+        const blocked = preview.blocked_files.map(file => `${file.path}: ${file.reason}`).join('\n')
+        throw new Error(blocked || 'The model files are unsafe to delete.')
+      }
+      if (preview.deletable_bytes <= 0) {
+        const message = preview.skipped_linked.length
+          ? `No model files can be deleted here. The available copy is in a linked read-only model folder: ${preview.skipped_linked.join(', ')}`
+          : 'No safe local model files are available to delete.'
+        window.alert(message)
+        return
+      }
+      if (!window.confirm(modelDeleteConfirmationMessage(preview))) return
+      const result = await api.deleteModel(modelType, {
+        preview_token: preview.preview_token,
+        acknowledge_shared: true,
+        expected_affected_models: preview.affected_models.map(model => model.model_type),
+      })
       // Refresh models to update download status
       await loadModels()
+      if (result.errors?.length) {
+        throw new Error(`Partially deleted ${result.deleted.length} file(s). ${result.errors.join('; ')}`)
+      }
     } catch (e) {
       console.error('Delete failed:', e)
+      window.alert(e instanceof Error ? e.message : String(e))
     } finally {
       setDeleting(null)
     }
-  }, [confirmDelete, loadModels])
+  }, [loadModels])
 
   const visibleModels = models.filter(m => !m.nsfw_only || nsfwMode)
   const modeLabels = MODEL_VISIBILITY_GROUPS.filter(group => group.scope !== 'video:inpaint' || showExperimental)
@@ -561,13 +576,11 @@ function ModelVisibilitySection() {
                                       onClick={() => handleDelete(m.model_type)}
                                       disabled={deleting === m.model_type || downloading.has(m.model_type)}
                                       className={`p-0.5 rounded transition-colors shrink-0 ${
-                                        confirmDelete === m.model_type
-                                          ? 'bg-red-500/20 text-red-400'
-                                          : deleting === m.model_type || downloading.has(m.model_type)
-                                            ? 'text-text-muted cursor-wait'
-                                            : 'text-text-muted opacity-0 group-hover:opacity-100 hover:text-red-400'
+                                        deleting === m.model_type || downloading.has(m.model_type)
+                                          ? 'text-text-muted cursor-wait'
+                                          : 'text-text-muted opacity-0 group-hover:opacity-100 hover:text-red-400'
                                       }`}
-                                      title={confirmDelete === m.model_type ? 'Click again to confirm delete' : 'Delete model files'}
+                                      title={`Review shared dependencies before deleting ${m.name}`}
                                     >
                                       <Trash2 size={11} />
                                     </button>

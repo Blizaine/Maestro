@@ -102,6 +102,7 @@ def _load_model_download_check(*, vision_exists: bool):
     )
     namespace = {
         "os": os,
+        "_ACE_MUSIC_MODEL": "ace_music_v1_flash",
         "wgp": fake_wgp,
         "_model_weight_groups": lambda _model_type: [["transformer.safetensors"]],
         "_variant_group_downloaded": lambda _group, model_type=None: True,

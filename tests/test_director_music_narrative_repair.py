@@ -185,6 +185,102 @@ class MusicNarrativeVisualRepairTests(unittest.TestCase):
             original["_h3_physical_state_proposal_error"],
         )
 
+    def test_repair_corrects_invalid_timecodes_and_honors_requested_single_take(self):
+        source = (
+            "The sailor climbs onto the boat. The boat sails across the lake. "
+            "Then the sailor lands at the pier. Use one uninterrupted take per clip."
+        )
+        contract = build_music_narrative_contract(source)
+        allocation = [
+            {"event_id": "M1", "clip_index": 0},
+            {"event_id": "M2", "clip_index": 1},
+            {"event_id": "M3", "clip_index": 2},
+        ]
+        row = source_row(
+            source_ids=["M2"],
+            video_prompt=(
+                "[Shot 1] At 00:35.000: the sailor stands on the deck. "
+                "Source-song cue at 01:20.000. <d>[English] At 00:14.000</d>"
+            ),
+        )
+        issue = music_narrative_row_issue(
+            row, contract=contract, allocation=allocation, index=1,
+        )
+        self.assertIsNotNone(issue)
+        patch_value = visual_patch(
+            "[Shot 1] At 00:35.000: The boat sails across the lake. "
+            "At 00:04.000: it nears the far shore. Source-song cue at 01:20.000. "
+            "<d>[English] At 00:14.000</d>"
+        )
+        planner = type("Planner", (), {})()
+        planner._call_llm_json = Mock(return_value=[patch_value])
+
+        result = repair_music_narrative_visuals(
+            planner,
+            index=1,
+            row=row,
+            issue=issue,
+            contract=contract,
+            allocation=allocation,
+            duration_seconds=5.0,
+        )
+
+        self.assertIsNotNone(result)
+        call = planner._call_llm_json.call_args.kwargs
+        request = json.loads(
+            call["user_prompt"].split("CLIP REPAIR CONTEXT (JSON):\n", 1)[1]
+        )
+        self.assertTrue(request["single_uninterrupted_take_required"])
+        self.assertEqual(
+            request["allowed_local_visual_time_range"], "00:00.000–00:05.000",
+        )
+        self.assertIn("[Shot 2+]", call["user_prompt"])
+        self.assertIn("preserve each valid local visual timecode", call["user_prompt"].casefold())
+        self.assertIn("Exact timing issue", call["user_prompt"])
+
+        repaired_prompt = result[0]["video_prompt"]
+        self.assertNotIn("At 00:35.000", repaired_prompt)
+        self.assertIn("At 00:04.000", repaired_prompt)
+        self.assertIn("Source-song cue at 01:20.000", repaired_prompt)
+        self.assertIn("<d>[English] At 00:14.000</d>", repaired_prompt)
+        self.assertEqual(result[0]["source_event_ids"], ["M2"])
+
+    def test_repair_rejects_multi_shot_patch_when_source_requests_one_take(self):
+        source = (
+            "The sailor climbs onto the boat. The boat sails across the lake. "
+            "Then the sailor lands at the pier. Use one uninterrupted take per clip."
+        )
+        contract = build_music_narrative_contract(source)
+        allocation = [
+            {"event_id": "M1", "clip_index": 0},
+            {"event_id": "M2", "clip_index": 1},
+            {"event_id": "M3", "clip_index": 2},
+        ]
+        row = source_row(
+            source_ids=["M2"],
+            video_prompt="[Shot 1] The sailor waits by the shore.",
+        )
+        issue = music_narrative_row_issue(
+            row, contract=contract, allocation=allocation, index=1,
+        )
+        patch_value = visual_patch(
+            "[Shot 1] The sailor leaves shore. [Shot 2] At 00:02.000 the boat sails across the lake."
+        )
+        planner = type("Planner", (), {})()
+        planner._call_llm_json = Mock(return_value=[patch_value])
+
+        result = repair_music_narrative_visuals(
+            planner,
+            index=1,
+            row=row,
+            issue=issue or "missing assigned source action",
+            contract=contract,
+            allocation=allocation,
+            duration_seconds=5.0,
+        )
+
+        self.assertIsNone(result)
+
     def test_malformed_responses_return_none_without_retry(self):
         malformed = (
             None,

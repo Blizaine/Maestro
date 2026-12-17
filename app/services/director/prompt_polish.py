@@ -1098,7 +1098,9 @@ def should_polish_director_video_prompts(video_model: str) -> bool:
     # compiler. A second creative rewrite adds drift without adding a missing
     # model dialect. Image prompts remain a separate decision because they are
     # consumed by the selected image model, not H3 itself.
-    return not str(video_model or "").lower().startswith("minimax_h3")
+    from services.enhance_guides import model_architecture
+
+    return not model_architecture(video_model).lower().startswith("minimax_h3")
 
 
 def polish_prompts_third_pass(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sys
@@ -80,6 +81,52 @@ def test_official_turbo_12_sampler_and_resolution_schedule():
     assert tuple(make_step_intervals(12).shape) == (13,)
 
 
+def test_split_qkv_full_attention_matches_fused_attention_for_an_unpadded_sample():
+    import torch
+    from models.ideogram46.vendor.modeling_ideogram4_6 import Ideogram4_6Attention
+
+    fused = Ideogram4_6Attention(hidden_size=32, num_heads=4)
+    split = Ideogram4_6Attention(hidden_size=32, num_heads=4, split_qkv=True)
+    weights = fused.state_dict()
+    q, k, v = weights.pop("qkv.weight").chunk(3)
+    split.load_state_dict({**weights, "q.weight": q, "k.weight": k, "v.weight": v})
+
+    source = torch.randn(1, 9, 32)
+    angle = torch.randn(1, 9, 8)
+    segment_ids = torch.ones(1, 9, dtype=torch.long)
+    torch.testing.assert_close(
+        split(source, None, angle.cos(), angle.sin()),
+        fused(source, segment_ids, angle.cos(), angle.sin()),
+    )
+
+
+def test_compact_text_conditioning_matches_the_packed_reference_and_output_tokens():
+    import torch
+    from models.ideogram46.vendor.constants import (
+        INPUT_IMAGE_LATENT_INDICATOR,
+        LLM_TOKEN_INDICATOR,
+        OUTPUT_IMAGE_INDICATOR,
+    )
+    from models.ideogram46.vendor.modeling_ideogram4_6 import Ideogram4_6Config, Ideogram4_6Transformer
+
+    model = Ideogram4_6Transformer(Ideogram4_6Config(
+        emb_dim=32, num_heads=4, num_layers=1, intermediate_size=64,
+        adanln_dim=16, in_channels=8, ref_in_channels=8, llm_features_dim=16,
+        mrope_section=(2, 1, 1), split_qkv=True,
+    ))
+    indicator = torch.tensor([[
+        LLM_TOKEN_INDICATOR, LLM_TOKEN_INDICATOR, LLM_TOKEN_INDICATOR,
+        INPUT_IMAGE_LATENT_INDICATOR, OUTPUT_IMAGE_INDICATOR, OUTPUT_IMAGE_INDICATOR,
+    ]])
+    text = torch.randn(1, 6, 16)
+    inputs = dict(
+        x=torch.randn(1, 6, 8), ref_latents=torch.randn(1, 6, 8),
+        t=torch.tensor([0.5]), position_ids=torch.zeros(1, 6, 3, dtype=torch.long),
+        segment_ids=None, indicator=indicator,
+    )
+    torch.testing.assert_close(model(llm_features=text, **inputs), model(llm_features=text[:, :3], **inputs))
+
+
 def test_pipeline_checks_for_cancelled_text_encoding_after_encoding(monkeypatch):
     import torch
 
@@ -130,6 +177,46 @@ def test_qwen_layer_taps_survive_in_place_residual_updates(monkeypatch):
     ids = torch.zeros((1, 1), dtype=torch.long)
     captured = pipeline._get_qwen3_vl_embeddings(ids, torch.ones_like(ids), ids)
     assert [hidden.item() for hidden in captured] == [index + 1 for index in tap_layers]
+
+
+def test_ideogram_text_attention_uses_sdpa_for_unmasked_conditioning(monkeypatch):
+    import torch
+
+    pytest.importorskip("optimum.quanto")
+    from models.ideogram4 import qwen3_vl_transformers as qwen
+    from models.ideogram46.runtime import _QwenTextEncoder
+
+    settings = dict(
+        hidden_size=4,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        head_dim=4,
+        attention_dropout=0.0,
+        attention_bias=False,
+        rms_norm_eps=1e-6,
+    )
+    calls = []
+
+    def capture_attention(qkv, **kwargs):
+        calls.append((kwargs["causal"], kwargs["force_attention"]))
+        return torch.zeros_like(qkv[0])
+
+    monkeypatch.setattr(qwen, "pay_attention", capture_attention)
+    ordinary = qwen.Qwen3VLTextAttention(SimpleNamespace(**settings), layer_idx=0)
+    ideogram = _QwenTextEncoder(
+        SimpleNamespace(text_config=SimpleNamespace(**settings)),
+        lambda config: qwen.Qwen3VLTextAttention(config, layer_idx=0),
+        torch,
+    )
+    hidden = torch.ones((1, 2, 4))
+    cosine = torch.ones((1, 2, 2))
+    positions = (cosine, torch.zeros_like(cosine))
+
+    for attention in (ideogram.language_model, ordinary):
+        output, _ = attention(hidden, positions, attention_mask=None)
+        assert output.shape == hidden.shape
+
+    assert calls == [(True, "sdpa"), (True, None)]
 
 
 def test_source_geometry_snaps_to_reference_grid_and_enforces_token_cap(monkeypatch):
@@ -341,6 +428,45 @@ def test_bundle_download_uses_shared_login_and_only_fetches_pinned_assets_once(t
         "repo_id": REPO_ID, "revision": REVISION, "local_dir": str(destination),
         "allow_patterns": list(BUNDLE_FILES), "token": True,
     }]
+
+
+def test_int8_download_shares_gated_assets_and_preserves_the_other_variant(tmp_path, monkeypatch):
+    from models.ideogram46 import bundle
+
+    checkpoint = b"int8 fixture"
+    monkeypatch.setattr(bundle, "INT8_SIZE", len(checkpoint))
+    monkeypatch.setattr(bundle, "INT8_SHA256", hashlib.sha256(checkpoint).hexdigest())
+    requested_files = []
+
+    def snapshot(**kwargs):
+        assert kwargs["revision"] == REVISION and kwargs["token"] is True
+        for name in kwargs["allow_patterns"]:
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            requested_files.append(name)
+
+    def download_checkpoint(**kwargs):
+        assert kwargs["repo_id"] == bundle.INT8_REPO_ID
+        assert kwargs["revision"] == bundle.INT8_REVISION
+        assert kwargs["filename"] == bundle.INT8_FILENAME
+        (tmp_path / bundle.INT8_FILENAME).write_bytes(checkpoint)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot)
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download_checkpoint)
+
+    assert download_bundle(tmp_path, int8=True) == tmp_path
+    assert requested_files == list(bundle.SHARED_BUNDLE_FILES)
+    assert is_bundle_ready(tmp_path, int8=True)
+    assert not is_bundle_ready(tmp_path)
+    assert bundle.verify_int8_checkpoint(tmp_path) == tmp_path / bundle.INT8_FILENAME
+
+    assert download_bundle(tmp_path) == tmp_path
+    assert is_bundle_ready(tmp_path)
+    assert bundle.bundle_asset_paths(tmp_path, int8=True, owned_only=True) == (tmp_path / bundle.INT8_FILENAME,)
+    assert bundle.bundle_asset_paths(tmp_path, owned_only=True) == tuple(
+        tmp_path / name for name in bundle.FP8_CHECKPOINT_FILES
+    )
 
 
 @pytest.mark.parametrize(("status", "expected"), [

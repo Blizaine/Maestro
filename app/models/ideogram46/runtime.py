@@ -416,6 +416,24 @@ def _load_indexed_component(model, root: Path, index_relative: str, dtype, *, te
     return model.eval().requires_grad_(False)
 
 
+def _load_int8_transformer(model, checkpoint: Path, dtype):
+    """Load the pinned INT8 ConvRot transformer through Maestro's MMGP adapter."""
+
+    from mmgp import offload, quant_router
+
+    # The application normally registers this handler in app/wgp.py. Register
+    # lazily as well so direct runtime users and focused CPU checks use the same
+    # checkpoint adapter.
+    quant_router.register_handler("shared.qtypes.int8_convrot")
+    offload.load_model_data(
+        model,
+        str(checkpoint),
+        writable_tensors=False,
+        default_dtype=dtype,
+    )
+    return model.eval().requires_grad_(False)
+
+
 def _is_ignored_text_key(key: str) -> bool:
     lowered = key.lower()
     return "visual." in lowered or "vision_tower." in lowered or "vision_model." in lowered
@@ -442,6 +460,9 @@ class _QwenTextEncoder:
 
     def __new__(cls, config, model_class, torch):
         module = torch.nn.Module()
+        # Compact text can have no attention mask. Keep Ideogram 4.6's text
+        # conditioning on SDPA even when Studio selects an approximate backend.
+        config.text_config.force_attention = "sdpa"
         module.language_model = model_class(config.text_config)
         return module
 
@@ -449,17 +470,25 @@ class _QwenTextEncoder:
 class Ideogram46Runtime:
     """Single-image adapter around the upstream CFG-free Ideogram 4.6 pipeline."""
 
-    def __init__(self, pipeline):
+    def __init__(self, pipeline, *, model_type="ideogram46_dev_fp8"):
         self.pipeline = pipeline
-        self.model_type = "ideogram46_dev_fp8"
+        self.model_type = model_type
 
     @classmethod
-    def from_pretrained(cls, root=None, *, device="cuda", dtype=None, vae_dtype=None):
+    def from_pretrained(
+        cls,
+        root=None,
+        *,
+        device="cuda",
+        dtype=None,
+        vae_dtype=None,
+        int8=False,
+    ):
         """Load the pinned local bundle to CPU; MMGP owns residency during inference."""
         bundle = get_bundle_path(root)
-        if not is_bundle_ready(bundle):
+        if not is_bundle_ready(bundle, int8=int8):
             raise FileNotFoundError(
-                f"Ideogram 4.6 FP8 assets are incomplete in {bundle}. "
+                f"Ideogram 4.6 {'INT8' if int8 else 'FP8'} assets are incomplete in {bundle}. "
                 "Use Maestro's model download action after Hugging Face access is approved."
             )
 
@@ -474,21 +503,31 @@ class Ideogram46Runtime:
         from .vendor.modeling_ideogram4_6 import Ideogram4_6Config, Ideogram4_6Transformer
         from .vendor.pipeline_ideogram4_6 import Ideogram4_6Pipeline, Ideogram4_6PipelineConfig
         from .vendor.latent_norm import get_latent_norm
+        if int8:
+            from .bundle import verify_int8_checkpoint
+
         device = torch.device(device)
         dtype = dtype or torch.bfloat16
         vae_dtype = vae_dtype or dtype
         cpu = torch.device("cpu")
 
-        transformer_config = Ideogram4_6Config()
+        transformer_config = Ideogram4_6Config(split_qkv=bool(int8))
         with init_empty_weights(include_buffers=True):
             transformer = Ideogram4_6Transformer(transformer_config)
         _reset_transformer_rotary(transformer, torch)
-        transformer = _load_indexed_component(
-            transformer,
-            bundle,
-            "transformer/diffusion_pytorch_model.safetensors.index.json",
-            dtype,
-        )
+        if int8:
+            transformer = _load_int8_transformer(
+                transformer,
+                verify_int8_checkpoint(bundle),
+                dtype,
+            )
+        else:
+            transformer = _load_indexed_component(
+                transformer,
+                bundle,
+                "transformer/diffusion_pytorch_model.safetensors.index.json",
+                dtype,
+            )
 
         register_qwen3_vl_config()
         encoder_config = Qwen3VLConfig.from_json_file(str(bundle / "text_encoder" / "config.json"))
@@ -509,7 +548,14 @@ class Ideogram46Runtime:
             extra_special_tokens={},
         )
 
-        autoencoder = AutoEncoder(AutoEncoderParams())
+        if int8:
+            from models.flux.modules.autoencoder_flux2 import AutoencoderKLFlux2, AutoEncoderParamsFlux2
+
+            # Reuse Flux2's memory-bounded normalization and convolutions.
+            # Both implementations use the same official VAE weights.
+            autoencoder = AutoencoderKLFlux2(AutoEncoderParamsFlux2())
+        else:
+            autoencoder = AutoEncoder(AutoEncoderParams())
         vae_state = load_file(str(bundle / "vae" / "diffusion_pytorch_model.safetensors"), device="cpu")
         vae_state = convert_diffusers_state_dict(vae_state)
         autoencoder.load_state_dict(vae_state, strict=True, assign=True)
@@ -531,7 +577,10 @@ class Ideogram46Runtime:
         shift, scale = get_latent_norm()
         pipeline.latent_shift = shift.to(device)
         pipeline.latent_scale = scale.to(device)
-        return cls(pipeline)
+        return cls(
+            pipeline,
+            model_type="ideogram46_dev_int8" if int8 else "ideogram46_dev_fp8",
+        )
 
     @property
     def _interrupt(self) -> bool:

@@ -289,7 +289,7 @@ def process_video(source, destination, *, spatial="", temporal="", options=None,
 
 def process_generation_video(source, destination, *, spatial="", temporal="",
                              options=None, abort=None, progress=None):
-    """Apply optional Studio finishing and atomically replace its source.
+    """Apply optional Studio finishing and replace its source on success.
 
     Tools and standalone Media Flow continue to call :func:`process_video`
     directly and retain its failure behavior. This Studio-only helper leaves
@@ -302,7 +302,11 @@ def process_generation_video(source, destination, *, spatial="", temporal="",
             options=options, abort=abort, progress=progress,
         )
         _check_abort(abort)
-        os.replace(destination, source)
+        # The gallery shows the generated original while finishing runs, so
+        # the browser may be streaming it now; a plain os.replace then fails
+        # on Windows with "Access is denied".
+        from .win_safe_files import safe_replace
+        safe_replace(destination, source, check_cancel=lambda: _check_abort(abort))
         return result
     finally:
         with contextlib.suppress(OSError):

@@ -1094,6 +1094,7 @@ def compute_studio_timeline(context: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     if workflow in _SINGLE_PROMPT_WORKFLOWS:
+        ace_flash_music = workflow == "audio.music" and context.get("model_type") == "ace_music_v1_flash"
         return {
             "context_id": context_id,
             "workflow": workflow,
@@ -1103,9 +1104,14 @@ def compute_studio_timeline(context: Mapping[str, Any]) -> dict[str, Any]:
             "window_count": 1,
             "plan_schema": {
                 "mode": "single",
-                "required_fields": ["context_id", "prompt"],
-                "optional_fields": ["style"],
+                "required_fields": ["context_id", "prompt", *(["style"] if ace_flash_music else [])],
+                "optional_fields": [] if ace_flash_music else ["style"],
                 "style_native_field": "alt_prompt" if workflow == "audio.music" else None,
+                **({
+                    "combined_style_lyrics_max_characters": 4096,
+                    "duration_seconds": params.get("duration_seconds", 60),
+                    "instrumental_lyrics": "empty when params.instrumental is true",
+                } if ace_flash_music else {}),
             },
             "windows": [{
                 "id": "window-001",
@@ -1580,11 +1586,25 @@ def prepare_authored_generation(
 
     supplied_windows = plan.get("windows")
     if len(expected_windows) == 1 and supplied_windows is None:
-        prompt = _required_text(plan.get("prompt"), "plan.prompt")
+        ace_flash_music = workflow == "audio.music" and context.get("model_type") == "ace_music_v1_flash"
+        if ace_flash_music and params.get("instrumental") is True:
+            raw_prompt = plan.get("prompt", "")
+            if not isinstance(raw_prompt, str):
+                raise AuthoringPlanError("For an ACE Music V1 Flash instrumental, plan.prompt must be empty text.")
+            prompt = "" if raw_prompt.strip().casefold() == "[instrumental]" else raw_prompt
+            if prompt.strip():
+                raise AuthoringPlanError("For an ACE Music V1 Flash instrumental, leave plan.prompt empty.")
+        else:
+            prompt = _required_text(plan.get("prompt"), "plan.prompt")
         if workflow == "audio.music":
             native = {"prompt": prompt}
             style = plan.get("style")
-            if style is not None:
+            if ace_flash_music:
+                style = _required_text(style, "plan.style")
+                if len(prompt) + len(style) > 4096:
+                    raise AuthoringPlanError("ACE Music V1 Flash caption and lyrics must total no more than 4096 characters.")
+                native["alt_prompt"] = style
+            elif style is not None:
                 native["alt_prompt"] = _required_text(style, "plan.style")
         else:
             native = {"prompt": prompt}

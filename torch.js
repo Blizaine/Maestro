@@ -3,6 +3,7 @@ const {
   needsCuda13DriverUpdate,
   runtimeProfile,
 } = require("./scripts/pinokio/launcher_profile")
+const { runtimeEvents } = require("./scripts/pinokio/windows_app_control")
 
 module.exports = async (kernel) => {
   const runtime = runtimeProfile(kernel)
@@ -106,6 +107,7 @@ module.exports = async (kernel) => {
         when: "{{!args || !args.flash_only}}",
         params: {
           venv: "{{args && args.venv ? args.venv : null}}",
+          ...runtimeEvents(kernel),
           path: "{{args && args.path ? args.path : '.'}}",
           ...(env ? { env } : {}),
           message: optionalMessage ? message : [...message, flashMessage],
@@ -120,6 +122,7 @@ module.exports = async (kernel) => {
         when: "{{!args || !args.flash_only}}",
         params: {
           venv: "{{args && args.venv ? args.venv : null}}",
+          ...runtimeEvents(kernel),
           path: "{{args && args.path ? args.path : '.'}}",
           ...(env ? { env } : {}),
           message: optionalMessage,
@@ -132,6 +135,7 @@ module.exports = async (kernel) => {
         when: "{{args && args.flash_only}}",
         params: {
           venv: "{{args && args.venv ? args.venv : null}}",
+          ...runtimeEvents(kernel),
           path: "{{args && args.path ? args.path : '.'}}",
           ...(env ? { env } : {}),
           message: flashMessage,
@@ -145,6 +149,7 @@ module.exports = async (kernel) => {
         when: "{{!args || !args.flash_only}}",
         params: {
           venv: "{{args && args.venv ? args.venv : null}}",
+          ...runtimeEvents(kernel),
           path: "{{args && args.path ? args.path : '.'}}",
           message: verifyMessage,
         },

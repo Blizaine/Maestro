@@ -49,6 +49,8 @@ def _find_sam_service_script():
 def ensure_sam_running() -> bool:
     """Start the SAM service if not already running. Returns True if available."""
     global _sam_process, SAM_SERVICE_URL
+    from services.ace_music_flash_runtime import release_ace_music_flash
+    release_ace_music_flash(wait=False)
 
     # Check if already running
     status = check_sam_status()

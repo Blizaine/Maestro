@@ -8,19 +8,28 @@ from typing import Any
 _DIALOGUE_TAG_RE = re.compile(r"<d(?:\s+[^>]*)?>(.*?)</d>", re.IGNORECASE | re.DOTALL)
 _SPEECH_VERB_RE = re.compile(
     r"\b(?:say|says|said|ask|asks|asked|reply|replies|replied|respond|responds|"
-    r"responded|responding|answer|answers|answered|speak|speaks|spoke|shout|shouts|shouted|"
-    r"yell|yells|yelled|whisper|whispers|whispered|exclaim|exclaims|exclaimed|"
+    r"responded|responding|answer|answers|answered|speak|speaks|spoke|"
+    r"shout(?:s|ed|ing)?|yell(?:s|ed|ing)?|whisper(?:s|ed|ing)?|"
+    r"scream(?:s|ed|ing)?|exclaim|exclaims|exclaimed|"
     r"murmur|murmurs|murmured|call|calls|called|cry|cries|cried|add|adds|added|"
     r"remark|remarks|remarked|state|states|stated|declare|declares|declared|"
-    r"warn|warns|warned|demand|demands|demanded|tell|tells|told|telling|"
+    r"warn(?:s|ed|ing)?|remind(?:s|ed|ing)?|advis(?:e|es|ed|ing)|"
+    r"instruct(?:s|ed|ing)?|urg(?:e|es|ed|ing)|inform(?:s|ed|ing)?|"
+    r"demand|demands|demanded|tell|tells|told|telling|"
     r"saying|speaking|asking|replying|explains?|explained|explaining|"
-    r"informs?|informed|announces?|announced|calls?\s+out|called\s+out|"
+    r"announces?|announced|calls?\s+out|called\s+out|"
     # "Continues walking" is action. The bare attribution must reach the line.
     r"continue[sd]?(?=\s*(?:(?:<Subject\s+\d+>|\(S\d+\)|[,:\-–—])\s*)*$)|"
     r"mumbl(?:es?|ed|ing)|murmuring|mutter(?:s|ed|ing)?|muffl(?:es?|ed|ing)|"
     r"sings?|singing|sang|raps?|rapping|narrat(?:es?|ed|ing))\b",
     re.IGNORECASE,
 )
+_DIRECT_RECIPIENT_SPEECH_VERBS = {
+    "ask", "asks", "asked", "asking", "tell", "tells", "told", "telling",
+    "inform", "informs", "informed", "informing", "warn", "warns", "warned", "warning",
+    "remind", "reminds", "reminded", "reminding", "advise", "advises", "advised", "advising",
+    "instruct", "instructs", "instructed", "instructing", "urge", "urges", "urged", "urging",
+}
 _POSSESSIVE_SPEECH_LABEL_RE = re.compile(
     r"['’]s\s+(?:voice|reply|whisper|answer|response)\s*[:,\-–—]\s*$",
     re.IGNORECASE,
@@ -488,6 +497,47 @@ def _responding_gerund_object_spans(clause: str, occurrences, verb: re.Match) ->
     return {spans[index] for index in object_indexes}
 
 
+def _prior_speech_recipient_object_spans(
+    clause: str,
+    occurrences,
+    final_verb: re.Match,
+) -> set[tuple[int, int]]:
+    """Exclude direct recipients of earlier speech verbs from the final subject.
+
+    In ``Alex asks Sam a question and then says ...``, Sam is the recipient of
+    ``asks``; Alex remains the speaker for the later line. A repeated name in
+    a later subject cue (``Alex asks Sam, then Sam replies ...``) remains a
+    candidate because only the first, directly attached object is excluded.
+    """
+
+    object_spans: set[tuple[int, int]] = set()
+    for prior_verb in _SPEECH_VERB_RE.finditer(clause, 0, final_verb.start()):
+        if prior_verb.group(0).casefold() not in _DIRECT_RECIPIENT_SPEECH_VERBS:
+            continue
+        direct = []
+        for occurrence in occurrences:
+            start, end = occurrence[0], occurrence[1]
+            if start < prior_verb.end() or end > final_verb.start():
+                continue
+            gap = clause[prior_verb.end():start]
+            if not re.fullmatch(r"\s*(?:,\s*)?(?:\w+ly\s+)?", gap):
+                continue
+            direct.append((start, end))
+        if not direct:
+            continue
+
+        first_start = min(start for start, _end in direct)
+        first_spans = {(start, end) for start, end in direct if start == first_start}
+        for start, end in first_spans:
+            tail = clause[end:final_verb.start()]
+            # ``Alex tells Sam to answer ...`` makes Sam the subject of the
+            # infinitive. Keep that explicit speaker cue available.
+            if re.match(r"\s+to\s+$", tail, re.IGNORECASE):
+                continue
+            object_spans.add((start, end))
+    return object_spans
+
+
 def _has_coordinated_responding_subject(
     clause: str,
     occurrences,
@@ -521,6 +571,14 @@ def _has_coordinated_responding_subject(
     return bool(re.fullmatch(
         r"\s*(?:,\s*)?(?:and|&)\s*", gap, re.IGNORECASE,
     ))
+
+
+# A tagged listener can appear between the grammatical speaker and speech verb.
+_REF2VA_LISTENER_PREFIX = re.compile(
+    r"\b(?:to|at|towards?|with|beside|near|behind)\s+(?:<Subject\s+\d+>\s*\(?\s*)?$",
+    re.IGNORECASE,
+)
+
 
 def _ref2va_attribution_after_dialogue(clause: str, following: str) -> str:
     """Keep a new reaction from overriding the line's leading speaker cue."""
@@ -645,24 +703,25 @@ def _resolve_ref2va_dialogue_owner_name(
         responding_objects = _responding_gerund_object_spans(
             clause, owner_occurrences, verb,
         )
+        recipient_objects = _prior_speech_recipient_object_spans(
+            clause, owner_occurrences, verb,
+        )
+        object_spans = responding_objects | recipient_objects
         if _has_coordinated_responding_subject(
             clause, owner_occurrences, verb, responding_objects,
         ):
             return ""
         candidates = []
         for start, end, name in owner_occurrences:
-            if end > verb.start() or (start, end) in responding_objects:
+            if end > verb.start() or (start, end) in object_spans:
                 continue
-            leading = clause[max(0, start - 32):start]
-            is_object = bool(re.search(
-                r"(?:\bto|\bat|\btoward|\btowards|\bwith|\bbeside|\bnear|\bbehind)\s+$",
-                leading,
-                re.IGNORECASE,
-            ))
+            is_object = bool(_REF2VA_LISTENER_PREFIX.search(clause[:start]))
             candidates.append((is_object, verb.start() - end, -(end - start), name))
         non_objects = [candidate for candidate in candidates if not candidate[0]]
         if non_objects:
             return min(non_objects)[-1]
+        if candidates and re.search(r"<Subject\s+\d+>", clause, re.IGNORECASE):
+            return ""
         if candidates:
             return min(candidates)[-1]
 
@@ -767,13 +826,17 @@ def _resolve_ref2va_dialogue_speaker(
         responding_objects = _responding_gerund_object_spans(
             clause, occurrences, verb,
         )
+        recipient_objects = _prior_speech_recipient_object_spans(
+            clause, occurrences, verb,
+        )
+        object_spans = responding_objects | recipient_objects
         if _has_coordinated_responding_subject(
             clause, occurrences, verb, responding_objects,
         ):
             return None
         candidates = []
         for start, end, alias, subject in occurrences:
-            if end > verb.start() or (start, end) in responding_objects:
+            if end > verb.start() or (start, end) in object_spans:
                 continue
             leading = clause[max(0, start - 28):start]
             is_object = bool(re.search(

@@ -244,6 +244,7 @@ class TestH3TwoPassHelpers(unittest.TestCase):
         calls = []
 
         model = object.__new__(MiniMaxH3Model)
+        model.transformer = types.SimpleNamespace(cache=None)
         model.sample_solver = "euler"
         model.model_def = {}
         model.dwd_steps = 0
@@ -347,6 +348,7 @@ class TestH3TwoPassHelpers(unittest.TestCase):
         from models.minimax_h3.minimax_h3_main import MiniMaxH3Model
 
         model = object.__new__(MiniMaxH3Model)
+        model.transformer = types.SimpleNamespace(cache=None)
         model.dwd_steps = 0
         model._turbo_lora_active = True
         model._turbo_lora_paths = []

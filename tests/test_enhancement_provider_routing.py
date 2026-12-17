@@ -1,8 +1,9 @@
-"""Enhancement overrides keep the queued/configured provider and credentials."""
+"""Enhancement routing respects checkpoint architecture and provider settings."""
 import ast
 import asyncio
 import os
 from pathlib import Path
+import re
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
@@ -54,6 +55,96 @@ class TestEnhancementProviderRouting(unittest.TestCase):
         self.assertEqual(writer.call_args.kwargs["tts_writer_instructions"], "A warm narrator")
         self.assertEqual(writer.call_args.kwargs["tts_target_minutes"], 12)
         self.assertEqual(writer.call_args.kwargs["max_new_tokens"], 2048)
+
+    def test_single_clip_video_routing_uses_registered_architecture(self):
+        from services import llm_service
+        from services.enhance_guides import get_enhance_guide
+        # Import native dependencies before patch.dict restores sys.modules.
+        from models.minimax_h3 import reference_handoff  # noqa: F401
+
+        pruned = "minimax_h3_ref2va"
+        imported = "synthetic_import_references"
+        frames = "minimax_h3"
+        imported_frames = "synthetic_import_frames"
+        unrelated = "wan2_2_t2v"
+        models = {
+            pruned: {"architecture": "minimax_h3_ref2va", "omni_reference": True},
+            imported: {"architecture": "minimax_h3_ref2va", "omni_reference": True},
+            frames: {"architecture": "minimax_h3"},
+            imported_frames: {"architecture": "minimax_h3"},
+            unrelated: {"architecture": "wan2_2_t2v"},
+        }
+        references = [{"type": "image", "path": "synthetic-luma.png", "role": "Luma"}]
+        repeated_action = "The small indicator flickers steadily. " * 3
+        ref2va_draft = (
+            "subject_definitions: <Subject 1> is Luma from <Picture 1>.\n"
+            "summary: [Reference to Video] Luma checks a meter.\n"
+            "retention_analysis: <Picture 1>: fully_preserved.\n"
+            f"detailed_description: [Shot 1] {repeated_action} Luma checks the meter.\n"
+            "overall_soundscape: Quiet ventilation.\n"
+            "non_diegetic_music: N/A"
+        )
+        frames_draft = (
+            "integrated_multimodal_description: [Shot 1] Luma checks the meter.\n"
+            "overall_soundscape: Quiet ventilation.\n"
+            "non_diegetic_music: N/A"
+        )
+        sections = ["subject_definitions", "summary", "retention_analysis",
+                    "detailed_description", "overall_soundscape", "non_diegetic_music"]
+
+        for model_id, budget in ((pruned, 1200), (imported, 1200), (frames, 1280),
+                                 (imported_frames, 1280), (unrelated, 512)):
+            for legacy_enabled in (0, 1):
+                with self.subTest(model_id=model_id, legacy_enabled=legacy_enabled):
+                    registry = SimpleNamespace(
+                        get_model_def=models.get,
+                        server_config={"enhancer_enabled": legacy_enabled, "services": {}},
+                    )
+                    namespace = {"wgp": registry, "enhancement_settings": dict,
+                                 "enhancement_warnings": lambda: [], "_PUBLIC_LLM_PROVIDERS": set()}
+                    exec(self.code, namespace)
+                    legacy = AsyncMock(return_value={"enhanced": "Legacy writer response"})
+                    namespace.update(_ensure_llm_loaded=Mock(), _active_lora_hint=lambda *_: "",
+                                     _enhance_with_wangp=legacy)
+                    omni = model_id in (pruned, imported)
+                    draft = ref2va_draft if omni else frames_draft
+                    with (
+                        patch.dict(sys.modules, {"wgp": registry}),
+                        patch.object(llm_service, "generate", return_value=draft) as writer,
+                        patch.object(llm_service, "_clean_enhance_output",
+                                     wraps=llm_service._clean_enhance_output) as cleanup,
+                        patch("services.enhance_guides.get_enhance_guide", wraps=get_enhance_guide) as guide,
+                    ):
+                        result = asyncio.run(namespace["_llm_enhance_prompt_payload"]({
+                            "prompt": "Luma silently checks the meter.", "mode": "video",
+                            "model_type": model_id, "duration_seconds": 14.4,
+                            "minimax_h3_references": references, "image_paths": ["browser-placeholder.png"],
+                            "reference_context": "Browser-only inventory marker.",
+                        }))
+                    if model_id == unrelated and legacy_enabled:
+                        self.assertEqual(result["enhanced"], "Legacy writer response")
+                        legacy.assert_awaited_once()
+                        writer.assert_not_called()
+                        continue
+                    legacy.assert_not_called()
+                    guide.assert_called_once()
+                    self.assertEqual(guide.call_args.args[0], model_id)
+                    writer.assert_called()
+                    request = writer.call_args_list[0].kwargs
+                    self.assertEqual(request["max_new_tokens"], budget)
+                    self.assertEqual(cleanup.call_args.kwargs["preserve_structure"], model_id != unrelated)
+                    system = request["system_prompt"]
+                    self.assertEqual("CRITICAL MINIMAX H3 REF2VA OUTPUT CONTRACT" in system, omni)
+                    self.assertEqual("CRITICAL MINIMAX H3 OUTPUT CONTRACT" in system,
+                                     model_id in (frames, imported_frames))
+                    self.assertEqual(request["image_paths"], ["synthetic-luma.png"] if omni
+                                     else ["browser-placeholder.png"])
+                    self.assertEqual("Browser-only inventory marker." in request["prompt"], not omni)
+                    if omni:
+                        writer.assert_called_once()
+                        self.assertIn("<Subject 1> is Luma from <Picture 1>", request["prompt"])
+                        self.assertEqual(re.findall(r"^(\w+):", result["enhanced"], re.MULTILINE), sections)
+                        self.assertIn(repeated_action.strip(), result["enhanced"])
 
     def test_speech_writer_receives_selected_duration_without_an_override(self):
         from services import llm_service

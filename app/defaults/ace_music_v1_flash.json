@@ -1,0 +1,13 @@
+{
+    "model": {
+        "name": "ACE Music V1 Flash (Experimental)",
+        "architecture": "ace_music_v1_flash",
+        "description": "Generate songs and instrumentals locally with a music caption, sectioned lyrics, and live playback during rendering.",
+        "selector_help": "Listen while the track renders. On Windows x64 with NVIDIA CUDA, Maestro installs the runtime and model weights on first use.",
+        "source_repo": "https://github.com/ACE-Music/ACE-Music-V1-Flash",
+        "license_name": "ACE Music V1 Flash Community License",
+        "license_url": "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/6b621b4961ba8f2a276079ca3b179924eb6ac5ca/LICENSE",
+        "minimum_vram_gib": 8
+    },
+    "duration_seconds": 60
+}

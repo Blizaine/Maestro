@@ -15,6 +15,7 @@ from services.agent_access.auth import Principal
 from services.agent_access.backend import AgentAccessBackend
 from services.agent_access.context import principal_context
 from services.generation_details import public_generation_details
+from services.generation_preview import LiveAudioPreviewCache
 from services.job_lifecycle import snapshot_job
 
 
@@ -77,6 +78,7 @@ class EditorTitleReceiptTests(unittest.TestCase):
             'public_enhancement': lambda value, **_kwargs: value,
             '_director_job_response_fields': lambda _job: {},
             '_generation_previews': SimpleNamespace(fields=lambda _job: {}),
+            '_live_audio_previews': LiveAudioPreviewCache(),
             '_job_eta_response_fields': lambda _job: {},
         }
         exec(compile(ast.fix_missing_locations(ast.Module(body=selected, type_ignores=[])), str(path), 'exec'), namespace)

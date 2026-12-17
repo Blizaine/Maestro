@@ -13,6 +13,7 @@ sys.path.insert(0, str(APP))
 from models.minimax_h3.duration import h3_duration_model_def, apply_h3_duration_override
 from models.minimax_h3.minimax_h3_handler import family_handler
 from models.minimax_h3.packing import align_num_frames
+from models.minimax_h3.reference_compression import validate_h3_reference_compression_request
 from services.studio_enhancement import enhancement_request, new_enhancement
 from services.perf_recommend import compute_h3_weight_budget
 
@@ -84,9 +85,11 @@ class H3ExtendedDurationTests(unittest.TestCase):
         generate.decorator_list = []
         namespace = {"__package__": "models.minimax_h3", "MINIMAX_H3_FPS": 24,
                      "MINIMAX_H3_MIN_DURATION": 5, "MINIMAX_H3_MAX_DURATION": 15,
+                     "validate_h3_reference_compression_request": validate_h3_reference_compression_request,
                      "math": math, "align_num_frames": align_num_frames}
         exec(compile(ast.Module(body=[generate], type_ignores=[]), "h3-generate.py", "exec"), namespace)
         model = SimpleNamespace(audio_only=False, viggle=False, remake_mode=None,
+                                transformer=SimpleNamespace(cache=None),
                                 regenerate_ic=False,
                                 ptd_refasymopd=False, dwd_steps=0,
                                 sample_solver="euler", _pdd_lora_active=False)
