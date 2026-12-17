@@ -1009,6 +1009,32 @@ def _feather_mask(height, width, feather, device):
     return mask
 
 
+def _crop_edge_fade(height, width, feather, box, source_size, device):
+    """Fade a paste mask out at the crop window's edges that lie inside the frame.
+
+    In a tight close-up the dilated face fills the whole crop, so the face mask
+    is still 1.0 at the crop border and the refined face would end in a hard
+    line. Edges beyond the frame need no fade, so refinement still reaches the
+    frame border.
+    """
+    mask = torch.ones((height, width), device=device)
+    feather = int(max(0, min(feather, min(height, width) // 2 - 1)))
+    if feather <= 0:
+        return mask
+    x, y, box_w, box_h = box
+    source_w, source_h = source_size
+    ramp = 0.5 - 0.5 * torch.cos(torch.linspace(0, torch.pi, feather + 2, device=device)[1:-1])
+    if y > 0.5:
+        mask[:feather] *= ramp.view(-1, 1)
+    if y + box_h < source_h - 0.5:
+        mask[height - feather:] *= ramp.flip(0).view(-1, 1)
+    if x > 0.5:
+        mask[:, :feather] *= ramp.view(1, -1)
+    if x + box_w < source_w - 0.5:
+        mask[:, width - feather:] *= ramp.flip(0).view(1, -1)
+    return mask
+
+
 def stitch(frames, refined, transform, *, paste_region="face_only", mask_dilation=16, feather=6,
            colour_match=1.0, blend=1.0, undetected_frames="fade_out", feather_scales_with_crop=False,
            abort_callback=None, progress_callback=None):
@@ -1037,7 +1063,9 @@ def stitch(frames, refined, transform, *, paste_region="face_only", mask_dilatio
             masks = mask.view(1, 1, canvas_h, canvas_w).expand(count, 1, canvas_h, canvas_w)
         else:
             masks = torch.cat([_face_mask(canvas_h, canvas_w, rects[index], int(mask_dilation), canvas_feather,
-                                          paste_region == "face_ellipse", device) for index in range(start, stop)])
+                                          paste_region == "face_ellipse", device)
+                               * _crop_edge_fade(canvas_h, canvas_w, canvas_feather, boxes[index], (source_w, source_h), device)
+                               for index in range(start, stop)])
         theta = torch.empty((count, 2, 3), device=device)
         for local, index in enumerate(range(start, stop)):
             x, y, box_w, box_h = boxes[index]
