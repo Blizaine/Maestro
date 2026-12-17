@@ -20,6 +20,12 @@ ROOT = Path(__file__).resolve().parents[1]
 LAUNCH = ROOT / "app" / "launch.py"
 sys.path.insert(0, str(ROOT / "app"))
 
+from services.workspace_paths import (  # noqa: E402
+    WorkspaceNameError,
+    join_workspace_name,
+    split_workspace_name,
+)
+
 
 class RouteError(Exception):
     def __init__(self, status_code: int, detail: str):
@@ -78,6 +84,9 @@ class GeneratedImageCompanionTests(unittest.TestCase):
             "time": time,
             "traceback": traceback,
             "HTTPException": RouteError,
+            "WorkspaceNameError": WorkspaceNameError,
+            "join_workspace_name": join_workspace_name,
+            "split_workspace_name": split_workspace_name,
             "_gallery_directory": lambda workspace="", **_kwargs: str(self.source),
             "_workspace_dir": lambda workspace=None: str(self.target),
             "_get_active_workspace": lambda: "source",
@@ -86,6 +95,7 @@ class GeneratedImageCompanionTests(unittest.TestCase):
         }
         _compile_functions(self.namespace, {
             "_safe_join",
+            "_workspace_name_or_400",
             "_generated_image_companion_names",
             "_trusted_image_companion_names",
             "_copy_output_file_exclusive",
