@@ -3,6 +3,14 @@
 All notable changes to Maestro are documented here. The upstream WanGP
 pipeline's own history lives in [app/docs/CHANGELOG.md](app/docs/CHANGELOG.md).
 
+## [Unreleased]
+
+### Face Refiner
+
+- Tight close-ups no longer show fine horizontal lines where the refined face
+  meets the original frame. The refined face now fades out at the edges of its
+  refinement window that fall inside the frame.
+
 ## [4.6.0] — 2026-12-11
 
 Public Dev preview. [Full v4.6.0 release notes](docs/RELEASE_NOTES_V4.6.0.md)

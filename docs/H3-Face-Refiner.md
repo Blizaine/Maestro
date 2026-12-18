@@ -42,6 +42,9 @@ mapping. Face numbers refer to those thumbnails, not prompt speaker order.
 
 - Default strength: **75%**. Lower it for a gentler pass; stronger refinement
   can alter facial details or expression.
+- In tight close-ups the face fills the refinement window, so the refined face
+  fades out at that window's edges instead of ending in a hard line. Close-ups
+  gain little detail from refinement; use it there mainly to correct identity.
 - Default: **4 steps**, adjustable through 8.
 - Default window: **10.1 seconds**. Use 5.2 seconds for less VRAM or 14.4 seconds
   for longer context. Longer videos use overlapping windows and separate

@@ -366,6 +366,27 @@ class FaceRefinerContracts(unittest.TestCase):
         self.assertTrue(bool((result[1] == 70).all()))
         self.assertGreater(int(result[0, 64, 64, 0]), 70)
 
+    def test_tight_close_up_fades_at_the_crop_edge_instead_of_a_hard_line(self):
+        def column(face_fraction, box):
+            frames = torch.full((1, 256, 256, 3), 0.3)
+            refined = torch.full((3, 1, 128, 128), 0.9)
+            size = 128 * face_fraction
+            transform = {"boxes": [box], "face_rect": [((128 - size) / 2, (128 - size) / 2, size, size)],
+                         "canvas": (128, 128), "src_size": (256, 256), "weights": [1.], "detected": [True]}
+            with patch("torch.cuda.is_available", return_value=False):
+                result = face.stitch(frames, refined, transform, feather=8, mask_dilation=8, colour_match=0)
+            return result[0, :, 128, 0]
+
+        inside = (48.0, 48.0, 160.0, 160.0)
+        for fraction in (0.5, 0.95):
+            values = column(fraction, inside)
+            self.assertLess(float((values[1:] - values[:-1]).abs().max()), 0.12, fraction)
+        self.assertGreater(float(column(0.95, inside)[128]), 0.85)
+        # A crop that runs past the frame keeps refining right up to the border.
+        beyond = column(0.95, (-20.0, -20.0, 296.0, 296.0))
+        self.assertGreater(float(beyond[0]), 0.85)
+        self.assertGreater(float(beyond[-1]), 0.85)
+
     def test_automatic_character_matching_rejects_weak_and_ambiguous_matches(self):
         frames = torch.zeros(1, 64, 64, 3, dtype=torch.uint8)
         box = [0, 0, 40, 40]
