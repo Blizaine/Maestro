@@ -3346,8 +3346,12 @@ class TestMiniMaxH3RuntimeSource(unittest.TestCase):
         conditioner = _read(_CONDITIONER_PATH)
         checkpoint = _read(_CHECKPOINT_PATH)
         self.assertIn("_normalize_conditioner_checkpoint_namespaces", main)
-        self.assertIn('if variant == "nvfp4_awq" or distilled:', main)
-        self.assertIn("state_dict = preprocess_conditioner_state_dict(state_dict)", main)
+        self.assertIn('if variant == "nvfp4_awq":\n            state_dict = preprocess_conditioner_state_dict(state_dict)', main)
+        self.assertNotIn('if variant == "nvfp4_awq" or distilled:', main)
+        # The distilled 4B token table is ConvRot-rotated: the INT8 ConvRot
+        # handler's embedding path must own it, not MiniMaxH3Int8Embedding.
+        self.assertIn("        if consumer_quantized:\n            source_embedding = self.model.embed_tokens", conditioner)
+        self.assertNotIn("if consumer_quantized or distilled:", conditioner)
         self.assertIn("preprocess_sd=preprocess_checkpoint", main)
         self.assertIn("consumer_quantized=variant == \"nvfp4_awq\"", main)
         self.assertIn("qwen.model._model_dtype = dtype", main)

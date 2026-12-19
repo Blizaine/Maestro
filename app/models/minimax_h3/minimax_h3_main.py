@@ -1444,7 +1444,9 @@ def _load_conditioner(
                 tied_weights_map,
             )
         )
-        if variant == "nvfp4_awq" or distilled:
+        # Only NVFP4's plain row-scaled embedding is consumed directly. The
+        # distilled 4B embedding keeps its ConvRot marker for the INT8 handler.
+        if variant == "nvfp4_awq":
             state_dict = preprocess_conditioner_state_dict(state_dict)
         return state_dict, quantization_map, tied_weights_map
 
