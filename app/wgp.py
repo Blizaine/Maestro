@@ -7678,7 +7678,7 @@ def concatenate_multi_clip_videos(
     # concatenated video duration = sum(clip_frames) / fps exactly,
     # keeping it aligned with the overlaid audio track.
     if detected_fps and detected_fps > 0:
-        cmd += ["-r", str(detected_fps), "-vsync", "cfr"]
+        cmd += ["-r", str(detected_fps), "-fps_mode", "cfr"]
 
     cmd += video_encoding["ffmpeg_args"] + [output_path_ffmpeg]
 
