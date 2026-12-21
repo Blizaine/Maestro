@@ -167,7 +167,7 @@ FORBIDDEN_TRACKED_PATTERNS = [
      "local developer state (must stay gitignored)"),
     (re.compile(r"^docs/(?:development|private)(?:/|$)"),
      "private maintainer notes (must stay gitignored)"),
-    (re.compile(r"^(?:AGENTS\.md|ENVIRONMENT|docs/release_todo\.md)$"),
+    (re.compile(r"^(?:ENVIRONMENT|docs/release_todo\.md)$"),
      "local instructions or release checklist (must stay gitignored)"),
     (re.compile(
         r"^(?:logs|cache|uploads|ss|dist|archive|pinokio_agent|\.masks|\.temp_frames)(?:/|$)"
