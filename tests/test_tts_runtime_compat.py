@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import runpy
 import sys
 import tempfile
 import unittest
@@ -36,7 +37,11 @@ class ChatterboxCompatTests(unittest.TestCase):
         from transformers import LlamaConfig
         from transformers.cache_utils import DynamicCache
         from transformers.models.llama.modeling_llama import LlamaAttention, LlamaRotaryEmbedding
-        from models.TTS.chatterbox.models.t3.inference.alignment_stream_analyzer import forward_eager
+
+        # The package initializer loads optional speech codecs. Exercise the
+        # actual attention hook alone so CPU CI only needs torch and transformers.
+        analyzer = CHATTERBOX_TTS.parent / "models" / "t3" / "inference" / "alignment_stream_analyzer.py"
+        forward_eager = runpy.run_path(str(analyzer))["forward_eager"]
 
         config = LlamaConfig(hidden_size=32, num_attention_heads=4, num_key_value_heads=4,
                              intermediate_size=64, num_hidden_layers=1, vocab_size=16)
