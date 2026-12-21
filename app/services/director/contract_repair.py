@@ -774,6 +774,11 @@ def build_compact_source_physical_repair_request(
         + ". subject_id must be an exact stable character_id from the cast when "
         "those IDs are available. Props belong in actor-owned prop facts, never as "
         "cast entities.\n"
+        "- In continuous shots, retain an unchanged fact from the preceding closing "
+        "state even when its actor is offscreen; do not add that actor to "
+        "subjects_on_screen or invent an offscreen action. A new or changed fact and "
+        "every transition still require a visible actor with its exact stable ID. "
+        "Independent cuts and time jumps begin a new visible state.\n"
         "- Keep fact values compact state atoms of at most "
         + str(MAX_PHYSICAL_VALUE_CHARS)
         + " characters and transition actions concise. Put narrative motion only "

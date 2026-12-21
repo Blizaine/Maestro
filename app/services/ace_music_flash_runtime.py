@@ -46,8 +46,15 @@ _RUNTIME_ASSET_URL = (
     "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/download/"
     f"{RELEASE}/{_RUNTIME_ASSET_NAME}"
 )
-_RUNTIME_ASSET_SHA256 = "1a1982e825ebe60ac4088f393bdfd11f14eb8864d9f640ed6420a7e033697475"
-_RUNTIME_ASSET_SIZE = 4_117_900
+_RUNTIME_ASSET_SHA256 = "a51fa915f6fea56f34108bffb97d4d723f653d4cd276d5a19baed089f04093d4"
+_RUNTIME_ASSET_SIZE = 4_122_111
+# Upstream replaced the v0.1.0 Windows archive. Only download the current
+# revision. Keep working installations of the original verified binary.
+_RUNTIME_EXECUTABLES = {
+    _RUNTIME_ASSET_SHA256: "85d3a1cfd2a9169bef4a7fb6f54b675fe93350a59846ecc6d6580f704e30db03",
+    "1a1982e825ebe60ac4088f393bdfd11f14eb8864d9f640ed6420a7e033697475":
+        "081633e8b17a1eb5688065e3e17846509a4a1ab03767c56e2471a6affe29ab17",
+}
 
 _UV_VERSION = "0.13.12"
 _UV_ASSET_NAME = "uv-x86_64-pc-windows-msvc.zip"
@@ -350,7 +357,7 @@ def _install_archive_executable(
     _ensure_directory(executable.parent)
     if _is_link_or_reparse(executable):
         raise AceMusicFlashRuntimeError(f"Refusing to replace a linked executable: {executable}")
-    staging = executable.with_name(f".{executable.name}.{os.getpid()}.staging")
+    staging = executable.with_name(f".{executable.stem}.{os.getpid()}.staging.exe")
     staging.unlink(missing_ok=True)
     try:
         with zipfile.ZipFile(archive, "r") as bundle:
@@ -367,25 +374,26 @@ def _install_archive_executable(
                     target.write(chunk)
             if staging.stat().st_size != entry.file_size:
                 raise AceMusicFlashIntegrityError("The extracted acemusic.exe has an unexpected size.")
+        if _hash_file(staging, "sha256") != _RUNTIME_EXECUTABLES[_RUNTIME_ASSET_SHA256]:
+            raise AceMusicFlashIntegrityError("The extracted acemusic.exe failed SHA-256 verification.")
+        output = _run_command(
+            [str(staging), "--version"],
+            env=_subprocess_environment(_paths()),
+            cwd=executable.parent,
+            progress=progress,
+            cancelled=cancelled,
+            stage="Checking the ACE Music runtime",
+        )
+        if not re.search(rf"\bacemusic {re.escape(expected_version)}(?:\s|$)", output.lower()):
+            raise AceMusicFlashIntegrityError(
+                f"The official executable did not report ACE Music version {expected_version}."
+            )
         _check_cancelled(cancelled)
         os.replace(staging, executable)
     except (zipfile.BadZipFile, KeyError) as error:
         raise AceMusicFlashIntegrityError("The pinned ACE Music runtime archive is invalid.") from error
     finally:
         staging.unlink(missing_ok=True)
-
-    output = _run_command(
-        [str(executable), "--version"],
-        env=_subprocess_environment(_paths()),
-        cwd=executable.parent,
-        progress=progress,
-        cancelled=cancelled,
-        stage="Checking the ACE Music runtime",
-    )
-    if f"acemusic {expected_version}" not in output.lower():
-        raise AceMusicFlashIntegrityError(
-            f"The official executable did not report ACE Music version {expected_version}."
-        )
 
 
 def _install_uv(
@@ -442,6 +450,10 @@ def _install_uv(
 
 def _subprocess_environment(paths: dict[str, Path], *, port: int | None = None) -> dict[str, str]:
     env = os.environ.copy()
+    # ACE supplies --managed-python to its own uv. Inherited Pinokio
+    # preferences would give uv mutually exclusive Python selection flags.
+    for name in ("UV_PYTHON_PREFERENCE", "UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON"):
+        env.pop(name, None)
     private_values = {
         "ACEMUSIC_RUNTIME_DIR": paths["runtime"],
         "LOCALAPPDATA": paths["localappdata"],
@@ -712,14 +724,23 @@ def _read_ready_marker(paths: dict[str, Path]) -> dict[str, object] | None:
         return None
     if not isinstance(payload, dict):
         return None
+    asset = payload.get("runtime_asset_sha256")
+    expected = _RUNTIME_EXECUTABLES.get(asset) if isinstance(asset, str) else None
     if (
         payload.get("release") != RELEASE
-        or payload.get("runtime_asset_sha256") != _RUNTIME_ASSET_SHA256
+        or not expected
+        or payload.get("runtime_executable_sha256") != expected
         or payload.get("uv_version") != _UV_VERSION
         or payload.get("model_repository") != MODEL_REPOSITORY
         or payload.get("model_revision") != MODEL_REVISION
         or payload.get("model_manifest_sha256") != _MODEL_MANIFEST_SHA256
     ):
+        return None
+    binary = paths["binary"]
+    try:
+        if _is_link_or_reparse(binary) or not binary.is_file() or _hash_file(binary, "sha256") != expected:
+            return None
+    except OSError:
         return None
     return payload
 

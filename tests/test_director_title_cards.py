@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 
 from services.director.planners.base import BasePlanner  # noqa: E402
+from services.video_encoding import ffmpeg_sync_args  # noqa: E402
 from services.director.schema import ProductionPlan  # noqa: E402
 from services.director_pipeline import (  # noqa: E402
     _director_title_card_schema,
@@ -312,7 +313,7 @@ class _FFmpegConcatShim:
             "-filter_complex", filter_graph,
             "-map", "[v]", "-map", "[a]",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-            "-pix_fmt", "yuv420p", "-r", "12", "-vsync", "cfr",
+            "-pix_fmt", "yuv420p", "-r", "12", *ffmpeg_sync_args(self.ffmpeg),
             "-c:a", "aac", "-ar", "48000", "-ac", "2",
             "-movflags", "+faststart", str(output_path),
         ])

@@ -15,6 +15,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
+from services.video_encoding import ffmpeg_sync_args  # noqa: E402
 
 from postprocessing.kandinsky_upscale.video import (  # noqa: E402
     VideoValidationError,
@@ -131,7 +132,8 @@ def test_long_clip_uses_overlapping_blended_chunks_and_keeps_every_frame(tmp_pat
     assert chunk_sizes == [9, 9, 9, 5]
 
     raw = subprocess.run(
-        [FFMPEG, "-v", "error", "-i", str(destination), "-f", "rawvideo", "-pix_fmt", "rgb24", "-vsync", "0", "pipe:1"],
+        [FFMPEG, "-v", "error", "-i", str(destination), "-f", "rawvideo", "-pix_fmt", "rgb24",
+         *ffmpeg_sync_args(FFMPEG, "passthrough"), "pipe:1"],
         check=True,
         capture_output=True,
     ).stdout

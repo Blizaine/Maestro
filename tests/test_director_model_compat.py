@@ -18,6 +18,7 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from services import director_pipeline as pipeline  # noqa: E402
+from services import enhance_guides  # noqa: E402
 
 
 def test_director_hyperflow_child_replaces_inherited_sampling_and_preserves_audio():
@@ -42,6 +43,71 @@ def test_director_hyperflow_child_replaces_inherited_sampling_and_preserves_audi
     assert generator_settings["sample_solver"] == "euler"
     assert generator_settings["minimax_h3_turbo_mode"] is False
     assert generator_settings["audio_guide"] == "scene.wav"
+
+
+def test_director_ptd_full_and_pruned_children_restore_recipe_on_retry():
+    models = {
+        "ptd_full": _pika_h3_default_model("minimax_h3_ref2va_ptd_refasymopd.json"),
+        "ptd_pruned": _pika_h3_default_model("minimax_h3_ref2va_pruned_ptd_refasymopd.json"),
+    }
+    with patch.object(
+        pipeline, "_wgp", SimpleNamespace(get_model_def=lambda name: models[name]),
+    ), patch.object(
+        enhance_guides, "model_architecture",
+        side_effect=lambda name: models[name]["architecture"],
+    ):
+        for model_type in models:
+            params = {
+                "model_type": model_type,
+                "num_inference_steps": 4,
+                "sample_solver": "res_multistep",
+                "guidance_phases": 2,
+                "guidance_scale": 5.0,
+                "flow_shift": 3.0,
+                "audio_flow_shift": None,
+                "denoising_strength": 0.65,
+                "skip_steps_cache_type": "first_block",
+                "audio_guide": "director-song.wav",
+                "character_ref_paths": ["leo.png", "nia.png"],
+                "video_prompt": "Preserve the authored shot.",
+                "seed": 42,
+                "video_length": 97,
+                "per_clip_frames": [97, 124],
+                "custom": {"project_setting": "preserved"},
+            }
+            for attempt in range(2):
+                pipeline._prepare_director_generation_params(params)
+                assert params["num_inference_steps"] == 8
+                assert params["sample_solver"] == "euler"
+                assert params["guidance_phases"] == 1
+                assert params["guidance_scale"] == 1.0
+                assert params["flow_shift"] == 12.0
+                assert params["audio_flow_shift"] == 3.0
+                assert params["denoising_strength"] == 1.0
+                assert params["skip_steps_cache_type"] == ""
+                for key, expected in {
+                    "audio_guide": "director-song.wav",
+                    "character_ref_paths": ["leo.png", "nia.png"],
+                    "video_prompt": "Preserve the authored shot.",
+                    "seed": 42,
+                    "video_length": 97,
+                    "per_clip_frames": [97, 124],
+                    "custom": {"project_setting": "preserved"},
+                }.items():
+                    assert params[key] == expected, key
+                if attempt == 0:
+                    # A resumed/retried child can be rebuilt from stale
+                    # project settings, so normalization must run again.
+                    params.update({
+                        "num_inference_steps": 3,
+                        "sample_solver": "res_multistep",
+                        "guidance_phases": 2,
+                        "guidance_scale": 6.0,
+                        "flow_shift": 3.0,
+                        "audio_flow_shift": None,
+                        "denoising_strength": 0.5,
+                        "skip_steps_cache_type": "first_block",
+                    })
 
 
 from services.director_model_compat import (  # noqa: E402

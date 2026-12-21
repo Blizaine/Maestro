@@ -19,6 +19,7 @@ _APP_DIR = os.path.abspath(os.path.join(_HERE, "..", "app"))
 if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
+from services.video_encoding import ffmpeg_sync_args  # noqa: E402
 from services.editor_projects import (  # noqa: E402
     EditorProjectError,
     compile_editor_render,
@@ -154,7 +155,7 @@ class TestEditorAlphaExport(unittest.TestCase):
                 "-hide_banner",
                 "-loglevel", "error",
                 "-i", path,
-                "-vsync", "0",
+                *ffmpeg_sync_args(ffmpeg, "passthrough"),
                 "-f", "rawvideo",
                 "-pix_fmt", "rgba",
                 "pipe:1",
@@ -183,7 +184,7 @@ class TestEditorAlphaExport(unittest.TestCase):
                 "-hide_banner",
                 "-loglevel", "error",
                 "-i", path,
-                "-vsync", "0",
+                *ffmpeg_sync_args(ffmpeg, "passthrough"),
                 "-f", "rawvideo",
                 "-pix_fmt", "rgb24",
                 "pipe:1",

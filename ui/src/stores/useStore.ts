@@ -1155,6 +1155,12 @@ function _applyModelDefaults(
         overrides[field] = (d as Record<string, unknown>)[field]
       }
     }
+    // model_mode has model-specific types: number for some music and image
+    // models, string for speech languages and speakers. Reset it with the
+    // selected model's defaults unless the user changed it during this fetch.
+    if (!preserveEditsSince || Object.is(state.params.model_mode, preserveEditsSince.model_mode)) {
+      overrides.model_mode = d.model_mode ?? undefined
+    }
     if (!preserveEditsSince || state.params.custom_settings === preserveEditsSince.custom_settings) {
       overrides.custom_settings = _kreaCustomSettingsForModel(state.params.custom_settings, modelType, state.kreaIdentitySettingsPerModel)
     }

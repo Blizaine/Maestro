@@ -39,6 +39,17 @@ Runtime upgrades are explicit menu actions. A missing performance-runtime marker
 does not automatically run Update when you open the launcher. If offered,
 **Start with Compatibility Runtime** keeps the existing runtime available.
 
+### v4.6.1 (2026-12-21)
+
+- **ACE Music V1 Flash** installs again on Windows with the updated CLI.
+  ACE-Step accepts typed key and language settings.
+- **Director** can rejoin clips on newer FFmpeg builds, keeps continuity
+  when a character steps out of view and restores PTD settings on retries.
+- **H3 and speech** fixes cover pi-H3 DWD loading, the distilled Qwen3-VL
+  4B encoder, Face Refiner seams and several speech model defaults and loaders.
+
+[Full v4.6.1 release notes](docs/RELEASE_NOTES_V4.6.1.md) · [Detailed changes](CHANGELOG.md#461--2026-12-21)
+
 ### v4.6.0 (2026-12-14)
 
 - **Listen while you create.** Generate vocals or instrumentals locally with
@@ -345,7 +356,7 @@ the workload and hardware. The 8-GB laptop results cover selected workflows with
 
 The first video is always the slow one: install is ~10–20 min, then the first generation on each model downloads its weights (the default video model is ~18 GB). After that, weights are cached and only generation time applies. Maestro's auto-tune sizes the settings to your card on first launch so you don't have to.
 
-> ⚠ **Maestro v4.6.0 does not support local installation on macOS or generation on AMD GPUs.** Its generation pipeline requires NVIDIA CUDA.
+> ⚠ **Maestro v4.6.1 does not support local installation on macOS or generation on AMD GPUs.** Its generation pipeline requires NVIDIA CUDA.
 
 > ⚠ **Model downloads are large.** A typical install pulls **50–100 GB** of model weights on first launch. The full collection can exceed **300 GB**. Make sure you have headroom on the drive where Pinokio is installed. However, only models requested during generation will be downloaded. 
 

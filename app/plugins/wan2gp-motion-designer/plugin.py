@@ -374,6 +374,9 @@ class MotionDesignerPlugin(WAN2GPPlugin):
             return None
 
     def _transcode_video(self, source_path: Path, fps: int | float | None) -> Path:
+        from services.video_encoding import ffmpeg_sync_args
+
+        sync_flag, sync_mode = ffmpeg_sync_args("ffmpeg")
         frame_rate = max(int(fps), 1) if isinstance(fps, (int, float)) and fps else 16
         temp_path = source_path.with_suffix(".clean.webm")
         try:
@@ -386,8 +389,7 @@ class MotionDesignerPlugin(WAN2GPPlugin):
                     c="copy",
                     r=frame_rate,
                     **{
-                        "vsync": "cfr",
-                        "fps_mode": "cfr",
+                        sync_flag.lstrip("-"): sync_mode,
                         "fflags": "+genpts",
                         "copyts": None,
                     },

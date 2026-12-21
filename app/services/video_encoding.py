@@ -1,6 +1,8 @@
 """Lightweight video codec settings shared by native saves and joins."""
 
 import os
+import re
+import shutil
 import subprocess
 from functools import lru_cache
 
@@ -9,6 +11,28 @@ NVIDIA_VIDEO_ENCODERS = {
     "h264_nvenc": ("libx264_8", 19),
     "hevc_nvenc": ("libx265_28", 24),
 }
+
+
+@lru_cache(maxsize=16)
+def _legacy_video_sync(executable: str) -> bool:
+    """Use -vsync only for older FFmpeg builds which advertise it alone."""
+    try:
+        probe = subprocess.run(
+            [executable, "-hide_banner", "-h", "full"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+            timeout=6, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    flags = set(re.findall(r"(?m)^\s*-(vsync|fps_mode)\b", probe.stdout or ""))
+    return probe.returncode == 0 and flags == {"vsync"}
+
+
+def ffmpeg_sync_args(ffmpeg_bin: str, mode: str = "cfr") -> tuple[str, str]:
+    """Return an output option pair for the selected FFmpeg executable."""
+    if _legacy_video_sync(shutil.which(ffmpeg_bin) or ffmpeg_bin):
+        return "-vsync", "0" if mode == "passthrough" else mode
+    return "-fps_mode", mode
 
 
 @lru_cache(maxsize=16)

@@ -1056,6 +1056,54 @@ def _model_weight_groups(model_type: str, owned_only: bool = False) -> list:
     return groups
 
 
+def _handler_model_files(model_type: str) -> list:
+    """Chatterbox's handler owns all its weights, including the voice encoder."""
+    base_model_type = wgp.get_base_model_type(model_type)
+    # Other handlers can return auxiliary assets only. Their presence alone
+    # must never mark a missing model as downloaded.
+    if base_model_type != "chatterbox":
+        return []
+    handler = wgp.model_types_handlers.get(base_model_type)
+    if handler is None or not hasattr(handler, "query_model_files"):
+        return []
+
+    def compute_list(filename):
+        return [] if filename is None else [filename[filename.rfind("/") + 1:]]
+
+    files = handler.query_model_files(
+        compute_list, base_model_type, wgp.get_runtime_model_def(model_type)
+    )
+    if not files:
+        return []
+    return files if isinstance(files, list) else [files]
+
+
+def _handler_files_downloaded(file_defs: list) -> bool:
+    """Check handler-managed files using the same folder layout as download_models."""
+    checked_any = False
+    for one_repo in file_defs:
+        source_folders = one_repo.get("sourceFolderList") or []
+        files_by_folder = one_repo.get("fileList") or []
+        target_folders = one_repo.get("targetFolderList")
+        if target_folders is None:
+            target_folders = [None] * len(source_folders)
+        if len(source_folders) != len(files_by_folder) or len(target_folders) != len(source_folders):
+            return False
+        for target, source, files in zip(target_folders, source_folders, files_by_folder):
+            checked_any = True
+            folder_parts = [part for part in (target, source) if part]
+            if not files:
+                folder = os.path.join(*folder_parts) if folder_parts else ""
+                if wgp.fl.locate_folder(folder, error_if_none=False) is None:
+                    return False
+                continue
+            for name in files:
+                relative_path = os.path.join(*folder_parts, name) if folder_parts else name
+                if wgp.fl.locate_file(relative_path, error_if_none=False) is None:
+                    return False
+    return checked_any
+
+
 def _model_actual_file(filepath: str, filename: str) -> dict | None:
     """Count a file symlink's target for usage, but never grant deletion through it."""
     try:
@@ -1329,10 +1377,15 @@ def _check_model_downloaded(model_type: str) -> bool:
 
             return is_bundle_ready(int8=bool(model_def.get("ideogram46_int8")))
         groups = _model_weight_groups(model_type)
-        if not groups:
-            return False
-        if not all(_variant_group_downloaded(g, model_type=model_type) for g in groups):
-            return False
+        if groups:
+            if not all(_variant_group_downloaded(g, model_type=model_type) for g in groups):
+                return False
+        else:
+            # Some speech families declare no checkpoint URLs and download
+            # their complete model through query_model_files() instead.
+            file_defs = _handler_model_files(model_type)
+            if not file_defs or not _handler_files_downloaded(file_defs):
+                return False
         # Some edit pipelines split required conditioning weights out of the
         # main transformer/text-encoder groups. Krea 2 Edit cannot run without
         # its Qwen3-VL vision tower, so do not report it as ready until that
@@ -2106,11 +2159,18 @@ def _download_model_files(model_type: str):
             source_type_list.append(1)
             submodel_no_list.append(0)
 
+    downloaded_any = False
     for filename, source_type, submodel_no in zip(model_file_list, source_type_list, submodel_no_list):
         check_download_cancelled()
         if len(filename) == 0:
             continue
         wgp.download_models(filename, model_type, source_type, submodel_no)
+        downloaded_any = True
+    if not downloaded_any and wgp.get_base_model_type(model_type) == "chatterbox":
+        # Handler-managed models (such as Chatterbox) declare no checkpoint
+        # URL; load_models() reaches their weights through this same call.
+        check_download_cancelled()
+        wgp.download_models("", model_type, 0, -1)
 
     # Match Studio and generation's hardware-aware H3 encoder default.
     # The static definition names NVFP4; low-memory hosts use Q2_K instead.

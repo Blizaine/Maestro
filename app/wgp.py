@@ -7305,10 +7305,9 @@ def concatenate_multi_clip_videos(
     import math
     import json
     import time
-    from services.video_encoding import get_video_encoding as _get_video_encoding
+    from services.video_encoding import ffmpeg_sync_args, get_video_encoding as _get_video_encoding
 
     output_path = os.path.abspath(output_path)
-    output_path_ffmpeg = output_path.replace("\\", "/")
     ffmpeg_bin = os.environ.get("FFMPEG_BINARY", "ffmpeg")
     configured_video = globals().get("server_config", {})
     if not isinstance(configured_video, dict):
@@ -7678,16 +7677,22 @@ def concatenate_multi_clip_videos(
     # concatenated video duration = sum(clip_frames) / fps exactly,
     # keeping it aligned with the overlaid audio track.
     if detected_fps and detected_fps > 0:
-        cmd += ["-r", str(detected_fps), "-vsync", "cfr"]
+        cmd += ["-r", str(detected_fps), *ffmpeg_sync_args(ffmpeg_bin)]
 
-    cmd += video_encoding["ffmpeg_args"] + [output_path_ffmpeg]
+    # A rejoin may be replacing a previously successful export. Never let
+    # FFmpeg's -y truncate it before the new encode succeeds.
+    encode_path = output_path
+    if os.path.exists(output_path):
+        from uuid import uuid4
+        encode_path = os.path.join(os.path.dirname(output_path), f".rejoin-{uuid4().hex}{output_extension}")
+    cmd += video_encoding["ffmpeg_args"] + [encode_path.replace("\\", "/")]
 
     print(f"[Multi-Clip] Running: {' '.join(cmd[:6])} ... [{n} inputs] ... {' '.join(cmd[-8:])}")
 
     def _remove_partial_output():
         try:
-            if os.path.isfile(output_path):
-                os.remove(output_path)
+            if os.path.isfile(encode_path):
+                os.remove(encode_path)
         except OSError as cleanup_error:
             print(
                 f"[Multi-Clip] Warning: could not remove partial output: "
@@ -7751,8 +7756,10 @@ def concatenate_multi_clip_videos(
 
         # Verify output file has content; an ffmpeg zero-byte success is not a
         # usable artifact and must not survive without ownership metadata.
-        if os.path.isfile(output_path) and os.path.getsize(output_path) > 0:
-            size_mb = os.path.getsize(output_path) / (1024 * 1024)
+        if os.path.isfile(encode_path) and os.path.getsize(encode_path) > 0:
+            size_mb = os.path.getsize(encode_path) / (1024 * 1024)
+            if encode_path != output_path:
+                os.replace(encode_path, output_path)
             print(f"[Multi-Clip] Output: {size_mb:.1f} MB")
             return True
         else:

@@ -125,7 +125,7 @@ class MiniMaxH3Qwen3VL(nn.Module):
         self.config = config
         self.visual = Qwen3VLVisionModel._from_config(config.vision_config)
         self.model = Qwen3VLTextModel(config.text_config)
-        if consumer_quantized or distilled:
+        if consumer_quantized:
             source_embedding = self.model.embed_tokens
             self.model.embed_tokens = MiniMaxH3Int8Embedding(
                 source_embedding.num_embeddings,

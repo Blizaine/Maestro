@@ -221,7 +221,8 @@ export interface GenerateParams {
   temperature?: number
   top_k?: number
   top_p?: number
-  model_mode?: number
+  /** Numeric for image/music modes; a language or speaker id for speech models. */
+  model_mode?: number | string
   custom_settings?: Record<string, unknown>
   temporal_upsampling?: string
   // Loose params: backend accepts additional optional fields. Declared
@@ -1387,8 +1388,8 @@ export interface ModelOptions {
   qwen21_turbo_checkpoint?: boolean
   image_ref_inpaint?: boolean
   model_modes?: {
-    choices: [string, number][]
-    default: number
+    choices: [string, number | string][]
+    default: number | string
     label: string
     image_modes?: number[]
   } | null

@@ -190,6 +190,11 @@ class family_handler:
         }
         for key, value in defaults.items():
             ui_defaults.setdefault(key, value)
+        # Requests are merged onto primary settings, so model_mode can be
+        # missing or inherited as a numeric mode from another model.
+        model_mode = ui_defaults.get("model_mode")
+        if not isinstance(model_mode, str) or not model_mode.strip():
+            ui_defaults["model_mode"] = defaults["model_mode"]
 
         if settings_version < 2.44:
             ui_defaults["guidance_scale"] = 1.0

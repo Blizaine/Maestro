@@ -179,6 +179,8 @@ def extract_reference_video_window(
     frame, then held for the requested duration; the beginning is never replayed.
     """
 
+    from services.video_encoding import ffmpeg_sync_args
+
     start_time = max(0.0, float(start_time))
     duration = max(1.0 / max(1, int(target_fps)), float(duration))
     target_fps = max(1, int(target_fps))
@@ -211,7 +213,7 @@ def extract_reference_video_window(
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         "-ss", f"{seek_time:.6f}", "-i", source,
         "-map", "0:v:0", "-an", "-vf", filter_graph,
-        "-frames:v", str(frame_count), "-vsync", "cfr", "-r", str(target_fps),
+        "-frames:v", str(frame_count), *ffmpeg_sync_args("ffmpeg"), "-r", str(target_fps),
         "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
         "-movflags", "+faststart", "-f", "mp4",
     ]

@@ -71,6 +71,40 @@ class VideoEncodingCommandTests(unittest.TestCase):
         if app_path not in sys.path:
             sys.path.insert(0, app_path)
 
+    def test_sync_mode_is_probed_once_per_binary_and_defaults_to_current_syntax(self):
+        from services import video_encoding as ve
+        ve._legacy_video_sync.cache_clear()
+        self.addCleanup(ve._legacy_video_sync.cache_clear)
+        for name, help_text, flag in (
+            ("older", "-vsync              set mode", "-vsync"),
+            ("both", "-vsync OLD\n-fps_mode[:stream_specifier] MODE", "-fps_mode"),
+            ("modern", "-fps_mode MODE", "-fps_mode"),
+            ("unknown", "", "-fps_mode"),
+        ):
+            with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, stdout=help_text
+            )) as run:
+                self.assertEqual(ve.ffmpeg_sync_args(name), (flag, "cfr"))
+                self.assertEqual(ve.ffmpeg_sync_args(name, "passthrough"),
+                                 (flag, "0" if flag == "-vsync" else "passthrough"))
+                self.assertEqual(run.call_count, 1)
+
+    def test_failed_rejoin_preserves_last_successful_export(self):
+        with tempfile.TemporaryDirectory() as folder:
+            clip, output = Path(folder, "clip.mp4"), Path(folder, "final.mp4")
+            clip.write_bytes(b"source")
+            output.write_bytes(b"previous export")
+            def fail_encode(cmd, **kwargs):
+                if "-filter_complex" in cmd:
+                    Path(cmd[-1]).write_bytes(b"partial")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="error encoding")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            with mock.patch.object(subprocess, "run", side_effect=fail_encode):
+                self.assertFalse(_load_concat_function({})([str(clip)], str(output)))
+            self.assertEqual(clip.read_bytes(), b"source")
+            self.assertEqual(output.read_bytes(), b"previous export")
+            self.assertEqual(set(Path(folder).iterdir()), {clip, output})
+
     def test_opt_in_nvenc_uses_probed_encoder_or_software(self):
         from services import video_encoding
 
@@ -168,6 +202,8 @@ class VideoEncodingCommandTests(unittest.TestCase):
                 if executable not in ("ffmpeg", "ffmpeg.exe", "ffprobe", "ffprobe.exe"):
                     return original_run(command, *args, **kwargs)
                 commands.append(command)
+                if "-h" in command:
+                    return subprocess.CompletedProcess(command, 0, stdout="-fps_mode MODE", stderr="")
                 if "-show_streams" in command:
                     return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
                 if "-show_entries" in command:
@@ -192,6 +228,9 @@ class VideoEncodingCommandTests(unittest.TestCase):
                 command for command in commands if command[-1] in (str(explicit_path).replace("\\", "/"), str(fallback_path).replace("\\", "/"))
             ]
             self.assertEqual(len(output_commands), 2)
+            for cmd in output_commands:
+                self.assertIn("-fps_mode", cmd)
+                self.assertNotIn("-vsync", cmd)
             self.assertEqual(
                 output_commands[0][output_commands[0].index("-c:v"):],
                 ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10",
@@ -364,10 +403,11 @@ class VideoEncodingCommandTests(unittest.TestCase):
             self.assertEqual(int(video["nb_read_frames"]), 10)
             self.assertTrue(any(stream["codec_type"] == "audio" for stream in streams))
 
+            from services.video_encoding import ffmpeg_sync_args
             last_frame = subprocess.run(
                 [
                     FFMPEG, "-v", "error", "-i", str(output_path),
-                    "-vf", r"select=eq(n\,9)", "-vsync", "0", "-frames:v", "1",
+                    "-vf", r"select=eq(n\,9)", *ffmpeg_sync_args(FFMPEG, "passthrough"), "-frames:v", "1",
                     "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
                 ],
                 capture_output=True,

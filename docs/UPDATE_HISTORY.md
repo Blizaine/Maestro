@@ -4,6 +4,15 @@ Every public release announcement from Maestro's first public release onward, ne
 
 [Back to the README](../README.md#updates) · [Detailed changelog](../CHANGELOG.md)
 
+### v4.6.1 (2026-12-21)
+
+This maintenance release fixes Windows ACE Music V1 Flash installation,
+ACE-Step text fields, Director continuity checks, PTD retries and video
+rejoining on newer FFmpeg versions. It also fixes pi-H3 DWD and distilled
+Qwen3-VL 4B loading, Face Refiner crop seams and speech model compatibility.
+
+[Full v4.6.1 release notes](RELEASE_NOTES_V4.6.1.md) · [Detailed changes](../CHANGELOG.md#461--2026-12-21)
+
 ### v4.6.0 (2026-12-14)
 
 On Windows x64 with an NVIDIA GPU, generate songs with ACE Music V1 Flash

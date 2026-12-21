@@ -226,8 +226,13 @@ def physical_state_contract_instructions() -> str:
 
     return (
         "PHYSICAL STATE CONTRACT:\n"
-        "- Use the exact stable character_id from subjects_on_screen as subject_id; "
-        "copy each ID exactly wherever the same actor appears. For support/contact, "
+        "- Use the exact stable character_id from subjects_on_screen as subject_id "
+        "for visible actors; copy each ID exactly wherever the same actor appears. "
+        "Across continuous shots, carry each unchanged fact from the preceding closing "
+        "state even when its actor is offscreen. Keep that actor out of "
+        "subjects_on_screen unless visible, and do not invent an offscreen action. "
+        "Any new or changed fact and every transition still needs a valid visible actor "
+        "ID. For support/contact, "
         "subject_id is the actor whose relation is being stated, and the counterpart "
         "belongs in the short value. Never invent prop IDs or treat a prop as cast; "
         "put a prop in the actor-owned prop fact instead.\n"
@@ -1679,8 +1684,13 @@ def source_physical_state_issues(
     return issues
 
 
-def physical_state_subject_issues(row: Any, *, index: int = 0) -> list[str]:
-    """Reject physical-state owners that are not stable visible actor IDs."""
+def physical_state_subject_issues(
+    row: Any,
+    *,
+    index: int = 0,
+    carried_facts: Sequence[Mapping[str, Any]] = (),
+) -> list[str]:
+    """Reject non-visible owners except unchanged facts carried across shots."""
 
     if not isinstance(row, Mapping):
         return []
@@ -1702,12 +1712,37 @@ def physical_state_subject_issues(row: Any, *, index: int = 0) -> list[str]:
         return []
     if state is None:
         return []
+    inherited = {
+        (
+            _text_key(str(fact["subject_id"])),
+            str(fact["predicate"]),
+        ): _text_key(str(fact["value"]))
+        for fact in carried_facts
+        if isinstance(fact, Mapping)
+        and isinstance(fact.get("subject_id"), str)
+        and isinstance(fact.get("predicate"), str)
+        and isinstance(fact.get("value"), str)
+    }
     issues: list[str] = []
     seen: set[str] = set()
-    for facts in (state["opening"], state["closing"], state["transitions"]):
+    # Only an unchanged endpoint fact may remain owned by an offscreen actor.
+    # A transition is a new action and must always name a visible stable ID.
+    for facts, allow_inherited in (
+        (state["opening"], True),
+        (state["closing"], True),
+        (state["transitions"], False),
+    ):
         for fact in facts:
             subject_id = str(fact["subject_id"])
             key = _text_key(subject_id)
+            if allow_inherited:
+                inherited_value = inherited.get(
+                    (key, str(fact["predicate"])),
+                )
+                if inherited_value is not None and inherited_value == _text_key(
+                    str(fact["value"])
+                ):
+                    continue
             if key in stable_ids or key in seen:
                 continue
             seen.add(key)
@@ -1744,6 +1779,7 @@ def validate_physical_state_sequence(
         return [f"initial physical state: {exc}"]
     current = _facts_by_key(normalized_initial)
     active = bool(current)
+    has_prior_state = False
 
     for index, raw_row in enumerate(rows or []):
         if not isinstance(raw_row, Mapping):
@@ -1764,7 +1800,6 @@ def validate_physical_state_sequence(
             continue
         if state is None:
             continue
-        issues.extend(physical_state_subject_issues(raw_row, index=index))
         has_declared_facts = bool(
             state["opening"] or state["transitions"] or state["closing"]
         )
@@ -1776,6 +1811,15 @@ def validate_physical_state_sequence(
         issues.extend(_support_cycle_issues(opening, label, "opening"))
         issues.extend(_support_cycle_issues(closing, label, "closing"))
         discontinuity = state["continuity"] in {"independent", "time_jump"}
+        issues.extend(physical_state_subject_issues(
+            raw_row,
+            index=index,
+            carried_facts=(
+                tuple(current.values())
+                if has_prior_state and not discontinuity
+                else ()
+            ),
+        ))
 
         if discontinuity:
             planned_strategy = str(
@@ -1874,6 +1918,7 @@ def validate_physical_state_sequence(
                     f"{expected['subject_id']} {expected['predicate']}, but "
                     f"closing declares {declared['value']!r}"
                 )
+        has_prior_state = has_prior_state or has_declared_facts
 
     return issues
 

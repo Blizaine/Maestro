@@ -5141,6 +5141,32 @@ def all(pipe_or_dict_of_modules, pinnedMemory = False, pinnedPEFTLora = False, p
         raise error from None
 
 
+def _assert_model_parameter_dtype(
+    model_id,
+    module_name,
+    module,
+    parameter_name,
+    expected_dtype,
+    actual_dtype,
+):
+    """Raise a profile error with the exact unquantized parameter that differs."""
+
+    if expected_dtype == actual_dtype:
+        return
+    module_path = module_name or "<root>"
+    parameter_path = (
+        f"{module_name}.{parameter_name}"
+        if module_name
+        else parameter_name
+    )
+    raise AssertionError(
+        "MMGP model dtype mismatch: "
+        f"model={model_id!r}, module={module_path!r} "
+        f"({type(module).__name__}), parameter={parameter_path!r}, "
+        f"expected={expected_dtype}, actual={actual_dtype}."
+    )
+
+
 def _configure(self, pipe_or_dict_of_modules, pinnedMemory = False, pinnedPEFTLora = False, partialPinning = False, loras = None, quantizeTransformer = True,  extraModelsToQuantize = None, quantizationType = qint8, budgets= 0, workingVRAM = None, asyncTransfers = True, compile = False, convertWeightsFloatTo = torch.bfloat16, perc_reserved_mem_max = 0, coTenantsMap = None, vram_safety_coefficient = 0.8, compile_mode ="default", verboseLevel = -1, loading_callback=None, prefetchWindow = None, smartPinning = None, readAhead = False, autoPreload = False):
     """Hook to a pipeline or a group of modules in order to reduce their VRAM requirements:
     pipe_or_dict_of_modules : the pipeline object or a dictionary of modules of the model
@@ -5326,9 +5352,14 @@ def _configure(self, pipe_or_dict_of_modules, pinnedMemory = False, pinnedPEFTLo
                         if model_dtype is None:
                             model_dtype = dtype
                         else:
-                            if model_dtype != dtype:
-                                pass
-                            assert model_dtype == dtype
+                            _assert_model_parameter_dtype(
+                                model_id,
+                                module_name,
+                                m,
+                                n,
+                                model_dtype,
+                                dtype,
+                            )
                     current_model_size +=  torch.numel(p.data) * p.data.element_size()
         if model_dtype is None:
             model_dtype = model_convertWeightsFloatTo if model_convertWeightsFloatTo is not None else torch.bfloat16

@@ -1564,7 +1564,26 @@ def _prepare_director_generation_params(params: dict) -> None:
     model_def = (getter(model_type) or {}) if callable(getter) else {}
     if model_def.get("minimax_h3_fused_turbo") and params.get("self_refiner_setting"):
         params["sample_solver"] = "euler"
-    if model_def.get("minimax_h3_hyperflow_flash"):
+    ptd_refasymopd = model_def.get(
+        "minimax_h3_ptd_refasymopd", model_def.get("ptd", False),
+    ) is True
+    if ptd_refasymopd:
+        from models.minimax_h3.ptd import PTD_NUM_STEPS
+
+        # Saved Director jobs can retain ordinary H3 or HyperFlow values after
+        # a model switch. Restore PTD's checkpoint-owned recipe for each child
+        # submission, including resumed projects and retries.
+        params.update({
+            "num_inference_steps": PTD_NUM_STEPS,
+            "sample_solver": "euler",
+            "guidance_phases": 1,
+            "guidance_scale": 1.0,
+            "flow_shift": 12.0,
+            "audio_flow_shift": 3.0,
+            "denoising_strength": 1.0,
+            "skip_steps_cache_type": "",
+        })
+    elif model_def.get("minimax_h3_hyperflow_flash"):
         from models.minimax_h3.hyperflow_flash import apply_flash_sampling_defaults
 
         # Director projects may retain Studio-independent or previous-model

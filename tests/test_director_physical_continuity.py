@@ -595,6 +595,105 @@ class PhysicalContinuityTests(unittest.TestCase):
         self.assertEqual(validate_physical_state_sequence([first, time_jump]), [])
         self.assertIn("intentional time jump", format_physical_state_for_prompt(time_jump["physical_state"]))
 
+    def test_continuous_offscreen_actor_facts_carry_until_reentry(self):
+        leo = fact("leo", "grounded", "grounded")
+        nia = fact("nia", "grounded", "grounded")
+        rows = [
+            {
+                "subjects_on_screen": [
+                    {"character_id": "leo"},
+                    {"character_id": "nia"},
+                ],
+                "physical_state": physical_state([leo, nia]),
+            },
+            {
+                "subjects_on_screen": [{"character_id": "nia"}],
+                "physical_state": physical_state([leo, nia]),
+            },
+            {
+                "subjects_on_screen": [{"character_id": "nia"}],
+                "physical_state": physical_state([leo, nia]),
+            },
+            {
+                "subjects_on_screen": [
+                    {"character_id": "leo"},
+                    {"character_id": "nia"},
+                ],
+                "physical_state": physical_state([leo, nia]),
+            },
+        ]
+
+        self.assertEqual(validate_physical_state_sequence(rows), [])
+        self.assertEqual(
+            [subject["character_id"] for subject in rows[1]["subjects_on_screen"]],
+            ["nia"],
+        )
+
+    def test_offscreen_transitions_new_facts_and_unknown_ids_remain_strict(self):
+        leo = fact("leo", "grounded", "grounded")
+        nia = fact("nia", "grounded", "grounded")
+        first = {
+            "subjects_on_screen": [
+                {"character_id": "leo"},
+                {"character_id": "nia"},
+            ],
+            "physical_state": physical_state([leo, nia]),
+        }
+        offscreen_action = {
+            "subjects_on_screen": [{"character_id": "nia"}],
+            "physical_state": physical_state(
+                [leo, nia],
+                [transition("leo", "grounded", "grounded", "airborne", "Leo takes off")],
+                [fact("leo", "grounded", "airborne"), nia],
+            ),
+        }
+        issues = validate_physical_state_sequence([first, offscreen_action])
+        self.assertTrue(any("subject_id 'leo' is not a stable visible actor ID" in issue for issue in issues), issues)
+
+        invented = {
+            "subjects_on_screen": [{"character_id": "nia"}],
+            "physical_state": physical_state([leo, nia, fact("unknown", "grounded", "grounded")]),
+        }
+        issues = validate_physical_state_sequence([first, invented])
+        self.assertTrue(any("subject_id 'unknown' is not a stable visible actor ID" in issue for issue in issues), issues)
+
+        changed_offscreen_fact = {
+            "subjects_on_screen": [{"character_id": "nia"}],
+            "physical_state": physical_state([
+                fact("leo", "grounded", "airborne"), nia,
+            ]),
+        }
+        issues = validate_physical_state_sequence([first, changed_offscreen_fact])
+        self.assertTrue(any("subject_id 'leo' is not a stable visible actor ID" in issue for issue in issues), issues)
+
+    def test_independent_cut_and_time_jump_do_not_inherit_offscreen_exemption(self):
+        first = {
+            "subjects_on_screen": [{"character_id": "leo"}],
+            "physical_state": physical_state([fact("leo", "grounded", "grounded")]),
+        }
+        independent = {
+            "continuity_strategy": "independent",
+            "subjects_on_screen": [{"character_id": "nia"}],
+            "physical_state": physical_state(
+                [fact("nia", "grounded", "grounded")], continuity="independent",
+            ),
+        }
+        self.assertEqual(validate_physical_state_sequence([first, independent]), [])
+
+        time_jump = {
+            "continuity_strategy": "independent",
+            "subjects_on_screen": [{"character_id": "nia"}],
+            "physical_state": physical_state(
+                [
+                    fact("leo", "grounded", "grounded"),
+                    fact("nia", "grounded", "grounded"),
+                ],
+                continuity="time_jump",
+            ),
+        }
+        issues = validate_physical_state_sequence([first, time_jump])
+        self.assertTrue(any("subject_id 'leo' is not a stable visible actor ID" in issue for issue in issues), issues)
+
     def test_declared_physical_cut_must_match_the_planned_cut_strategy(self):
         first = {"physical_state": physical_state(
             [fact("actor_a", "support", "standing on platform")],

@@ -42,6 +42,8 @@ mapping. Face numbers refer to those thumbnails, not prompt speaker order.
 
 - Default strength: **75%**. Lower it for a gentler pass; stronger refinement
   can alter facial details or expression.
+- In tight close-ups, feathering also softens the edge of the refinement
+  window inside the image. Detail is preserved up to the outer frame.
 - Default: **4 steps**, adjustable through 8.
 - Default window: **10.1 seconds**. Use 5.2 seconds for less VRAM or 14.4 seconds
   for longer context. Longer videos use overlapping windows and separate

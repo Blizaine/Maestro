@@ -190,7 +190,9 @@ class FastH3RecipeTests(unittest.TestCase):
             observed.clear()
             with patch("models.minimax_h3.transformer.MINIMAX_H3_ACTIVATION_CHUNK_TOKENS", 2):
                 split_result = module([hidden])
-            self.assertTrue(torch.allclose(split_result, result))
+            # Split and fused FP32 matrix products can round differently
+            # near zero. Check the raw gate exactly below.
+            torch.testing.assert_close(split_result, result, rtol=1e-5, atol=5e-7)
             self.assertTrue(torch.equal(observed[0][3], torch.full((1, 3, 1, 128), 16.0)))
 
 

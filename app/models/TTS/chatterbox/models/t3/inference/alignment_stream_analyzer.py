@@ -37,8 +37,13 @@ def forward_eager(
     attention_mask,
     past_key_value = None,
     cache_position= None,
+    past_key_values = None,
     **kwargs,
 ):
+    # transformers >= 4.56 passes the cache as past_key_values. Without this
+    # alias the alignment probe sees only the current token at cached steps.
+    if past_key_value is None:
+        past_key_value = past_key_values
 
     def rotate_half(x):
         x1 = x[..., : x.shape[-1] // 2]

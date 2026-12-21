@@ -1164,6 +1164,53 @@ def probe_h3_checkpoint(
     }
 
 
+def _preprocess_conditioner_checkpoint(
+    state_dict,
+    quantization_map=None,
+    tied_weights_map=None,
+    *,
+    variant: str,
+):
+    """Normalize Qwen namespaces and preprocess only the NVFP4 embedding.
+
+    The distilled 4B token table needs its explicit ConvRot marker so MMGP's
+    embedding handler can undo the row rotation after lookup. NVFP4 uses a
+    plain row-scaled INT8 table, which keeps the existing preprocessing path.
+    """
+
+    state_dict, quantization_map, tied_weights_map = (
+        _normalize_conditioner_checkpoint_namespaces(
+            state_dict,
+            quantization_map,
+            tied_weights_map,
+        )
+    )
+    if variant == "nvfp4_awq":
+        state_dict = preprocess_conditioner_state_dict(state_dict)
+    return state_dict, quantization_map, tied_weights_map
+
+
+def _resolve_dwd_weight_overrides(state_dict, quantization_map, tied_weights_map):
+    """Give each trained DWD projection precedence over the matching base weight.
+
+    MMGP converts each file before merging it. ConvRot writes weight._data
+    and weight._scale, so a scaled FP8 or dense base's plain weight survives
+    the merge and would take precedence when loading the module.
+    """
+    for name, config in quantization_map.items():
+        weight = name + ".weight"
+        if config.get("weights") != "qint8_convrot" or weight not in state_dict:
+            continue
+        if not all(key in state_dict for key in (
+            weight + "._data", weight + "._scale", name + ".convrot_group_size",
+        )):
+            raise ValueError(f"Incomplete pi-H3 DWD ConvRot override for {name!r}.")
+        del state_dict[weight]
+        state_dict.pop(name + ".weight_scale", None)
+        state_dict.pop(name + ".comfy_quant", None)
+    return state_dict, quantization_map, tied_weights_map
+
+
 def _lock_fp32_adaln_modules(transformer, module_names) -> None:
     """Keep checkpoint-FP32 compressed AdaLN projections at their source dtype."""
 
@@ -1384,6 +1431,7 @@ def _load_transformer(
             _strip_transformer_wrappers,
             interleave_qkv=qkv_layout == "interleaved",
         ),
+        postprocess_sd=_resolve_dwd_weight_overrides if dwd_steps is not None else None,
         fused_split_map=split_map,
     )
     transformer._model_dtype = dtype
@@ -1437,16 +1485,12 @@ def _load_conditioner(
         )
 
     def preprocess_checkpoint(state_dict, quantization_map=None, tied_weights_map=None):
-        state_dict, quantization_map, tied_weights_map = (
-            _normalize_conditioner_checkpoint_namespaces(
-                state_dict,
-                quantization_map,
-                tied_weights_map,
-            )
+        return _preprocess_conditioner_checkpoint(
+            state_dict,
+            quantization_map,
+            tied_weights_map,
+            variant=variant,
         )
-        if variant == "nvfp4_awq" or distilled:
-            state_dict = preprocess_conditioner_state_dict(state_dict)
-        return state_dict, quantization_map, tied_weights_map
 
     offload.load_model_data(
         qwen,

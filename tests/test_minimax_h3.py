@@ -3346,10 +3346,14 @@ class TestMiniMaxH3RuntimeSource(unittest.TestCase):
         conditioner = _read(_CONDITIONER_PATH)
         checkpoint = _read(_CHECKPOINT_PATH)
         self.assertIn("_normalize_conditioner_checkpoint_namespaces", main)
-        self.assertIn('if variant == "nvfp4_awq" or distilled:', main)
+        self.assertIn("def _preprocess_conditioner_checkpoint(", main)
+        self.assertNotIn('if variant == "nvfp4_awq" or distilled:', main)
+        self.assertIn("variant=variant,", main)
         self.assertIn("state_dict = preprocess_conditioner_state_dict(state_dict)", main)
         self.assertIn("preprocess_sd=preprocess_checkpoint", main)
-        self.assertIn("consumer_quantized=variant == \"nvfp4_awq\"", main)
+        self.assertIn('consumer_quantized=variant == "nvfp4_awq"', main)
+        self.assertIn("        if consumer_quantized:\n            source_embedding = self.model.embed_tokens", conditioner)
+        self.assertNotIn("if consumer_quantized or distilled:", conditioner)
         self.assertIn("qwen.model._model_dtype = dtype", main)
         self.assertIn("qwen.visual._model_dtype = dtype", main)
         self.assertIn('gguf_vision_autocast=variant.startswith("gguf_")', main)
@@ -5514,6 +5518,199 @@ class TestMiniMaxH3RuntimeMath(unittest.TestCase):
         self.assertEqual(model.linear._convrot_group_size, 4)
         self.assertTrue(self.torch.allclose(actual, expected))
 
+    def test_dwd_convrot_overrides_scaled_fp8_and_dense_base_projections(self):
+        from mmgp import offload, quant_router
+        from models.minimax_h3.minimax_h3_main import _resolve_dwd_weight_overrides
+
+        torch = self.torch
+        quant_router.register_handler("shared.qtypes.scaled_fp8")
+        quant_router.register_handler("shared.qtypes.int8_convrot")
+        marker = torch.tensor(list(json.dumps({
+            "format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 64,
+        }).encode()), dtype=torch.uint8)
+        for base_dtype in (torch.float8_e4m3fn, torch.bfloat16):
+            with self.subTest(base_dtype=base_dtype):
+                model = torch.nn.Module()
+                model.proj = torch.nn.Linear(64, 2, bias=False)
+                model.other = torch.nn.Linear(64, 2, bias=False)
+                model.requires_grad_(False)
+                base = {
+                    "proj.weight": torch.zeros((2, 64), dtype=base_dtype),
+                    "other.weight": torch.full((2, 64), 2.0),
+                }
+                if base_dtype == torch.float8_e4m3fn:
+                    base["proj.weight_scale"] = torch.tensor(0.1)
+                    base["proj.input_scale"] = torch.tensor(1.)
+                    base["proj.comfy_quant"] = torch.tensor(list(b'{"format":"float8_e4m3fn"}'), dtype=torch.uint8)
+                replacement = torch.eye(2, 64, dtype=torch.int8)
+                head = {
+                    "proj.weight": replacement,
+                    "proj.weight_scale": torch.ones((2, 1)),
+                    "proj.comfy_quant": marker,
+                }
+                offload.load_model_data(
+                    model, [(base, None), (head, None)], default_dtype=torch.bfloat16,
+                    postprocess_sd=_resolve_dwd_weight_overrides, verboseLevel=0,
+                )
+                self.assertTrue(torch.equal(model.proj.weight._data, replacement))
+                self.assertEqual(model.proj._convrot_group_size, 64)
+                self.assertTrue(torch.all(model.other.weight == 2))
+                self.assertEqual(model.other.weight.dtype, torch.bfloat16)
+
+    def test_dwd_incomplete_override_cannot_silently_use_the_base(self):
+        from models.minimax_h3.minimax_h3_main import _resolve_dwd_weight_overrides
+
+        with self.assertRaisesRegex(ValueError, "Incomplete.*proj"):
+            _resolve_dwd_weight_overrides(
+                {"proj.weight": self.torch.zeros(2, 2)},
+                {"proj": {"weights": "qint8_convrot"}}, {},
+            )
+
+    def test_distilled_qwen3_vl_loads_convrot_embedding_and_decodes_rows(self):
+        from mmgp import offload, quant_router
+        from models.minimax_h3 import conditioner as h3_conditioner
+        from models.minimax_h3.minimax_h3_main import (
+            _preprocess_conditioner_checkpoint,
+        )
+        from shared.qtypes import int8_convrot
+
+        quant_router.register_handler("shared.qtypes.int8_convrot")
+        torch_module = self.torch
+
+        class TinyTextModel(torch_module.nn.Module):
+            def __init__(self, _config):
+                super().__init__()
+                self.embed_tokens = torch_module.nn.Embedding(
+                    4, 64, dtype=torch_module.bfloat16
+                )
+
+        config = types.SimpleNamespace(
+            vision_config=object(),
+            text_config=types.SimpleNamespace(hidden_size=4),
+        )
+        with (
+            mock.patch.object(
+                h3_conditioner.Qwen3VLVisionModel,
+                "_from_config",
+                return_value=self.torch.nn.Identity(),
+            ),
+            mock.patch.object(
+                h3_conditioner, "Qwen3VLTextModel", TinyTextModel
+            ),
+        ):
+            qwen = h3_conditioner.MiniMaxH3Qwen3VL(
+                config,
+                dtype=self.torch.bfloat16,
+                consumer_quantized=False,
+                distilled=True,
+            )
+
+        self.assertIsInstance(qwen.model.embed_tokens, self.torch.nn.Embedding)
+        self.assertNotIsInstance(
+            qwen.model.embed_tokens, h3_conditioner.MiniMaxH3Int8Embedding
+        )
+        expected_rows = self.torch.zeros((4, 64), dtype=self.torch.bfloat16)
+        expected_rows[0, 0] = 1
+        expected_rows[1, 1] = 2
+        expected_rows[2, 2] = -3
+        expected_rows[3, 3] = 4
+        with self.torch.no_grad():
+            qwen.model.embed_tokens.weight.copy_(expected_rows)
+
+        rotated_rows = int8_convrot._rotate_activation(
+            expected_rows.float(), 64
+        )
+        row_scales = self.torch.full((4, 1), 0.125, dtype=self.torch.float32)
+        quantized_rows = self.torch.round(
+            rotated_rows / row_scales
+        ).to(self.torch.int8)
+        marker = self.torch.tensor(
+            list(
+                json.dumps(
+                    {
+                        "format": "int8_tensorwise",
+                        "convrot": True,
+                        "convrot_groupsize": 64,
+                    }
+                ).encode("utf-8")
+            ),
+            dtype=self.torch.uint8,
+        )
+        state_dict = {
+            name: tensor.detach().clone()
+            for name, tensor in qwen.state_dict().items()
+            if name != "model.embed_tokens.weight"
+        }
+        state_dict.update(
+            {
+                "model.embed_tokens.weight": quantized_rows,
+                "model.embed_tokens.weight_scale": row_scales,
+                "model.embed_tokens.comfy_quant": marker,
+            }
+        )
+        state_dict, _, _ = _preprocess_conditioner_checkpoint(
+            state_dict,
+            variant="distilled_4b",
+        )
+        self.assertIn("model.embed_tokens.comfy_quant", state_dict)
+
+        # Keep strict loading enabled: this exercises MMGP's ConvRot embedding
+        # handler and catches the old missing embed_tokens keys failure.
+        offload.load_model_data(
+            qwen,
+            (state_dict, None),
+            default_dtype=self.torch.bfloat16,
+            verboseLevel=0,
+        )
+
+        input_ids = self.torch.tensor([[0, 1, 2, 3]])
+        actual_rows = qwen.model.embed_tokens(input_ids)
+        self.assertEqual(qwen.model.embed_tokens._convrot_group_size, 64)
+        self.assertTrue(self.torch.isfinite(actual_rows).all())
+        self.assertTrue(
+            self.torch.equal(actual_rows, expected_rows[input_ids])
+        )
+        row_scale_only = (
+            self.torch.nn.functional.embedding(input_ids, quantized_rows).float()
+            * row_scales[input_ids]
+        )
+        self.assertFalse(
+            self.torch.equal(row_scale_only.to(self.torch.bfloat16), actual_rows)
+        )
+
+    def test_mmgp_dtype_mismatch_diagnostic_names_model_module_and_parameter(self):
+        from mmgp import offload
+
+        module = self.torch.nn.Linear(4, 4, dtype=self.torch.float16)
+        with self.assertRaises(AssertionError) as raised:
+            offload._assert_model_parameter_dtype(
+                "transformer",
+                "dwd_head.refiner.feature_expand",
+                module,
+                "weight",
+                self.torch.float16,
+                self.torch.bfloat16,
+            )
+
+        message = str(raised.exception)
+        self.assertIn("model='transformer'", message)
+        self.assertIn("module='dwd_head.refiner.feature_expand'", message)
+        self.assertIn(
+            "parameter='dwd_head.refiner.feature_expand.weight'", message
+        )
+        self.assertIn("expected=torch.float16", message)
+        self.assertIn("actual=torch.bfloat16", message)
+        self.assertIsNone(
+            offload._assert_model_parameter_dtype(
+                "transformer",
+                "dwd_head.refiner.feature_expand",
+                module,
+                "weight",
+                self.torch.float16,
+                self.torch.float16,
+            )
+        )
+
     def test_full_h3_convrot_lora_keeps_native_rotation_and_uses_raw_input(self):
         from mmgp import offload, quant_router
         from shared.qtypes import int8_convrot
@@ -5749,8 +5946,10 @@ class TestMiniMaxH3RuntimeMath(unittest.TestCase):
         self.assertTrue(pruned._turbo_lora_active)
 
     def test_row_scaled_int8_embedding_loads_and_dequantizes_selected_rows(self):
-        from models.minimax_h3.checkpoint import preprocess_conditioner_state_dict
         from models.minimax_h3.conditioner import MiniMaxH3Int8Embedding
+        from models.minimax_h3.minimax_h3_main import (
+            _preprocess_conditioner_checkpoint,
+        )
 
         weight = self.torch.tensor(
             [[1, -2, 3], [4, 5, -6], [-7, 8, 9], [10, -11, 12]],
@@ -5766,7 +5965,10 @@ class TestMiniMaxH3RuntimeMath(unittest.TestCase):
             "model.embed_tokens.weight": weight.clone(),
             "model.embed_tokens.weight_scale": scales.clone(),
         }
-        processed = preprocess_conditioner_state_dict(state_dict)
+        processed, _, _ = _preprocess_conditioner_checkpoint(
+            state_dict,
+            variant="nvfp4_awq",
+        )
         self.assertNotIn("model.embed_tokens.comfy_quant", processed)
         self.assertEqual(tuple(processed["model.embed_tokens.weight_scale"].shape), (4, 1))
 

@@ -153,6 +153,7 @@ jobs:
         run: >-
           python -m pytest -q
           tests/test_ace_music_flash_generation.py
+          tests/test_ace_music_flash_install.py
           tests/test_ace_music_flash_residency.py
           tests/test_ace_music_flash_storage.py
           tests/test_model_delete_safety.py
@@ -168,6 +169,7 @@ jobs:
           tests/test_h3_remote_schema.py
           tests/test_h3_camera_card_sound_effects.py
           tests/test_h3_speaker_compatibility.py
+          tests/test_director_model_compat.py::test_director_ptd_full_and_pruned_children_restore_recipe_on_retry
           tests/test_h3_speech_attribution.py
           tests/test_h3_reference_handoff.py
           tests/test_win_safe_replace.py
@@ -290,6 +292,7 @@ jobs:
           node tests/ui/pika_flex_duration.cjs
           node tests/ui/workflow_menu_position.cjs
           node tests/ui/studio_explicit_aspect.cjs
+          node tests/ui/ace_step_custom_settings.cjs
       - name: Install FFmpeg for web media fixtures
         run: |
           if ! command -v ffmpeg >/dev/null; then
