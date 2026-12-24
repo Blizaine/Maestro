@@ -117,6 +117,8 @@ def model_accepts_adapter(model_type: str, model_def: dict, base_model: str) -> 
     if route == ("minimax_h3",):
         return not model_def.get("audio_only") and (runtime == "minimax_h3" or runtime.startswith("minimax_h3_"))
     if route[0] in {"krea2_raw", "krea2_turbo"}:
+        if model_def.get("krea_identity_variant"):
+            return runtime.removesuffix("_edit") in route
         return runtime in {"krea2_raw", "krea2_turbo"}
     if runtime == "ming_image_0_1_design":
         # The two releases share a handler. Respect the creator's base version.

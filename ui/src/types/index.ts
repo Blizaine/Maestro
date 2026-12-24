@@ -40,6 +40,7 @@ export interface GenerationPreviewSupport {
 }
 
 export interface ModelDef {
+  krea_identity_variants?: import('../lib/kreaIdentityControls').KreaVariant[]
   model_type: string
   name: string
   description?: string
@@ -1194,6 +1195,7 @@ export interface SlidingWindowMemoryPolicy {
 }
 
 export interface ModelOptions {
+  krea_identity_variants?: import('../lib/kreaIdentityControls').KreaVariant[]
   model_type: string
   architecture: string
   guidance_max_phases: number

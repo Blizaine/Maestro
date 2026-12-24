@@ -228,6 +228,30 @@ class TestKrea2EditDefinitions(unittest.TestCase):
                 invalid = {"image_mode": 1, "image_refs": [], "custom_settings": settings}
                 self.assertIsNotNone(self.handler.validate_generative_settings("krea2_raw_edit", {}, invalid))
 
+    def test_native_v2_placement_validation(self):
+        for version in ("v2_r128", "v2_full"):
+            with self.subTest(version=version):
+                self.check_native_placement(version)
+
+    def check_native_placement(self, version):
+        native = {"krea_identity_variant": {"adapter_version": version}}
+        for key in ("ref_position", "ref_position_a"):
+            inputs = {}
+            self.assertIsNone(self.handler.validate_generative_settings("krea2_turbo_edit", native, inputs))
+            self.assertEqual(inputs["custom_settings"][key], "aligned")
+            for mode in ("beside", "bag of features"):
+                inputs = {"custom_settings": {key: mode}}
+                self.assertIsNone(self.handler.validate_generative_settings("krea2_turbo_edit", native, inputs))
+                self.assertEqual(inputs["custom_settings"][key], mode)
+            for invalid in (None, 1, "sideways"):
+                error = self.handler.validate_generative_settings(
+                    "krea2_turbo_edit", native, {"custom_settings": {key: invalid}})
+                self.assertIn(key, error)
+            for legacy in ({}, {"krea_identity_variant": {"adapter_version": "v1_2"}}):
+                inputs = {}
+                self.assertIsNone(self.handler.validate_generative_settings("krea2_turbo_edit", legacy, inputs))
+                self.assertNotIn(key, inputs["custom_settings"])
+
     def test_identity_settings_normalizer_is_strict_and_canonical(self):
         spec = importlib.util.spec_from_file_location("_krea2_identity_controls_test", _IDENTITY_CONTROLS_PATH)
         controls = importlib.util.module_from_spec(spec)

@@ -5,6 +5,7 @@ import { getJson } from './readRequest'
 const BASE = ''  // same origin in production; Vite proxy handles /api in dev
 
 export interface ApiModel {
+  krea_identity_variants?: import('../lib/kreaIdentityControls').KreaVariant[]
   model_type: string
   name: string
   description?: string
@@ -393,6 +394,7 @@ export interface StudioPreferenceSettings {
   selected_model_per_mode?: Record<string, string>
   selected_model_per_audio_sub_mode?: Record<string, string>
   inference_steps_per_model?: Record<string, number>
+  krea_identity_loras?: Record<string, Record<string, number[]>>
   krea_identity_settings_per_model?: Record<string, KreaIdentitySettings>
   enhance_on_generation_default?: boolean
   director_music_clip_seconds?: number | null

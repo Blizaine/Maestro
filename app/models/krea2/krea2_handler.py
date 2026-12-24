@@ -252,7 +252,7 @@ class family_handler:
                 custom_settings = {}
             else:
                 custom_settings = dict(custom_settings)
-            for key, value in IDENTITY_SETTINGS_DEFAULTS.items():
+            for key, value in normalize_identity_settings(model_def=model_def).items():
                 custom_settings.setdefault(key, value)
             ui_defaults["custom_settings"] = custom_settings
 
@@ -276,7 +276,7 @@ class family_handler:
                 custom_settings = {}
             else:
                 custom_settings = dict(custom_settings)
-            for key, value in IDENTITY_SETTINGS_DEFAULTS.items():
+            for key, value in normalize_identity_settings(model_def=model_def).items():
                 custom_settings.setdefault(key, value)
             ui_defaults["custom_settings"] = custom_settings
 
@@ -309,7 +309,7 @@ class family_handler:
                 return f"Krea 2 Edit supports at most {label} in this mode."
             try:
                 custom_settings = inputs.get("custom_settings")
-                normalized = normalize_identity_settings(custom_settings)
+                normalized = normalize_identity_settings(custom_settings, model_def=model_def)
             except ValueError as error:
                 return str(error)
             merged_settings = dict(custom_settings) if isinstance(custom_settings, Mapping) else {}

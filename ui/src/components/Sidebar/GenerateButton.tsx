@@ -1,3 +1,4 @@
+import { isNativeKreaEdit, kreaModeReason } from '../../lib/kreaIdentityControls'
 import { useState } from 'react'
 import { AlertTriangle, ListPlus, Loader2, Play } from 'lucide-react'
 import { getModelVisibilityScope, isModelEnabledInScope } from '../../lib/modelVisibility'
@@ -244,7 +245,10 @@ export function GenerateButton({ stretch = false, submission }: GenerateButtonPr
     && Object.values(imagePadding).every(value => value === 0)
   const incompatibleImageModel = generationMode === 'image'
     && !modelSupportsImageWorkflow(currentModel, imageWorkflow, imageRefs.length > 0)
-  const studioBlocked = controlsPending || needsEnabledModel || viggleMissing || viggleSourcePending || needsCreateModel || needsWorkflowModel || !!avatarInputError || !!remakeInputError
+  const nativeModeUnavailable = currentModel && isNativeKreaEdit(currentModel.model_type) && Boolean(kreaModeReason(
+    modelOptions?.krea_identity_variants?.find(v => v.variant_id === currentModel.model_type),
+  ))
+  const studioBlocked = nativeModeUnavailable || controlsPending || needsEnabledModel || viggleMissing || viggleSourcePending || needsCreateModel || needsWorkflowModel || !!avatarInputError || !!remakeInputError
     || needsGuidance || needsImage || needsReference || needsOutpaintSource || needsOutpaintArea
     || needsImageGenerateSource || needsImageWorkflowSource || needsImageMask
     || needsImageOutpaintArea || incompatibleImageModel
@@ -327,7 +331,9 @@ export function GenerateButton({ stretch = false, submission }: GenerateButtonPr
       : needsReference
         ? 'Add at least one character, image, video, or audio reference.'
         : incompatibleImageModel
-          ? 'Enable or select a model compatible with this Image workflow.'
+          ? imageWorkflow === 'generate' && imageRefs.length && currentModel?.krea_identity_variants?.length
+            ? 'Remove the references to use Text-to-image, or choose Identity Edit.'
+            : 'Enable or select a model compatible with this Image workflow.'
         : needsImageMask
           ? 'Upload a black-and-white mask. White areas will be regenerated.'
         : needsImageOutpaintArea

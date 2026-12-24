@@ -23,7 +23,7 @@ import {
   modelOptionsForSelectedModel,
   sanitizeH3VaeUpsampling,
 } from '../lib/h3VaeUpsampling'
-import { isKreaIdentityEdit, normalizeKreaIdentitySettings, type KreaIdentitySettings } from '../lib/kreaIdentityControls'
+import { kreaModeReason, hasKreaPlacement, indexKreaVariants, kreaSource, isNativeKreaEdit, isKreaIdentityEdit, normalizeKreaIdentitySettings, type KreaIdentitySettings } from '../lib/kreaIdentityControls'
 import type { EditorAIRoundTripTool, MiniMaxH3VideoAudioRole, SavedOmniCharacter, TtsVoice } from '../types'
 import { applyTtsVoices, ttsAudioModeForCount, ttsCharacterEnhancePrompt, ttsSpeakingVoiceCount, ttsVoiceLimit, ttsVoicePaths } from '../lib/ttsVoices'
 import { vigglePreparationKey, viggleSourceReady, viggleTimeline } from '../lib/viggle'
@@ -236,6 +236,18 @@ let _directorMusicClipChanged = false
 let _directorGpuLimitsChanged = false
 let _enhancementDefaultChanged = false
 let _imagePromptEnhancementSequence = 0
+let nativeLoraStacks: Record<string, Record<string, number[]>> = {}
+function rememberNativeLoras(state: AppState) {
+  const id = state.params.model_type
+  if (!isNativeKreaEdit(id) || !_studioPreferencesHydrated) return
+  const stack = Object.fromEntries(state.params.activated_loras.map(name => [name, state.loraWeights[name] ?? [1]]))
+  nativeLoraStacks = { ...nativeLoraStacks, [id]: stack }
+  _persistStickyStudioPreferences(state)
+}
+function restoredLoras(stack: Record<string, number[]>) {
+  return { activated_loras: Object.keys(stack), loras_multipliers: Object.values(stack).map(w => w.join(';')).join(' ') }
+}
+let kreaPickerRequest = 0
 let _kreaIdentitySettingsChanged = false
 const STUDIO_VIDEO_CREATE_ROUTE_KEY = 'maestro_studio_video_create_route_v1'
 
@@ -1018,7 +1030,15 @@ let _startupDefaultsPending: { modelType: string; baseline: GenerateParams } | n
 let _startupOptionsPending: { modelType: string; baseline: GenerateParams } | null = null
 
 function _catalogModels(models: api.ApiModel[]): ModelDef[] {
-  return [...models.map(model => ({
+  const variants = models.flatMap(model => model.krea_identity_variants ?? [])
+  indexKreaVariants(variants)
+  const native = variants.flatMap(variant => {
+    const source = models.find(model => model.model_type === variant.source_model_type)
+    const template = models.find(model => model.model_type === variant.edit_architecture)
+    if (!source || !template) return []
+    return [{ ...template, model_type: variant.variant_id, name: source.name, nsfw_only: source.nsfw_only }]
+  })
+  return [...[...models, ...native].map(model => ({
     ...model,
     guidance_max_phases: model.guidance_max_phases ?? 1,
     fps: model.fps ?? 16,
@@ -1071,11 +1091,13 @@ function _kreaCustomSettingsForModel(
   remembered: Record<string, KreaIdentitySettings>,
 ): GenerateParams['custom_settings'] {
   const settings = { ...existing }
+  delete settings.ref_position
+  delete settings.ref_position_a
   delete settings.krea2_ref_boost
   delete settings.krea2_ref_boost_a
   delete settings.krea2_grounding_px
   if (isKreaIdentityEdit(modelType)) {
-    Object.assign(settings, normalizeKreaIdentitySettings(remembered[modelType]))
+    Object.assign(settings, normalizeKreaIdentitySettings(remembered[modelType], hasKreaPlacement(modelType)))
   }
   return Object.keys(settings).length ? settings : undefined
 }
@@ -1642,7 +1664,7 @@ export function getModelsForFamily(familyId: string, allModels: ModelDef[], mode
   if (familyId === 'tts_sfx') {
     return allModels.filter(m => !m.world_model && m.family === 'tts' && sfxModelTypes.has(m.model_type))
   }
-  const familyModels = allModels.filter(m => !m.world_model && m.family === familyId)
+  const familyModels = allModels.filter(m => !isNativeKreaEdit(m.model_type) && !m.world_model && m.family === familyId)
   if (mode === 'avatar' && editSubMode === 'outpaint' && familyId === 'minimax_h3') {
     return familyModels.filter(m => ['minimax_h3', 'minimax_h3_full'].includes(m.model_type))
   }
@@ -1826,7 +1848,7 @@ function reconcileModelVisibilitySelection(state: AppState) {
   const choices = getModelGroupsForVisibilityScope(scope, state.families, state.models)
     .flatMap(group => group.models).filter(model => isModelEnabledInScope(model.model_type, state.enabledModels, state.modelVisibilityOverrides, scope)
       && (!model.nsfw_only || state.servicesConfig?.nsfw_mode))
-  if (!choices.some(model => model.model_type === state.params.model_type) && choices[0]) state.selectModel(choices[0].model_type)
+  if (!choices.some(model => model.model_type === kreaSource(state.params.model_type)) && choices[0]) state.selectModel(choices[0].model_type)
 }
 
 interface AppState {
@@ -2461,7 +2483,10 @@ interface AppState {
   setSettingsTab: (tab: SettingsTab) => void
 
   // Select model (triggers side effects)
-  selectModel: (modelType: string, preserveEditsSince?: GenerateParams) => void
+  explicitKreaBase: string | null
+  kreaPickerError: string
+  selectKreaCheckpoint: (modelType: string) => Promise<void>
+  selectModel: (modelType: string, preserveEditsSince?: GenerateParams, explicitKreaBase?: boolean) => void
 
   // Workspaces
   workspaces: Array<{ name: string; path: string; file_count?: number }>
@@ -3938,7 +3963,7 @@ function _persistStickyStudioPreferences(state: AppState) {
   // Do not replace a saved opt-in with the store's initial false value.
   const enhancementDefault = _studioPreferencesHydrated || _enhancementDefaultChanged
     ? state.enhanceOnGenerationDefault : undefined
-  const kreaIdentitySettings = _studioPreferencesHydrated || _kreaIdentitySettingsChanged
+  const kreaIdentitySettings = _studioPreferencesHydrated
     ? kreaIdentitySettingsPerModel : undefined
   _saveSettings({
     generationMode: durableGenerationMode,
@@ -3969,6 +3994,7 @@ function _persistStickyStudioPreferences(state: AppState) {
     ),
     h3_optimizations: h3OptimizationPreferences,
     inference_steps_per_model: inferenceStepsPerModel,
+    ...(_studioPreferencesHydrated ? { krea_identity_loras: nativeLoraStacks } : {}),
     krea_identity_settings_per_model: kreaIdentitySettings,
     enhance_on_generation_default: enhancementDefault,
     ...(_musicDefaultsVersion > 0 ? {music_defaults_version: _musicDefaultsVersion} : {}),
@@ -4576,6 +4602,8 @@ export const useStore = create<AppState>((set, get) => ({
   },
   studioImageWorkflow: 'generate' as StudioImageWorkflow,
   setStudioImageWorkflow: (workflow) => {
+    ++kreaPickerRequest
+    if (get().explicitKreaBase || get().kreaPickerError) set({ explicitKreaBase: null, kreaPickerError: '' })
     const enteringImageEdit = workflow === 'image_edit'
       && (get().generationMode !== 'image' || get().studioImageWorkflow !== 'image_edit')
     if (workflow === 'upscale') {
@@ -5180,6 +5208,8 @@ export const useStore = create<AppState>((set, get) => ({
   savedPromptPerMode: {} as Partial<Record<string, string>>,
 
   setGenerationMode: (mode) => {
+    ++kreaPickerRequest
+    if (get().explicitKreaBase || get().kreaPickerError) set({ explicitKreaBase: null, kreaPickerError: '' })
     if (get().titleGenerationContext) {
       if (mode !== 'video') get().leaveTitleGenerationContext()
       else if (get().generationMode === 'video') return
@@ -5257,7 +5287,7 @@ export const useStore = create<AppState>((set, get) => ({
     const savedModel = savedModels[mode]
     const targetEnabledModels = enabledModelsForContext(get(), getModelVisibilityScope({ ...get(), generationMode: mode }))
     const restoredModel = savedModel
-      && targetEnabledModels.has(savedModel)
+      && targetEnabledModels.has(kreaSource(savedModel))
       && models.some(m => m.model_type === savedModel)
       ? savedModel
       : getDefaultModelForMode(mode, families, models, targetEnabledModels)
@@ -6881,14 +6911,17 @@ export const useStore = create<AppState>((set, get) => ({
       if (shouldHydrateStudioPreferences && !_directorGpuLimitsChanged) {
         set({directorVideoMaxShotFramesByModel: studioPreferences?.director_max_shot_frames_per_model ?? {}})
       }
+      if (shouldHydrateStudioPreferences && studioPreferences) nativeLoraStacks = studioPreferences.krea_identity_loras ?? {}
       const restoredInferenceSteps = _normalizeRememberedSteps(
         studioPreferences?.inference_steps_per_model ?? saved?.inferenceStepsPerModel,
       )
       set({ inferenceStepsPerModel: restoredInferenceSteps })
-      if (shouldHydrateStudioPreferences && !_kreaIdentitySettingsChanged) {
-        set({ kreaIdentitySettingsPerModel: _normalizeRememberedKreaSettings(
+      if (shouldHydrateStudioPreferences) {
+        const savedIdentity = _normalizeRememberedKreaSettings(
           studioPreferences?.krea_identity_settings_per_model ?? saved?.kreaIdentitySettingsPerModel,
-        ) })
+        )
+        set({ kreaIdentitySettingsPerModel: _kreaIdentitySettingsChanged
+          ? { ...savedIdentity, ...get().kreaIdentitySettingsPerModel } : savedIdentity })
       }
       const selectedModelPerMode: Partial<Record<GenerationMode, string>> = {
         ...(saved?.selectedModelPerMode || {}),
@@ -6982,7 +7015,7 @@ export const useStore = create<AppState>((set, get) => ({
           studioImageWorkflow: restoredImageWorkflow, audioSubMode: restoredAudioSubMode,
         }))
         initialModelType = savedModel
-          && bootEnabled.has(savedModel)
+          && bootEnabled.has(kreaSource(savedModel))
           && models.some(m => m.model_type === savedModel)
           ? savedModel
           : getDefaultModelForMode(mode, families, models, bootEnabled)
@@ -7065,7 +7098,7 @@ export const useStore = create<AppState>((set, get) => ({
       const bootChoices = getModelGroupsForVisibilityScope(bootScope, families, models).flatMap(group => group.models)
         .filter(model => isModelEnabledInScope(model.model_type, bootState.enabledModels, bootState.modelVisibilityOverrides, bootScope)
           && (!model.nsfw_only || bootState.servicesConfig?.nsfw_mode))
-      if (!bootChoices.some(model => model.model_type === initialModelType) && bootChoices[0]) {
+      if (!bootChoices.some(model => model.model_type === kreaSource(initialModelType)) && bootChoices[0]) {
         initialModelType = bootChoices[0].model_type
         set(state => ({ params: { ...state.params, model_type: initialModelType },
           selectedModelPerMode: { ...state.selectedModelPerMode, [mode]: initialModelType } }))
@@ -7077,6 +7110,10 @@ export const useStore = create<AppState>((set, get) => ({
       // without it the sliders would show INITIAL_PARAMS' generic values
       // instead of the model's.
       const mt = initialModelType || get().params.model_type
+      if (nativeLoraStacks[mt]) {
+        const stack = nativeLoraStacks[mt]
+        set(s => ({ params: { ...s.params, ...restoredLoras(stack) }, loraWeights: stack }))
+      }
       let modelSettingsUnavailable = false
       if (mt && !sfxModelTypes.has(mt)) {
         const [, defaultsLoaded] = await Promise.all([
@@ -10906,6 +10943,7 @@ export const useStore = create<AppState>((set, get) => ({
         ...(removedTurboPreset ? { minimax_h3_turbo_mode: false } : {}),
       },
     }))
+    rememberNativeLoras(get())
     // Persist LoRA state
     const s = get()
     const mode = s.generationMode
@@ -11057,6 +11095,7 @@ export const useStore = create<AppState>((set, get) => ({
       loraWeights: newWeights,
       params: { ...s.params, loras_multipliers: multipliers },
     }))
+    rememberNativeLoras(get())
     // Persist LoRA state
     const s = get()
     const mode = s.generationMode
@@ -11109,7 +11148,7 @@ export const useStore = create<AppState>((set, get) => ({
             : {}),
           stage2_steps: params.stage2_steps,
           ...(isKreaIdentityEdit(params.model_type)
-            ? { custom_settings: { ...normalizeKreaIdentitySettings(params.custom_settings) } }
+            ? { custom_settings: { ...normalizeKreaIdentitySettings(params.custom_settings, hasKreaPlacement(params.model_type)) } }
             : {}),
         },
       })
@@ -11121,10 +11160,18 @@ export const useStore = create<AppState>((set, get) => ({
 
   loadPreset: (preset) => {
     const state = get()
+    if (state.generationMode === 'image' && preset.model_type !== state.params.model_type
+        && state.models.some(model => model.model_type === preset.model_type)
+        && (isNativeKreaEdit(preset.model_type) || isNativeKreaEdit(state.params.model_type))) {
+      state.selectModel(preset.model_type, state.params)
+    }
     const newParams: Partial<GenerateParams> & { sample_solver?: string } = {
       activated_loras: preset.activated_loras,
       loras_multipliers: preset.loras_multipliers,
       ...(preset.params as Partial<GenerateParams>),
+    }
+    if (hasKreaPlacement(preset.model_type)) {
+      newParams.custom_settings = { ...newParams.custom_settings, ...normalizeKreaIdentitySettings(preset.params?.custom_settings, true) }
     }
     if (
       state.modelOptions?.model_type === state.params.model_type
@@ -11141,6 +11188,7 @@ export const useStore = create<AppState>((set, get) => ({
       params: { ...s.params, ...newParams },
       loraWeights: preset.lora_weights || {},
     }))
+    rememberNativeLoras(get())
     _rememberInferenceSteps(get, set, get().params.model_type, newParams.num_inference_steps)
     if (newParams.custom_settings) _rememberKreaIdentitySettings(get, set, get().params.model_type, newParams.custom_settings)
   },
@@ -14118,9 +14166,37 @@ export const useStore = create<AppState>((set, get) => ({
     }
   },
 
-  selectModel: (modelType, preserveEditsSince) => {
+  explicitKreaBase: null,
+  kreaPickerError: '',
+  selectKreaCheckpoint: async (modelType) => {
+    const request = ++kreaPickerRequest
+    const state = get()
+    const current = state.params.model_type
+    const source = kreaSource(current)
+    set({ kreaPickerError: '' })
+    if (source === modelType) return
+    const version = state.models.find(m => m.model_type === source)?.krea_identity_variants
+      ?.find(v => v.variant_id === current)?.adapter_version
+    if (!version) {
+      state.selectModel(modelType, undefined, true)
+      return
+    }
+    try {
+      const options = await api.fetchModelOptions(modelType)
+      if (request !== kreaPickerRequest || get().params.model_type !== current) return
+      const variant = options.krea_identity_variants?.find(v => v.adapter_version === version)
+      const reason = variant ? kreaModeReason(variant) : 'Equivalent Identity Edit mode unavailable'
+      if (variant && !reason) state.selectModel(variant.variant_id)
+      else set({ kreaPickerError: reason })
+    } catch {
+      if (request === kreaPickerRequest) set({ kreaPickerError: 'Could not check Identity Edit availability for this checkpoint.' })
+    }
+  },
+  selectModel: (modelType, preserveEditsSince, explicitKreaBase = false) => {
+    ++kreaPickerRequest
     const currentMode = get().generationMode
     const previousModelType = String(get().params.model_type || '')
+    const sameKreaCheckpoint = previousModelType !== modelType && kreaSource(modelType) === kreaSource(previousModelType)
     const imageModelChanged = currentMode === 'image' && modelType !== previousModelType
     const switchesWithinH3SingularityPair = (
       (previousModelType === 'minimax_h3_singularity' && modelType === 'minimax_h3_ref2va_singularity')
@@ -14131,6 +14207,7 @@ export const useStore = create<AppState>((set, get) => ({
     const leaveAvatar = currentMode === 'video' && get().studioVideoWorkflow === 'avatar' && !avatarModel
     set(s => ({
       ...((avatarModel || leaveAvatar) ? { studioVideoWorkflow: avatarModel ? 'avatar' as const : 'frames' as const } : {}),
+      explicitKreaBase: explicitKreaBase ? modelType : null, kreaPickerError: '',
       ...(modelType !== previousModelType ? { restoredWindowSelectionKey: null } : {}),
       ...(avatarModel ? {
         studioVideoModelPerCreateRoute: { ...s.studioVideoModelPerCreateRoute, avatar: modelType },
@@ -14149,8 +14226,9 @@ export const useStore = create<AppState>((set, get) => ({
           audio_prompt_type: String(s.params.audio_prompt_type || '').replace(/B/g, ''),
         } : {}),
         custom_settings: _kreaCustomSettingsForModel(s.params.custom_settings, modelType, s.kreaIdentitySettingsPerModel),
-        activated_loras: [],
-        loras_multipliers: '',
+        activated_loras: sameKreaCheckpoint ? s.params.activated_loras : [],
+        loras_multipliers: sameKreaCheckpoint ? s.params.loras_multipliers : '',
+        ...(nativeLoraStacks[modelType] ? restoredLoras(nativeLoraStacks[modelType]) : {}),
         minimax_h3_experimental_loras: false,
         minimax_h3_turbo_mode: isPikaFlexModelType(modelType)
           ? false
@@ -14168,9 +14246,10 @@ export const useStore = create<AppState>((set, get) => ({
       } : {}),
       h3WindowPlan: null,
       ...(imageModelChanged ? { promptEnhanceError: null } : {}),
-      loraWeights: {},
+      loraWeights: nativeLoraStacks[modelType] ?? (sameKreaCheckpoint ? s.loraWeights : {}),
       availableLoras: [],
     }))
+    if (isNativeKreaEdit(modelType)) rememberNativeLoras(get())
     if (avatarModel) _saveStudioVideoRoutePreferences({ route: 'auto', models: get().studioVideoModelPerCreateRoute })
     // Virtual SFX models don't have backend model options or LoRAs
     if (!sfxModelTypes.has(modelType)) {
@@ -15400,7 +15479,7 @@ export const useStore = create<AppState>((set, get) => ({
     if (isKreaIdentityEdit(modelType)) {
       // Older outputs used the neutral defaults. Their recipe must not borrow
       // a newer preference that would silently change a reroll.
-      newParams.custom_settings = { ...normalizeKreaIdentitySettings(restoredCustomSettings) }
+      newParams.custom_settings = { ...normalizeKreaIdentitySettings(restoredCustomSettings, hasKreaPlacement(modelType)) }
     }
     if (modelType === 'yue2') {
       // Keep the complete music selection when loading or rerolling a song.
