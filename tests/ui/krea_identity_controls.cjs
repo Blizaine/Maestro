@@ -17,10 +17,11 @@ const keys = ['krea2_ref_boost', 'krea2_ref_boost_a', 'krea2_grounding_px'];
     import React from 'react'; import {createRoot} from 'react-dom/client';
     import {useStore} from './src/stores/useStore';
     import {AdvancedSettings} from './src/components/Sidebar/AdvancedSettings';
+    import {ModelSelector} from './src/components/Sidebar/ModelSelector';
     import * as controls from './src/lib/kreaIdentityControls';
     window.store=useStore; window.controls=controls;
     const root=createRoot(document.getElementById('root'));
-    root.render(<AdvancedSettings compact/>);
+    root.render(<><div style={{maxWidth:360}}><ModelSelector/></div><AdvancedSettings compact/></>);
     window.boot=()=>useStore.getState().loadModels();
     window.bootPromise=window.boot();`,resolveDir:path.join(root,'ui'),loader:'tsx'},
     bundle:true,write:false,jsx:'automatic',logLevel:'silent',define:{'process.env.NODE_ENV':'"development"'}});
@@ -33,13 +34,19 @@ const keys = ['krea2_ref_boost', 'krea2_ref_boost_a', 'krea2_grounding_px'];
     css=fs.readFileSync(path.join(assets,fs.readdirSync(assets).find(name=>name.endsWith('.css'))),'utf8');
   } catch { /* UI behavior assertions do not depend on compiled CSS. */ }
 
+  const source='imported_krea_test'
+  const variants=['v1_2','v2_r128'].map((adapter_version,i)=>({adapter_version,source_model_type:source,
+    variant_id:'krea_identity_'+String(i).repeat(32),edit_architecture:turbo}))
+  const native=variants[1].variant_id
   const models=[
+    {model_type:source,name:'Imported Krea',family:'krea2',architecture:'krea2_turbo',krea_identity_variants:variants},
     {model_type:raw,name:'Krea 2 Raw Edit',family:'krea2',architecture:raw},
-    {model_type:turbo,name:'Krea 2 Turbo Edit',family:'krea2',architecture:turbo},
+    {model_type:turbo,name:'Krea 2 Turbo Edit',family:'krea2',architecture:turbo,supports_ref_images:true,supports_image_edit:true},
     {model_type:other,name:'Flux Klein',family:'flux2',architecture:other},
   ];
   const kreaDefs=keys.map((id,index)=>({id,name:`Backend ${index+1}`,label:`Backend value ${index+1}`,type:'number'}));
-  const options=id=>({model_type:id,architecture:id,image_outputs:true,image_ref_inpaint:false,
+  const options=id=>({model_type:id,krea_identity_variants:variants.map((v,i)=>({...v,
+    structural_status:'structurally_compatible',missing_components:i?[]:['adapter']})),architecture:id,image_outputs:true,image_ref_inpaint:false,
     max_image_refs:4,guidance_max_phases:id===turbo?0:1,lock_guidance_scale:id===turbo,
     default_num_inference_steps:id===turbo?8:30,default_guidance_scale:id===turbo?0:4,
     custom_settings_def:kreaDefs});
@@ -72,7 +79,7 @@ const keys = ['krea2_ref_boost', 'krea2_ref_boost_a', 'krea2_grounding_px'];
       if(key.startsWith('/api/v1/loras/')) return json({loras:[],guidance_max_phases:1});
       if(key.startsWith('/api/v1/model-options/')) return json(options(key.split('/').pop()));
       if(key.startsWith('/api/v1/defaults/')) return json({num_inference_steps:30,guidance_scale:4,custom_settings:{}});
-      if(key==='/api/v1/presets') return json({presets:[]});
+      if(key==='/api/v1/presets') return request.method()==='POST' ? json({...request.postDataJSON(),id:'saved'}) : json({presets:[]});
       if(key==='/api/v1/jobs') return json({jobs:[]});
       if(key==='/api/v1/upload') {
         uploads.push(request.postDataBuffer()?.length || 0);
@@ -300,6 +307,38 @@ const keys = ['krea2_ref_boost', 'krea2_ref_boost_a', 'krea2_grounding_px'];
     assert.equal(await reloadedDialog.getByRole('region',{name:'Krea Identity Edit'}).count(),0);
     assert.equal(await reloadedGeneration.locator('summary [aria-label$="active"]').count(),0,
       'A non-Krea model does not show a Krea-only active badge');
+    await page.evaluate(id=>window.store.getState().selectModel(id),source)
+    const selector=page.getByLabel('Krea generation mode')
+    await page.waitForFunction(id=>window.store.getState().modelOptions?.model_type===id,source)
+    assert.equal(await selector.locator('option').filter({hasText:'Missing adapter'}).evaluate(node=>node.disabled),true)
+    await selector.selectOption(native)
+    await page.waitForFunction(id=>window.store.getState().modelOptions?.model_type===id,native)
+    await page.evaluate(()=>{
+      const s=window.store.getState()
+      s.setParam('custom_settings',{krea2_ref_boost:3,krea2_ref_boost_a:2,krea2_grounding_px:704})
+      s.toggleLora('portrait.safetensors')
+    })
+    await waitForHost(v=>v.krea_identity_loras?.[native]?.['portrait.safetensors'],'native LoRA persistence')
+    await page.reload()
+    await page.waitForFunction(id=>window.store.getState().modelOptions?.model_type===id,native)
+    assert.equal(await selector.inputValue(),native)
+    assert.deepEqual(await page.evaluate(()=>window.store.getState().params.activated_loras),['portrait.safetensors'])
+    assert.equal(await page.evaluate(()=>window.store.getState().params.custom_settings.krea2_grounding_px),704)
+    await page.evaluate(async()=>{
+      const s=window.store.getState()
+      await s.savePreset('Native checkpoint')
+      window.store.setState({params:{...s.params,prompt:'Native queue smoke'},imageRefs:[new File(['fixture'],'ref.png',{type:'image/png'})]})
+      await window.store.getState().startGeneration('queue')
+    })
+    await selector.selectOption(source)
+    assert.equal(submissions.at(-1).model_type,native)
+    assert.deepEqual(submissions.at(-1).activated_loras,['portrait.safetensors'])
+    await page.evaluate(()=>window.store.getState().loadPreset(window.store.getState().presets.at(-1)))
+    await page.waitForFunction(id=>window.store.getState().modelOptions?.model_type===id,native)
+    assert.deepEqual(await page.evaluate(()=>window.store.getState().params.activated_loras),['portrait.safetensors'])
+    assert.equal(await page.evaluate(()=>window.store.getState().params.custom_settings.krea2_ref_boost),3)
+    assert.match(await page.getByRole('button',{name:'Choose model'}).innerText(),/Imported Krea/)
+    await page.getByRole('button',{name:'Choose model'}).locator('..').screenshot({path:path.join(outDir,'native-mode.png')})
     assert.equal(pageErrors.length,0,pageErrors.join('\n'));
     await context.close();
     console.log('Krea Identity UI: exact model gating, active-reference roles, draft/slider/reset behavior, per-model request values, server-preference reload, sidecar restore, and non-Krea badge isolation passed.');

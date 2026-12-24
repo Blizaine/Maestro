@@ -48,14 +48,23 @@ def _integer_setting(values: Mapping[str, Any], key: str) -> int:
     return value
 
 
-def normalize_identity_settings(values: Mapping[str, Any] | None = None) -> dict[str, float | int]:
-    """Return the three canonical values, filling defaults and rejecting invalid input."""
+def normalize_identity_settings(values: Mapping[str, Any] | None = None, *, model_def=None) -> dict[str, float | int | str]:
+    """Normalize likeness and grounding, plus spatial placement on native V2 routes."""
     if values is None:
         values = {}
     if not isinstance(values, Mapping):
         raise ValueError("Krea 2 Identity Edit custom_settings must be an object.")
-    return {
+    settings = {
         "krea2_ref_boost": _float_setting(values, "krea2_ref_boost"),
         "krea2_ref_boost_a": _float_setting(values, "krea2_ref_boost_a"),
         "krea2_grounding_px": _integer_setting(values, "krea2_grounding_px"),
     }
+
+    variant = (model_def or {}).get("krea_identity_variant") or {}
+    if variant.get("adapter_version") in ("v2_r128", "v2_full"):
+        for key in ("ref_position", "ref_position_a"):
+            mode = values.get(key, "aligned")
+            if mode not in ("aligned", "beside", "bag of features"):
+                raise ValueError(f"{key} must be aligned, beside, or bag of features.")
+            settings[key] = mode
+    return settings

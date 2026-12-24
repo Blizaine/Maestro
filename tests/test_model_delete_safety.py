@@ -147,6 +147,26 @@ def model_case(tmp_path):
     return SimpleNamespace(primary=primary, linked=linked, shared=shared, extra=extra, models=models, locator=locator, ns=namespace)
 
 
+def test_krea_derived_mode_has_no_owned_files_but_depends_on_checkpoint(model_case):
+    model_case.models["edit"] = {
+        "name": "Identity Edit",
+        "URLs": "base",
+        "krea_identity_variant": {"adapter_version": "v2_r128"},
+    }
+    preview = model_case.ns["_model_delete_preview"]("edit")
+    assert preview["can_delete"] is False
+    assert preview["files"] == [] and preview["deletable_bytes"] == 0
+    denied = asyncio.run(model_case.ns["delete_model"]("edit", _Request({
+        "acknowledge_shared": True,
+        "preview_token": preview["preview_token"],
+    })))
+    assert denied.status_code == 409
+    base_preview = model_case.ns["_model_delete_preview"]("base")
+    assert {item["model_type"] for item in base_preview["affected_models"]} == {"child", "edit"}
+    assert asyncio.run(model_case.ns["delete_model"]("base", _Request())).status_code == 409
+    assert model_case.shared.is_file() and model_case.extra.is_file()
+
+
 def test_malformed_shared_acknowledgement_is_rejected(model_case):
     with pytest.raises(_HTTPException) as error:
         asyncio.run(model_case.ns["delete_model"]("base", _Request({"expected_affected_models": None})))

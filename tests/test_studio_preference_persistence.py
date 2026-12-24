@@ -66,15 +66,27 @@ class TestStudioPreferencePersistence(unittest.TestCase):
         settings = {
             "krea2_raw_edit": {"krea2_ref_boost": 4, "krea2_ref_boost_a": 0, "krea2_grounding_px": 1024},
             "krea2_turbo_edit": {},
+            "krea_identity_" + "a" * 32: {"krea2_ref_boost": 7, "ref_position": "beside", "ref_position_a": "bag of features"},
         }
         with patch.object(sys, "path", [os.path.join(_ROOT, "app"), *sys.path]):
             saved = normalize({"krea_identity_settings_per_model": settings})
             restored = normalize(json.loads(json.dumps(saved)))
+        native = restored["krea_identity_settings_per_model"]["krea_identity_" + "a" * 32]
+        self.assertEqual((native["ref_position"], native["ref_position_a"]), ("beside", "bag of features"))
         self.assertEqual(restored["krea_identity_settings_per_model"]["krea2_raw_edit"], settings["krea2_raw_edit"])
         self.assertEqual(restored["krea_identity_settings_per_model"]["krea2_turbo_edit"], {
             "krea2_ref_boost": 1, "krea2_ref_boost_a": 1, "krea2_grounding_px": 768,
         })
         self.assertEqual(normalize({"generation_mode": "image"}, current=restored)["krea_identity_settings_per_model"], restored["krea_identity_settings_per_model"])
+
+    def test_native_loras_round_trip_without_model_registry(self):
+        normalize = _load_normalizers()["_normalize_studio_preferences"]
+        route = "krea_identity_" + "0" * 32
+        stack = {route: {"portrait.safetensors": [0.5]}}
+        saved = normalize({"krea_identity_loras": stack})
+        self.assertEqual(normalize(json.loads(json.dumps(saved)))["krea_identity_loras"], stack)
+        with self.assertRaises(ValueError):
+            normalize({"krea_identity_loras": {route: {"../bad": [1]}}})
 
     def test_invalid_krea_identity_preferences_rejected_without_changing_current(self):
         normalize = _load_normalizers()["_normalize_studio_preferences"]

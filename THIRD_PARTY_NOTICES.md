@@ -333,3 +333,16 @@ Maestro downloads the [ACE Music runtime](https://github.com/ACE-Music/ACE-Music
 on demand. The workstation owner can review the
 [ACE Music Community License and Acceptable Use Policy](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/6b621b4961ba8f2a276079ca3b179924eb6ac5ca/LICENSE)
 before enabling the model.
+
+## Native Krea 2 Identity Edit
+
+This branch modifies Maestro's WanGP-based model selection, adapter ownership, and
+reference placement, including E4M3 compatibility checks. The feature commits
+are dated December 17-20, 2026.
+Maestro and WanGP license texts and existing component notices continue to apply.
+
+Identity Edit V2 adapters are community derivatives released by Lars Bouaraba.
+The contribution references the adapters by filename. Obtain the weights and
+their accompanying notices from the [pinned upstream release](https://huggingface.co/conradlocke/krea2-identity-edit/tree/f33b26291c640e8ec50b0da420bfee3c9a660daa).
+The [Krea 2 Identity Edit guide](docs/Krea-2-Identity-Edit.md) records placement
+provenance and model license information.

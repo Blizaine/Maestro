@@ -22,6 +22,7 @@ import type { GenerateParams } from '../../types'
 import {
   activeKreaIdentityLabels,
   countKreaIdentityReferences,
+  kreaSource,
   isKreaIdentityEdit,
   KREA_IDENTITY_SETTING_KEYS,
 } from '../../lib/kreaIdentityControls'
@@ -79,7 +80,7 @@ function PresetManager() {
 
   useEffect(() => { loadPresets() }, [loadPresets])
 
-  const modePresets = presets.filter(p => p.mode === generationMode && p.model_type === currentModel)
+  const modePresets = presets.filter(p => p.mode === generationMode && kreaSource(p.model_type) === kreaSource(currentModel))
 
   const handleSave = () => {
     if (!saveName.trim()) return

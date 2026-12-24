@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import itertools
 import sys
 import types
 import unittest
@@ -42,13 +43,14 @@ def _load_krea_helpers():
         "_prepare_grounding_images",
         "_fit_reference_to_target",
         "_reference_position_offset",
+        "_reference_positions",
         "_fit_all_reference_images",
     }
     functions = [
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name in function_names
     ]
-    namespace = {"Image": Image}
+    namespace = {"Image": Image, "torch": torch}
     module = ast.Module(body=functions, type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), str(_KREA_MAIN_PATH), "exec"), namespace)
 
@@ -76,6 +78,78 @@ class TestKrea2ReferencePreprocessing(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.krea = _load_krea_helpers()
+
+    def test_bag_uses_fractional_canvas_center(self):
+        positions, cursor = self.krea["_reference_positions"](
+            1, "cpu", 4, 8, 2, 3, 1, 1, None, {"ref_position": "bag of features"}, 8)
+        expected = torch.tensor([1.0, 1.5, 3.5]).expand(1, 6, 3)
+        torch.testing.assert_close(positions, expected, rtol=0, atol=0)
+        self.assertEqual(cursor, 8)
+
+    def test_reference_sequence_placement(self):
+        # Exercise the pipeline's actual assembly block with identifiable latent
+        # tokens. No transformer, text encoder, or denoising step is needed.
+        tree = ast.parse(_KREA_MAIN_PATH.read_text(encoding="utf-8"))
+        assembly = next(node for node in ast.walk(tree) if isinstance(node, ast.If)
+                        and isinstance(node.test, ast.Name) and node.test.id == "edit"
+                        and "reference_positions" in ast.unparse(node))
+        code = compile(ast.Module(body=[assembly], type_ignores=[]), str(_KREA_MAIN_PATH), "exec")
+        modes = ("aligned", "beside", "bag of features")
+        scene = torch.arange(6).reshape(1, 1, 2, 3)
+        subject = torch.arange(4).reshape(1, 1, 2, 2) + 20
+
+        def check(refs, scene_mode, subject_mode, strengths, offsets=None, legacy=False):
+            sentinel = torch.full((2, 2, 3), -1.0)
+            settings = dict(krea2_ref_boost_a=strengths[0], krea2_ref_boost=strengths[1])
+            if not legacy:
+                settings.update(ref_position_a=scene_mode, ref_position=subject_mode)
+            env = dict(self.krea, edit=bool(refs), height=5, width=7, align=1, patch=1,
+                       batch_size=2, device="cpu", dtype=torch.float32, reference_images=refs,
+                       reference_offsets=offsets, identity_settings=settings, fit_all_references=True,
+                       self=types.SimpleNamespace(_encode_image_to_latents=lambda image, *a, **kw: image),
+                       _pack_image_latents=lambda latent, patch: latent.flatten(2).transpose(1, 2),
+                       reference_tokens=[], pos=sentinel, unpos=sentinel, context_len=1, cfg=True,
+                       untxt=torch.zeros(2, 1), mask=torch.ones(2, 2), unmask=torch.ones(2, 2))
+            exec(code, env)
+            expected = [[-1, -1, -1]]
+            cursor = 7
+            for index, image in enumerate(refs):
+                self.assertTrue(torch.equal(env["reference_tokens"][index][:, :, 0],
+                                            image.flatten().expand(2, -1)))
+                mode = scene_mode if len(refs) == 2 and index == 0 else subject_mode
+                h, w = image.shape[-2:]
+                offset = offsets[index] if offsets else None
+                for row, col in itertools.product(range(h), range(w)):
+                    if offset is not None:
+                        y, x = row + offset[0], col + offset[1]
+                    elif legacy:
+                        y, x = row + (5 - h) // 2, col + (7 - w) // 2
+                    elif mode == "bag of features":
+                        y, x = 2, 3
+                    else:
+                        y = row + max(0, (5 - h) / 2)
+                        x = col + (cursor if mode == "beside" else max(0, (7 - w) / 2))
+                    expected.append([index + 1, y, x])
+                if mode == "beside" and offset is None and not legacy:
+                    cursor += w
+            expected.append([-1, -1, -1])
+            coords = torch.tensor(expected, dtype=torch.float32).expand(2, -1, -1)
+            for key in ("pos", "unpos"):
+                torch.testing.assert_close(env[key], coords, rtol=0, atol=0)
+            self.assertEqual(len(env["reference_tokens"]), len(refs))
+
+        for a, b in itertools.product(modes, repeat=2):
+            with self.subTest(scene=a, subject=b):
+                for strengths in ((0, 9), (8, 0.5)):
+                    check([scene, subject], a, b, strengths)
+                check([scene, subject], a, b, (1, 1), offsets=[(3, -2), None])
+        for mode in modes:
+            for remaining in (scene, subject):
+                check([remaining], "aligned", mode, (2, 4))
+        check([], "beside", "beside", (2, 4))
+        oversized = torch.zeros(1, 1, 8, 10)
+        check([oversized], "aligned", "aligned", (1, 1))
+        check([oversized], "aligned", "aligned", (1, 1), legacy=True)
 
     def test_native_references_reach_grounding_without_canvas_padding_and_keep_removal(self):
         removed_sizes = []

@@ -1,3 +1,4 @@
+import { kreaSource } from './kreaIdentityControls'
 import type { AudioSubMode, EditSubMode, GenerationMode, StudioImageWorkflow, StudioVideoWorkflow } from '../types'
 
 export const MODEL_VISIBILITY_GROUPS = [
@@ -90,6 +91,7 @@ export function isModelEnabledInScope(
   overrides: ModelVisibilityOverrides,
   scope: ModelVisibilityScope,
 ): boolean {
+  modelType = kreaSource(modelType)
   const choice = overrides[scope]?.[modelType]
   return typeof choice === 'boolean' ? choice : enabledModels.has(modelType)
 }

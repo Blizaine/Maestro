@@ -46,6 +46,7 @@ export function ImageWorkflowSelector() {
   const currentModelType = useStore(state => state.params.model_type)
   const hasReferenceImages = useStore(state => state.imageRefs.length > 0)
   const selectModel = useStore(state => state.selectModel)
+  const explicitBase = useStore(state => state.explicitKreaBase)
   const nsfwMode = useStore(state => state.servicesConfig?.nsfw_mode ?? false)
 
   // Changing workflow should never leave a hidden/incompatible image model
@@ -54,7 +55,9 @@ export function ImageWorkflowSelector() {
   useEffect(() => {
     if (workflow === 'upscale' || models.length === 0) return
     const current = models.find(model => model.model_type === currentModelType)
-    if (!current?.world_model && modelSupportsImageWorkflow(current, workflow, hasReferenceImages)
+    const explicitKreaGenerate = workflow === 'generate' && currentModelType === explicitBase
+      && hasReferenceImages && !!current?.krea_identity_variants?.length
+    if (!current?.world_model && (explicitKreaGenerate || modelSupportsImageWorkflow(current, workflow, hasReferenceImages))
       && isModelEnabledInScope(currentModelType, enabledModels, overrides, visibilityScope)) return
     const fallback = models.find(model => (
       !model.world_model
@@ -64,7 +67,7 @@ export function ImageWorkflowSelector() {
       && modelSupportsImageWorkflow(model, workflow, hasReferenceImages)
     ))
     if (fallback) selectModel(fallback.model_type)
-  }, [currentModelType, enabledModels, overrides, visibilityScope, hasReferenceImages, models, nsfwMode, selectModel, workflow])
+  }, [explicitBase, currentModelType, enabledModels, overrides, visibilityScope, hasReferenceImages, models, nsfwMode, selectModel, workflow])
 
   return (
     <StudioWorkflowSelect<StudioImageWorkflow>

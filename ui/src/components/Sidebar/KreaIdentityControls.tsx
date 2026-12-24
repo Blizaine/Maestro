@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { RotateCcw, Sparkles } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
 import {
+  placements, hasKreaPlacement, type Placement,
   countKreaIdentityReferences,
   isKreaIdentityEdit,
   KREA_IDENTITY_DEFAULTS,
@@ -10,6 +11,12 @@ import {
 } from '../../lib/kreaIdentityControls'
 
 type SettingKey = keyof KreaIdentitySettings
+
+const placementDescriptions: Record<Placement, string> = {
+  aligned: 'Centers the reference on the output canvas to help preserve its layout.',
+  beside: 'Places the reference to the right of the canvas in the model\'s spatial encoding, allowing more freedom to change pose or position.',
+  'bag of features': 'Gives all reference features one position at the canvas center, so appearance can guide the edit while the layout can change.',
+}
 
 function NumberRangeSetting({
   label,
@@ -104,6 +111,7 @@ export function KreaIdentityControls() {
   const imageSourceFile = useStore(state => state.imageWorkflowSourceFile)
   const setParam = useStore(state => state.setParam)
   const [resetVersion, setResetVersion] = useState(0)
+  const placementHelpId = useId()
 
   const activeModel = selectedModel || { model_type: params.model_type, architecture: modelOptions?.architecture }
   if (generationMode !== 'image' || workflow === 'upscale' || !isKreaIdentityEdit(activeModel)) return null
@@ -135,7 +143,7 @@ export function KreaIdentityControls() {
     update({ [key]: normalized[key] })
   }
   const resetSettings = () => {
-    update(KREA_IDENTITY_DEFAULTS)
+    update(normalizeKreaIdentitySettings(KREA_IDENTITY_DEFAULTS, hasKreaPlacement(params.model_type)))
     setResetVersion(version => version + 1)
   }
   const inputKey = `${activeModel.model_type}:${resetVersion}`
@@ -151,6 +159,27 @@ export function KreaIdentityControls() {
         </button>
       </div>
 
+      {hasKreaPlacement(params.model_type) && <div className="space-y-2">
+        {(['ref_position', 'ref_position_a'] as const).map(key => {
+          if (key === 'ref_position_a' && !twoReferences) return null
+          const mode = settings[key] ?? 'aligned'
+          const helpId = `${placementHelpId}-${key}`
+          return <div key={key} className="space-y-1">
+            <label className="flex items-center justify-between gap-2 text-xs">
+              {key === 'ref_position_a' ? 'Scene placement · Image 1' : twoReferences ? 'Subject placement · Image 2' : 'Subject placement'}
+              <select value={mode} onChange={e => update({ [key]: e.target.value as Placement })}
+                aria-describedby={helpId}
+                className="rounded border border-border bg-bg-secondary p-1">
+                {placements.map(mode => <option key={mode} value={mode}>{mode === 'bag of features' ? 'Bag of features (experimental)' : mode === 'aligned' ? 'Aligned' : 'Beside'}</option>)}
+              </select>
+            </label>
+            <p id={helpId} aria-live="polite" className="text-[10px] leading-relaxed text-text-muted">
+              {placementDescriptions[mode]}
+            </p>
+          </div>
+        })}
+        <p className="text-[10px] text-text-muted">An explicit outpainting offset overrides placement for that image.</p>
+      </div>}
       {referenceCount > 0 ? (
         <>
           {twoReferences && <p className="text-[10px] leading-relaxed text-text-muted">

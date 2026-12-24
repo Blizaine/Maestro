@@ -22,25 +22,18 @@ from models.ideogram4.qwen3_vl_transformers import Qwen3VLModel, Qwen3VLTextMode
 from models.qwen.autoencoder_kl_qwenimage import AutoencoderKLQwenImage
 
 from .krea2_mmdit import SingleStreamDiT, config_from_diffusers
+from .checkpoint_names import normalize_transformer_keys
 from .identity_controls import normalize_identity_settings
 
 
 _TEXT_ENCODER_SELECT_LAYERS = (2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35)
 _DEFAULT_NEGATIVE_PROMPT = ""
 _TRANSFORMER_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "configs", "krea2_transformer_config.json")
-_TRANSFORMER_STATE_DICT_PREFIX = "model.diffusion_model."
 
 
 def _load_json(path):
     with open(path, "r", encoding="utf-8") as reader:
         return json.load(reader)
-
-
-def preprocess_sd(state_dict):
-    if not any(key.startswith(_TRANSFORMER_STATE_DICT_PREFIX) for key in state_dict):
-        return state_dict
-    prefix_len = len(_TRANSFORMER_STATE_DICT_PREFIX)
-    return {key[prefix_len:] if key.startswith(_TRANSFORMER_STATE_DICT_PREFIX) else key: value for key, value in state_dict.items()}
 
 
 def _timesteps(seq_len, steps, x1, x2, device, y1=0.5, y2=1.15, sigma=1.0, mu=None):
@@ -93,6 +86,29 @@ def _reference_position_offset(target_grid_h, target_grid_w, grid_h, grid_w, ref
     if reference_offset is not None:
         return reference_offset
     return (target_grid_h - grid_h) // 2, (target_grid_w - grid_w) // 2
+
+
+def _reference_positions(batch_size, device, target_h, target_w, grid_h, grid_w,
+                         frame_no, reference_count, explicit_offset, settings, beside_x):
+    role = "ref_position_a" if reference_count == 2 and frame_no == 1 else "ref_position"
+    mode = (settings or {}).get(role)
+    pos = torch.zeros(batch_size, grid_h, grid_w, 3, device=device)
+    pos[..., 0] = frame_no
+    if explicit_offset is None and mode == "bag of features":
+        pos[..., 1] = (target_h - 1) / 2
+        pos[..., 2] = (target_w - 1) / 2
+    else:
+        if explicit_offset is not None or mode is None:
+            y, x = _reference_position_offset(target_h, target_w, grid_h, grid_w, explicit_offset)
+        else:
+            y = max(0.0, (target_h - grid_h) / 2)
+            x = max(0.0, (target_w - grid_w) / 2)
+            if mode == "beside":
+                x = beside_x
+                beside_x += grid_w
+        pos[..., 1] = torch.arange(grid_h, device=device)[:, None] + y
+        pos[..., 2] = torch.arange(grid_w, device=device) + x
+    return pos.reshape(batch_size, grid_h * grid_w, 3), beside_x
 
 
 def _fit_all_reference_images(identity_edit, video_prompt_type):
@@ -334,6 +350,7 @@ class Krea2Pipeline:
         vae_upsampler=None,
         vae_upsampler_seed: int = 0,
         vae_upsampler_progress_callback=None,
+        identity_model_def=None,
     ):
         patch = self.transformer.config.patch
         align = self.compression * patch
@@ -342,7 +359,7 @@ class Krea2Pipeline:
             raise ValueError(f"Krea 2 width and height must be divisible by {align}; got {width}x{height}.")
         prompts = [prompts] if isinstance(prompts, str) else prompts
         if identity_settings is not None:
-            identity_settings = normalize_identity_settings(identity_settings)
+            identity_settings = normalize_identity_settings(identity_settings, model_def=identity_model_def)
         negative_prompts = [_DEFAULT_NEGATIVE_PROMPT] * len(prompts) if negative_prompts is None else negative_prompts
         device = self.runtime_device
         dtype = self.dtype
@@ -388,6 +405,7 @@ class Krea2Pipeline:
         reference_tokens = []
         if edit:
             target_grid_h, target_grid_w = height // align, width // align
+            beside_x = target_grid_w
             reference_positions = []
             reference_masks = []
             reference_offsets = [None] * len(reference_images) if reference_offsets is None else reference_offsets
@@ -396,11 +414,10 @@ class Krea2Pipeline:
                 latents = self._encode_image_to_latents(image, width, height, device, dtype, fit=fit_reference, resize_to_target=resize_reference)
                 grid_h, grid_w = latents.shape[-2] // patch, latents.shape[-1] // patch
                 reference_tokens.append(_pack_image_latents(latents, patch).expand(batch_size, -1, -1).contiguous())
-                ref_pos = torch.zeros(batch_size, grid_h * grid_w, 3, device=device)
-                ref_pos[..., 0] = frame_no
-                offset_h, offset_w = _reference_position_offset(target_grid_h, target_grid_w, grid_h, grid_w, reference_offset)
-                ref_pos[..., 1] = (torch.arange(grid_h, device=device) + offset_h).view(-1, 1).expand(grid_h, grid_w).reshape(-1)
-                ref_pos[..., 2] = (torch.arange(grid_w, device=device) + offset_w).view(1, -1).expand(grid_h, grid_w).reshape(-1)
+                ref_pos, beside_x = _reference_positions(
+                    batch_size, device, target_grid_h, target_grid_w, grid_h, grid_w,
+                    frame_no, len(reference_images), reference_offset, identity_settings, beside_x,
+                )
                 reference_positions.append(ref_pos)
                 reference_masks.append(torch.ones(batch_size, grid_h * grid_w, device=device, dtype=torch.bool))
             pos = torch.cat([pos[:, :context_len]] + reference_positions + [pos[:, context_len:]], dim=1)
@@ -597,7 +614,7 @@ def _load_transformer(model_filename, config_path, dtype):
     config = config_from_diffusers(_load_json(config_path))
     with init_empty_weights(include_buffers=True):
         transformer = SingleStreamDiT(config)
-    offload.load_model_data(transformer, model_filename, writable_tensors=False, preprocess_sd=preprocess_sd, default_dtype=dtype)
+    offload.load_model_data(transformer, model_filename, writable_tensors=False, preprocess_sd=normalize_transformer_keys, default_dtype=dtype)
     transformer.eval().requires_grad_(False)
     return transformer
 
@@ -823,7 +840,7 @@ class model_factory:
         **kwargs,
     ):
         identity_edit = self.base_model_type in ("krea2_raw_edit", "krea2_turbo_edit")
-        identity_settings = normalize_identity_settings(kwargs.get("custom_settings")) if identity_edit else None
+        identity_settings = normalize_identity_settings(kwargs.get("custom_settings"), model_def=self.model_def) if identity_edit else None
         if VAE_tile_size is not None and hasattr(self.vae, "use_tiling"):
             if isinstance(VAE_tile_size, int):
                 tiling = VAE_tile_size > 0
@@ -910,6 +927,7 @@ class model_factory:
             NAG_alpha=NAG_alpha,
             reference_images=reference_images,
             identity_settings=identity_settings,
+            identity_model_def=self.model_def,
             fit_all_references=_fit_all_reference_images(identity_edit, video_prompt_type),
             reference_offsets=reference_offsets,
             vae_upsampler=vae_upsampler,

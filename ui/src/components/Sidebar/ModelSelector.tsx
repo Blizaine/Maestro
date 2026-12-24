@@ -7,6 +7,7 @@ import {
   modelSupportsImageWorkflow,
   modelSupportsStudioVideoMediaIntent,
 } from '../../stores/useStore'
+import { kreaModeReason, kreaSource } from '../../lib/kreaIdentityControls'
 import { InfoTooltip } from './InfoTooltip'
 import { SidebarDialog } from './SidebarPanels'
 import { isLongCatAvatarModel } from '../../lib/avatarWorkflow'
@@ -81,6 +82,9 @@ function WorkflowModelSelector({ placement = 'above', selection }: ModelSelector
   const storedCurrentModelType = useStore(s => s.params.model_type)
   const currentModelType = selection?.modelType ?? storedCurrentModelType
   const selectModel = useStore(s => s.selectModel)
+  const selectKreaCheckpoint = useStore(s => s.selectKreaCheckpoint)
+  const explicitBase = useStore(s => s.explicitKreaBase)
+  const pickerError = useStore(s => s.kreaPickerError)
   const controlsPending = useStore(s => s.modelsLoading || (!s.modelsLoaded && !!s.modelsLoadError))
   const selectStudioVideoModel = useStore(s => s.selectStudioVideoModel)
   const openModelVisibility = useStore(s => s.openModelVisibility)
@@ -115,6 +119,8 @@ function WorkflowModelSelector({ placement = 'above', selection }: ModelSelector
     return () => document.removeEventListener('mousedown', handleClick)
   }, [open, placement, setOpen])
 
+  const source = models.find(m => m.model_type === kreaSource(currentModelType))
+  const options = useStore(s => s.modelOptions)
   const currentModel = models.find(m => m.model_type === currentModelType)
   const audioSubMode = useStore(s => s.audioSubMode)
   const modelVisibilityOverrides = useStore(s => s.modelVisibilityOverrides)
@@ -147,6 +153,7 @@ function WorkflowModelSelector({ placement = 'above', selection }: ModelSelector
     generationMode !== 'video' || studioVideoWorkflow === 'avatar' || !isLongCatAvatarModel(currentModel)
   ) && (
     generationMode !== 'image'
+    || (imageWorkflow === 'generate' && explicitBase === currentModelType)
     || modelSupportsImageWorkflow(currentModel, imageWorkflow, hasImageReferences)
   ) && (
     !isPrimaryStudioCreate
@@ -180,7 +187,8 @@ function WorkflowModelSelector({ placement = 'above', selection }: ModelSelector
       ? model.model_type === 'viggle_animate' : model.model_type !== 'viggle_animate'))
     && (generationMode !== 'video' || studioVideoWorkflow === 'avatar' || !isLongCatAvatarModel(model))
     &&
-    (generationMode !== 'image' || modelSupportsImageWorkflow(model, imageWorkflow, hasImageReferences))
+    (generationMode !== 'image' || modelSupportsImageWorkflow(model, imageWorkflow, hasImageReferences)
+      || (imageWorkflow === 'generate' && !!model.krea_identity_variants?.length))
     && (
       !isPrimaryStudioCreate
       || modelSupportsStudioVideoMediaIntent(model, studioMediaIntent)
@@ -207,6 +215,7 @@ function WorkflowModelSelector({ placement = 'above', selection }: ModelSelector
 
   return (
     <div className={`relative min-w-0 ${placement !== 'below' ? 'flex-1' : ''}`} ref={containerRef}>
+      {pickerError && <p role="status" className="text-xs text-text-secondary">{pickerError}</p>}
       {/* Trigger button */}
       <button
         aria-label="Choose model" aria-expanded={open}
@@ -220,12 +229,34 @@ function WorkflowModelSelector({ placement = 'above', selection }: ModelSelector
       >
         <span className={`flex-1 min-w-0 text-text-primary ${placement === 'footer' ? 'line-clamp-2 text-[11px] leading-tight' : 'truncate text-xs'}`}>
           {controlsPending ? 'Loading model controls…' : currentModelCompatible && currentModel
-            ? modelNameForContext(currentModel, visibilityScope)
+            ? modelNameForContext(source ?? currentModel, visibilityScope)
             : currentModel ? 'No compatible model' : 'Select model'}
         </span>
         <ChevronDown size={14} className={`shrink-0 text-text-muted transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
 
+      {generationMode === 'image' && imageWorkflow !== 'upscale' && !!source?.krea_identity_variants?.length && (
+        <label className="mt-2 block text-xs text-text-secondary">
+          Krea generation mode
+          <select className="mt-1 w-full rounded bg-bg-tertiary p-2 text-text-primary"
+            value={currentModelType} disabled={controlsPending}
+            onChange={event => {
+              const id = event.target.value
+              selectModel(id, undefined, imageWorkflow === 'generate' && id === source.model_type)
+            }}>
+            <option value={source.model_type}>Text-to-image</option>
+            {source.krea_identity_variants.map(variant => {
+              const checked = options?.model_type === currentModelType
+                ? options.krea_identity_variants?.find(v => v.variant_id === variant.variant_id) : undefined
+              const reason = kreaModeReason(checked)
+              const label = variant.adapter_version === 'v1_2' ? 'Identity Edit v1.2' : variant.adapter_version === 'v2_full' ? 'Identity Edit V2 Full' : 'Identity Edit V2 R128'
+              return <option key={variant.variant_id} value={variant.variant_id} disabled={!!reason}>
+                {label} ({reason || (checked?.generation_verification === 'verified' ? 'generation verified' : 'structurally compatible')})
+              </option>
+            })}
+          </select>
+        </label>
+      )}
       <ModelChoicesPanel open={open} placement={placement} onClose={() => setOpen(false)}>
           {placement === 'footer' && <button type="button" onClick={() => { setOpen(false); useStore.getState().setLoraBrowserOpen(true, currentModelType) }}
             className="mb-2 flex min-h-10 w-full items-center gap-2 rounded-lg border border-border px-3 text-xs text-text-secondary hover:bg-bg-hover">
@@ -306,7 +337,7 @@ function WorkflowModelSelector({ placement = 'above', selection }: ModelSelector
                 </div>
                 {/* Models in family */}
                 {famModels.map(model => {
-                  const isSelected = model.model_type === currentModelType
+                  const isSelected = model.model_type === kreaSource(currentModelType)
                   const warnings = model.hardware_requirements_unmet ?? []
                   const help = [...warnings, model.selector_help].filter(Boolean).join('\n\n')
                   return (
@@ -328,6 +359,8 @@ function WorkflowModelSelector({ placement = 'above', selection }: ModelSelector
                             && ['frames', 'references', 'avatar'].includes(studioVideoWorkflow)
                             && videoImageMode === 0
                           ) selectStudioVideoModel(model.model_type)
+                          else if (generationMode === 'image' && imageWorkflow === 'generate' && model.krea_identity_variants?.length)
+                            void selectKreaCheckpoint(model.model_type)
                           else selectModel(model.model_type)
                           setOpen(false)
                         }}

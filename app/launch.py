@@ -1034,6 +1034,8 @@ def _model_weight_groups(model_type: str, owned_only: bool = False) -> list:
     are intentionally left out (they were never counted here).
     """
     md = wgp.get_model_def(model_type) or {}
+    if owned_only and md.get("krea_identity_variant"):
+        return []
     groups = []
     raw_urls = md.get("URLs", None)
     if isinstance(raw_urls, str):
@@ -1237,6 +1239,20 @@ def _model_delete_preview(model_type: str) -> dict:
     md = wgp.get_model_def(model_type)
     if md is None:
         raise HTTPException(status_code=404, detail="Model not found")
+
+    if md.get("krea_identity_variant"):
+        return {
+            "model_type": model_type,
+            "name": md.get("name", model_type),
+            "files": [],
+            "deletable_bytes": 0,
+            "skipped_linked": [],
+            "affected_models": [],
+            "delete_scope": "Identity Edit variants own no model files",
+            "preview_token": "",
+            "can_delete": False,
+            "blocked_files": [],
+        }
 
     if model_type == _ACE_MUSIC_MODEL:
         from services.ace_music_flash_runtime import get_ace_music_flash_storage
@@ -1487,6 +1503,8 @@ def list_models():
             "lora_compatibility_note": md.get("lora_compatibility_note", ""),
             "family": family,
             "architecture": architecture,
+            **({"krea_identity_variants": wgp.krea_identity_variants[mt]}
+               if mt in wgp.krea_identity_variants else {}),
             "world_model": bool(md.get("world_model", False)),
             "scene_reconstruction": bool(md.get("scene_reconstruction", False)),
             "preview_support": model_preview_support(
@@ -1564,9 +1582,9 @@ def _normalize_studio_model_map(values, *, field_name):
 def _normalize_studio_preferences(values, current=None):
     """Validate the small, non-project Studio state that survives restarts.
 
-    Prompt text, seeds, LoRAs, uploaded paths, and other job inputs are
+    Prompt text, seeds, uploaded paths, and other job inputs are
     intentionally excluded. This record only remembers navigation/model
-    choices, per-model inference steps and Krea identity controls, enhancement
+    choices, per-model inference steps, native Krea LoRAs and identity controls, enhancement
     default and the opt-in H3 accelerations.
     """
     if values is None:
@@ -1660,17 +1678,43 @@ def _normalize_studio_preferences(values, current=None):
             steps[model.strip()] = int(count)
         normalized["inference_steps_per_model"] = steps
 
+    if "krea_identity_loras" in values:
+        from math import isfinite
+        import re as regex
+        stacks = values["krea_identity_loras"]
+        if not isinstance(stacks, dict) or len(stacks) > 1000:
+            raise ValueError("Invalid Krea LoRA preferences.")
+        for route, stack in stacks.items():
+            if not regex.fullmatch(r"krea_identity_[a-f0-9]{32}", route) or not isinstance(stack, dict) or len(stack) > 128:
+                raise ValueError("Invalid Krea LoRA stack.")
+            for name, weights in stack.items():
+                if (not name or len(name) > 255 or any(c in name for c in "/\\:")
+                        or not isinstance(weights, list) or not 1 <= len(weights) <= 8
+                        or not all(type(w) in (int, float) and isfinite(w) for w in weights)):
+                    raise ValueError("Invalid Krea LoRA name or weights.")
+        normalized["krea_identity_loras"] = stacks
+
     if "krea_identity_settings_per_model" in values:
+        import re as regex
         from models.krea2.identity_controls import normalize_identity_settings
 
         raw_identity = values["krea_identity_settings_per_model"]
-        if not isinstance(raw_identity, dict) or len(raw_identity) > 2:
+        if not isinstance(raw_identity, dict) or len(raw_identity) > 1000:
             raise ValueError("Krea identity preferences must be an edit-model-to-settings object.")
         identity = {}
         for model, settings in raw_identity.items():
-            if model not in ("krea2_raw_edit", "krea2_turbo_edit") or not isinstance(settings, dict):
+            if (not isinstance(model, str) or not regex.fullmatch(r"krea2_(raw|turbo)_edit|krea_identity_[a-f0-9]{32}", model)
+                    or not isinstance(settings, dict)):
                 raise ValueError("Krea identity preferences require a Krea Identity Edit model and settings object.")
             identity[model] = normalize_identity_settings(settings)
+            # Preferences may hydrate before the model registry. Preserve submitted
+            # placement on derived IDs; generation validates the resolved adapter.
+            if model.startswith("krea_identity_"):
+                for key in ("ref_position", "ref_position_a"):
+                    if key in settings:
+                        if settings[key] not in ("aligned", "beside", "bag of features"):
+                            raise ValueError(f"Invalid Krea placement for {key}.")
+                        identity[model][key] = settings[key]
         normalized["krea_identity_settings_per_model"] = identity
 
     if "h3_optimizations" in values:
@@ -2018,6 +2062,8 @@ async def delete_model(model_type: str, request: Request):
     md = wgp.get_model_def(model_type)
     if not md:
         return JSONResponse({"error": "Model not found"}, status_code=404)
+    if md.get("krea_identity_variant"):
+        return JSONResponse({"error": "Identity Edit variants own no model files"}, status_code=409)
     try:
         body = await request.json()
         if not isinstance(body, dict):
@@ -2206,6 +2252,8 @@ def download_model(model_type: str):
     md = wgp.get_model_def(model_type)
     if not md:
         return JSONResponse({"error": "Model not found"}, status_code=404)
+    if md.get("krea_identity_variant"):
+        return JSONResponse({"error": "Download assets through the source checkpoint"}, status_code=409)
     _require_ace_music_terms(model_type)
     with _model_downloads_lock:
         entry = _model_downloads.get(model_type)
@@ -3105,6 +3153,9 @@ def _is_def_bundled_lora(filename: str) -> bool:
     def (e.g. a finetune whose "loras" points at a removed base) must
     not abort the scan and fail the guard open for everything after it."""
     base = os.path.normcase(filename)
+    from services.krea_identity_capabilities import ADAPTERS
+    if wgp.krea_identity_variants and base in {os.path.normcase(name) for name in ADAPTERS.values()}:
+        return True
     for mt in wgp.displayed_model_types:
         try:
             for url in wgp.get_model_recursive_prop(mt, "loras", return_list=True) or []:
@@ -3174,6 +3225,10 @@ def _lora_is_compatible_with_model(model_def: dict, path: str) -> bool:
     """Keep special adapters out of model selectors that cannot run them."""
 
     from services.refmod import is_refmod_file
+    if model_def.get("krea_identity_variant"):
+        from services.krea_identity_capabilities import ADAPTERS
+        if os.path.basename(path).lower() in ADAPTERS.values():
+            return False
     if is_refmod_file(path):
         return False
 
@@ -7443,6 +7498,32 @@ def _model_hardware_shortfalls(model_def: dict | None) -> list[str]:
     return unmet_hardware_requirements(model_def, _get_cached_hardware())
 
 
+def _krea_identity_options(model_type):
+    variants = wgp.krea_identity_variants.get(model_type)
+    if not variants:
+        return {}
+    from services.krea_identity_capabilities import ADAPTERS, inspect_variant, verified_selections
+    selected = wgp.get_model_filename(model_type, wgp.transformer_quantization, wgp.transformer_dtype_policy)
+    checkpoint = wgp.get_compatible_local_model_filename(selected, model_type)
+    edit_template = wgp.get_model_def(variants[0]["edit_architecture"]) or {}
+    vision_name = edit_template.get("vision_encoder_filename")
+    vision = wgp.fl.locate_file(vision_name, error_if_none=False) if vision_name else None
+    results = [
+        inspect_variant(variant, checkpoint, wgp.resolve_lora_path(
+            model_type, ADAPTERS[variant["adapter_version"]]), vision)
+        for variant in variants
+    ]
+    for result in results:
+        route = result["variant_id"]
+        if route in verified_selections and not result["missing_components"]:
+            try:
+                if verified_selections[route] == wgp.identity_selection(route, []):
+                    result["generation_verification"] = "verified"
+            except (OSError, ValueError):
+                pass
+    return {"krea_identity_variants": results}
+
+
 @api.get("/api/v1/model-options/{model_type}")
 def get_model_options(model_type: str):
     """Return UI-relevant model options for dynamic rendering."""
@@ -7541,6 +7622,7 @@ def get_model_options(model_type: str):
             }
 
     return {
+        **_krea_identity_options((md.get("krea_identity_variant") or {}).get("source_model_type", model_type)),
         "model_type": model_type,
         "architecture": md.get("architecture", model_type),
         "guidance_max_phases": md.get("guidance_max_phases", 1),
@@ -12622,10 +12704,23 @@ def _generation_request_uses_serial_auto_planner(body: dict) -> bool:
     )
 
 
+def _capture_identity_selection(body):
+    if "_krea_identity_selection" not in body and not str(body.get("model_type")).startswith(("krea_identity_", "krea_identity:")):
+        return
+    try:
+        token = wgp.identity_selection(body.get("model_type"), body.get("activated_loras"),
+                                       body.get("_krea_identity_selection"))
+    except (ValueError, OSError) as error:
+        raise HTTPException(400, str(error)) from error
+    if token is not None:
+        body["_krea_identity_selection"] = token
+
+
 def _enqueue_deferred_generation_preparation(body: dict) -> dict:
     """Create a visible job before any automatic sequence planning begins."""
 
     body = deepcopy(body)
+    _capture_identity_selection(body)
     body.pop("_comfyui_submission", None)
     try:
         engine_snapshot = _comfy_adapter.capture_engine(body)
@@ -12987,6 +13082,7 @@ async def _prepare_generation_submission(
     """Normalize/plan a request, then submit it or return prepared params."""
 
     body = dict(body)
+    _capture_identity_selection(body)
     _require_ace_music_terms(body.get("model_type"))
     if body.get("model_type") == _ACE_MUSIC_MODEL:
         # Tagged lyrics are one song. Preserve their line breaks even when
@@ -28852,6 +28948,11 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
             # after the generation lock is held. No model-specific generation
             # work or memory budgeting starts until the prompt LLM is gone.
             raw_params = job["params"].copy()
+            try:
+                _capture_identity_selection(raw_params)
+            except HTTPException as error:
+                finish_job(job, "failed", error=str(error.detail), message=str(error.detail))
+                return False
             # Internal Studio and Director submissions can enter the live
             # worker directly. Give them the same settings boundary as HTTP
             # generation, while retaining explicit older schema versions.
@@ -30187,6 +30288,8 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                                 if source_audio_path:
                                     send_cmd("progress", [0, "Transcribing source audio (cached after first use)..."])
                                     filtered_params["source_audio_transcript_data"] = get_source_audio_transcript(source_audio_path)
+                            if raw_params.get("_krea_identity_selection"):
+                                filtered_params["_krea_identity_selection"] = raw_params["_krea_identity_selection"]
                             plugin_data = task.get('plugin_data', {})
                             wgp.generate_video(task, send_cmd, plugin_data=plugin_data, **filtered_params)
                         except Exception as e:
@@ -31557,6 +31660,11 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                 phase="",
                 message="Done" if success else f"Error: {job['error']}" if job.get("error") else "Generation failed",
             )
+            if (success and job.get("status") == "completed" and new_files
+                    and raw_params.get("generation_mode") == "image" and raw_params.get("image_refs")
+                    and raw_params.get("_krea_identity_selection")):
+                from services.krea_identity_capabilities import verified_selections
+                verified_selections[raw_params["model_type"]] = raw_params["_krea_identity_selection"]
             return success and job.get("status") == "completed"
 
         except Exception as e:

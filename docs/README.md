@@ -31,6 +31,7 @@ Start with the [README](../README.md) for installation and the feature overview.
 
 ## Image models
 
+- [Krea 2 Identity Edit](Krea-2-Identity-Edit.md) - native modes, adapter setup, placement, and presets.
 - [MOSS Image](MOSS-Image.md) — Base/SFT generation, layouts and prompt enhancement.
 - [Fibo 2.0](Fibo-2.md) — structured text rendering, ordered references and masked Turbo editing.
 - [Qwen Image 2.1](Qwen-Image-2.1.md) — generation, reference editing, Turbo, transparency and VAE memory.

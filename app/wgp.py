@@ -2700,6 +2700,31 @@ def resolve_lora_path(model_type, lora_file):
             return p
     return os.path.join(dirs[0], name)
 
+def identity_selection(model_type, activated_loras, expected=None):
+    definition = get_model_def(model_type) or {}
+    variant = definition.get("krea_identity_variant")
+    if not variant:
+        if expected is not None or (not definition and str(model_type).startswith(("krea_identity_", "krea_identity:"))):
+            raise ValueError("Queued Identity Edit variant is no longer available")
+        return None
+    from services.krea_identity_capabilities import ADAPTERS, preflight
+    if args.save_quantized or any(key in definition for key in ("source", "source2", "module_source", "module_source2")):
+        raise ValueError("Identity Edit requires a ready checkpoint in generation mode")
+    selected = get_model_filename(model_type, transformer_quantization, transformer_dtype_policy)
+    checkpoint = get_compatible_local_model_filename(selected, model_type)
+    vision = fl.locate_file(definition["vision_encoder_filename"], error_if_none=False)
+
+    def resolve(name):
+        return resolve_lora_path(model_type, name)
+
+    paths = {version: resolve(name) for version, name in ADAPTERS.items()}
+    token = preflight(variant, definition, checkpoint, paths, vision, activated_loras or [], resolve,
+                      precision=(transformer_quantization, transformer_dtype_policy))
+    if expected is not None and expected != token:
+        raise ValueError("Queued Identity Edit assets or configuration changed; resubmit the job")
+    return token
+
+
 attention_modes_installed = get_attention_modes()
 attention_modes_supported = get_supported_attention_modes()
 override_attention_modes_installed = get_override_attention_modes()
@@ -3567,6 +3592,10 @@ def init_model_def(model_type, model_def):
     return default_model_def
 
 
+krea_identity_variants = {}
+_loaded_identity_selection = None
+
+
 def load_model_definitions():
     """Discover model definitions from defaults/ + finetunes/ and (re)build the
     model registry. Safe to call again at runtime — e.g. after importing a new
@@ -3576,6 +3605,8 @@ def load_model_definitions():
     global models_def, model_types, displayed_model_types, reload_needed
     models_def_paths =  glob.glob( os.path.join("defaults", "*.json") ) + glob.glob( os.path.join("finetunes", "*.json") )
     models_def_paths.sort()
+    discovered = {}
+    explicit_krea = {}
     for file_path in models_def_paths:
         model_type = os.path.basename(file_path)[:-5]
         with open(file_path, "r", encoding="utf-8") as f:
@@ -3587,6 +3618,8 @@ def load_model_definitions():
         model_def["path"] = file_path
         del json_def["model"]
         settings = json_def
+        if model_def.get("architecture") in ("krea2_turbo", "krea2_raw"):
+            explicit_krea[model_type] = dict(model_def)
         existing_model_def = models_def.get(model_type, None)
         # Resolve family defaults against the newly imported architecture.
         # Preserve references to the registry object, not stale architecture keys.
@@ -3600,6 +3633,7 @@ def load_model_definitions():
                 models_def.pop(model_type, None)
             raise
         model_def["settings"] = settings
+        discovered[model_type] = model_def
         if existing_model_def is not None:
             if (
                 model_type == globals().get("transformer_type")
@@ -3615,6 +3649,28 @@ def load_model_definitions():
         else:
             models_def[model_type] = model_def
 
+    from services.krea_identity_capabilities import build_edit_definition, discover_variants
+    global krea_identity_variants
+    krea_identity_variants = discover_variants(discovered)
+    derived = {}
+    for source, variants in krea_identity_variants.items():
+        for variant in variants:
+            architecture = variant["edit_architecture"]
+            edit_defaults = model_types_handlers[architecture].query_model_def(architecture, explicit_krea[source])
+            template_settings = discovered[architecture]["settings"]
+            settings = {**discovered[source]["settings"], **template_settings}
+            derived[variant["variant_id"]] = build_edit_definition(
+                variant, explicit_krea[source], edit_defaults, settings,
+                get_model_recursive_prop(source, "loras"),
+                get_model_recursive_prop(source, "loras_multipliers"),
+            )
+    active = globals().get("transformer_type")
+    if active in derived and models_def.get(active) != derived[active]:
+        reload_needed = True
+    for old_id, definition in list(models_def.items()):
+        if definition.get("krea_identity_variant") and old_id not in derived and old_id not in discovered:
+            del models_def[old_id]
+    models_def.update(derived)
     model_types = models_def.keys()
     displayed_model_types= []
     for model_type in model_types:
@@ -8445,6 +8501,7 @@ def generate_video(
     # Internal image preparation can request a lossless intermediate without
     # changing the user's global gallery format.
     image_output_codec=None,
+    _krea_identity_selection=None,
 ):
 
 
@@ -8470,7 +8527,11 @@ def generate_video(
         gen["progress_phase"] = (phase_text, -1)
         send_cmd("progress", [0, get_latest_status(state, phase_text)])
 
-    global wan_model, offloadobj, reload_needed, _last_vae_upsampling
+    global wan_model, offloadobj, reload_needed, _last_vae_upsampling, _loaded_identity_selection
+    selection = identity_selection(model_type, activated_loras, _krea_identity_selection)
+    if selection != _loaded_identity_selection:
+        reload_needed = True
+    _loaded_identity_selection = selection
     gen = get_gen_info(state)
     if gen.get("abort", False):
         return False
@@ -8764,7 +8825,12 @@ def generate_video(
                 check_cancelled=lambda: bool(gen.get("abort", False)),
                 set_progress_status=set_progress_status,
             )
-        wan_model, offloadobj = load_models(
+        loader = load_models
+        if selection is not None:
+            from functools import partial as bind_identity_loader
+            from services.krea_identity_capabilities import load_identity_pipeline
+            loader = bind_identity_loader(load_identity_pipeline, offload, load_models)
+        wan_model, offloadobj = loader(
             model_type,
             override_profile,
             output_type=output_type,
@@ -9145,6 +9211,12 @@ def generate_video(
         print(f"[LoRA] Using model-provided LoRAs: {[os.path.basename(lora) for lora in loras_selected]}")
     else:
         print(f"[LoRA] No LoRAs activated for this generation (model_type={model_type})")
+
+    if selection is not None:
+        from services.krea_identity_capabilities import ADAPTERS, validate_adapter_stack
+        paths = {key: resolve_lora_path(model_type, name) for key, name in ADAPTERS.items()}
+        version = model_def["krea_identity_variant"]["adapter_version"]
+        validate_adapter_stack(loras_selected, paths.values(), paths[version])
 
     if hasattr(wan_model, "validate_loras"):
         if model_def.get("minimax_h3_fasth3") or model_def.get("minimax_h3_pika_flex"):
